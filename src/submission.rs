@@ -251,6 +251,7 @@ impl Submission {
         ac.sync(imservice);
         let (want_ac, _) = ac.wanted(imservice);
         let before = imservice.text_before_cursor();
+        ac.tracker.on_key_time(time.0, before.is_some());
         let edit = match data {
             SubmitData::Text(text) => match text.to_str() {
                 Ok(t) => ac.tracker.on_text(t, &ac.engine, want_ac, before.as_deref()),

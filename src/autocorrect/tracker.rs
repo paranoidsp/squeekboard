@@ -38,12 +38,32 @@ pub struct Tracker {
     /// The token (since the last whitespace) holding it
     token: String,
     last: Option<LastCorrection>,
+    /// Time (ms) of the last key we saw, for fields without surrounding text
+    last_key_ms: Option<u32>,
 }
+
+/// In a field that sends no surrounding text a tap can move the cursor
+/// unseen. A pause this long between keys makes the tracked word suspect:
+/// forget it rather than delete text elsewhere with BackSpace.
+pub const BLIND_IDLE_MS: u32 = 2500;
 
 impl Tracker {
     pub fn new() -> Tracker { Tracker::default() }
 
     pub fn word(&self) -> &str { &self.word }
+
+    /// Call before each key. `surrounding_known`: the app reports the text
+    /// before the cursor (so adopt() sees cursor moves). Without it, a long
+    /// pause since the last key drops the word and any pending undo, since a
+    /// tap may have moved the cursor.
+    pub fn on_key_time(&mut self, now_ms: u32, surrounding_known: bool) {
+        if !surrounding_known {
+            if let Some(prev) = self.last_key_ms {
+                if now_ms.wrapping_sub(prev) > BLIND_IDLE_MS { self.reset(); }
+            }
+        }
+        self.last_key_ms = Some(now_ms);
+    }
 
     pub fn reset(&mut self) {
         self.word.clear();
@@ -177,6 +197,27 @@ mod tests {
 
     fn type_str(t: &mut Tracker, e: &Engine, s: &str) -> Vec<Edit> {
         s.chars().filter_map(|c| t.on_text(&c.to_string(), e, true, None)).collect()
+    }
+
+    #[test]
+    fn blind_field_forgets_word_after_a_pause() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.on_key_time(1000, false);
+        type_str(&mut t, &e, "tei");
+        t.on_key_time(1200, false);
+        assert_eq!(t.word(), "tei");
+        // a pause longer than BLIND_IDLE_MS with no surrounding text: the
+        // cursor may have moved, so no correction is built from the old word
+        t.on_key_time(1200 + BLIND_IDLE_MS + 1, false);
+        assert_eq!(t.word(), "");
+        assert!(t.on_text(" ", &e, true, None).is_none());
+        // with surrounding text the app tells us, so a pause changes nothing
+        let mut t = Tracker::new();
+        t.on_key_time(1000, true);
+        type_str(&mut t, &e, "tei");
+        t.on_key_time(60000, true);
+        assert_eq!(t.word(), "tei");
     }
 
     #[test]
