@@ -137,7 +137,7 @@ const SUB_FAR: f32 = 1.0;
 const INDEL: f32 = 1.0;
 const INDEL_DOUBLE: f32 = 0.4;
 const INDEL_APOS: f32 = 0.2;
-const TRANSPOSE: f32 = 0.45;
+const TRANSPOSE: f32 = 0.3;
 
 /// Weighted optimal-string-alignment distance from what was typed
 /// to a candidate. Both lowercase. Returns > max if it exceeds max.
@@ -488,6 +488,10 @@ pub mod tests {
     #[test]
     fn distances() {
         assert_eq!(distance("teh", "the", 3.0), TRANSPOSE);
+        // swapped keys beat a neighbouring-key substitution, so the frequency
+        // of "what" cannot outvote the swap ("wnat" -> "want", 2026-12-20)
+        assert!(distance("wnat", "want", 3.0) < distance("wnat", "what", 3.0));
+        assert!(TRANSPOSE < SUB_NEAR);
         assert_eq!(distance("thr", "the", 3.0), SUB_NEAR);
         assert_eq!(distance("dont", "don't", 3.0), INDEL_APOS);
         assert_eq!(distance("hapy", "happy", 3.0), INDEL_DOUBLE);

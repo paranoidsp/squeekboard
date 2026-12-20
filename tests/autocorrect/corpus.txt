@@ -76,3 +76,34 @@ hyprland -> =
 squeekboard -> =
 # Never correct: typed twice (the same word earlier in the text)
 I said teh and teh -> =
+# Transpositions (adjacent keys swapped), osk2 2026-12-20
+wnat -> want
+form -> =
+adn -> and
+thnak -> thank
+thnaks -> thanks
+frist -> first
+alraedy -> already
+wihch -> which
+wrok -> work
+tiem -> time
+jsut -> just
+abotu -> about
+pelase -> please
+hwo -> how
+whit -> =
+nto -> not
+yuo -> you
+taht -> that
+cuold -> could
+shuold -> should
+befor -> before
+rigth -> right
+freind -> friend
+sicne -> since
+thign -> thing
+thigns -> things
+wokr -> work
+owrk -> work
+tehy -> they
+whcih -> which
