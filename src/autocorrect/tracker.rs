@@ -13,6 +13,9 @@ use super::split_tail;
 pub struct Edit {
     pub delete_bytes: u32,
     pub insert: String,
+    /// The text the deletion is expected to remove (for checking the
+    /// app's surrounding text, and for BackSpace fallback counts)
+    pub deleted: String,
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +81,7 @@ impl Tracker {
             let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
             if let Some(c) = engine.correction(&self.word, &ctx) {
                 let committed = format!("{}{}", c, text);
-                edit = Some(Edit { delete_bytes: self.word.len() as u32, insert: committed.clone() });
+                edit = Some(Edit { delete_bytes: self.word.len() as u32, insert: committed.clone(), deleted: self.word.clone() });
                 self.last = Some(LastCorrection {
                     original: self.word.clone(),
                     committed,
@@ -122,6 +125,7 @@ impl Tracker {
             return Some(Edit {
                 delete_bytes: l.committed.len() as u32,
                 insert: format!("{}{}", l.original, l.sep),
+                deleted: l.committed.clone(),
             });
         }
         self.word.pop();
@@ -143,7 +147,7 @@ impl Tracker {
             Pick::Verbatim(w) | Pick::Word(w) => {
                 if let Pick::Verbatim(_) = pick { engine.personal.add(w); }
                 if self.word.is_empty() { return None; }
-                let e = Edit { delete_bytes: self.word.len() as u32, insert: format!("{} ", w) };
+                let e = Edit { delete_bytes: self.word.len() as u32, insert: format!("{} ", w), deleted: self.word.clone() };
                 self.word.clear();
                 self.token.clear();
                 self.last = None;
@@ -182,10 +186,10 @@ mod tests {
         assert!(type_str(&mut t, &e, "teh").is_empty());
         assert_eq!(t.word(), "teh");
         let edit = t.on_text(" ", &e, true, None);
-        assert_eq!(edit, Some(Edit { delete_bytes: 3, insert: "the ".into() }));
+        assert_eq!(edit, Some(Edit { delete_bytes: 3, insert: "the ".into(), deleted: "teh".into() }));
         assert_eq!(t.strip(&e, true, None)[0], Some(Pick::Undo("teh".into())));
         let undo = t.on_erase(&mut e);
-        assert_eq!(undo, Some(Edit { delete_bytes: 4, insert: "teh ".into() }));
+        assert_eq!(undo, Some(Edit { delete_bytes: 4, insert: "teh ".into(), deleted: "the ".into() }));
         type_str(&mut t, &e, "teh");
         assert_eq!(t.on_text(" ", &e, true, None), None);
     }
@@ -195,7 +199,7 @@ mod tests {
         let e = engine();
         let mut t = Tracker::new();
         type_str(&mut t, &e, "yuo");
-        assert_eq!(t.on_text(",", &e, true, None), Some(Edit { delete_bytes: 3, insert: "you,".into() }));
+        assert_eq!(t.on_text(",", &e, true, None), Some(Edit { delete_bytes: 3, insert: "you,".into(), deleted: "yuo".into() }));
         type_str(&mut t, &e, " teh");
         assert_eq!(t.on_text(" ", &e, false, None), None);
     }
@@ -236,7 +240,7 @@ mod tests {
         let s = t.strip(&e, true, None);
         assert!(s.iter().flatten().any(|p| *p == Pick::Word("help".into())), "{:?}", s);
         let edit = t.pick(&Pick::Word("hello".into()), &mut e);
-        assert_eq!(edit, Some(Edit { delete_bytes: 3, insert: "hello ".into() }));
+        assert_eq!(edit, Some(Edit { delete_bytes: 3, insert: "hello ".into(), deleted: "hel".into() }));
         assert_eq!(t.word(), "");
     }
 }

@@ -166,19 +166,6 @@ impl AutoCorrect {
         }
     }
 
-    fn apply(&mut self, imservice: &mut IMService, edit: Edit) -> bool {
-        let text = match CString::new(edit.insert) {
-            Ok(t) => t,
-            Err(_) => return false,
-        };
-        let ok = imservice.delete_surrounding_text(edit.delete_bytes, 0)
-            .and_then(|()| imservice.commit_string(&text))
-            .and_then(|()| imservice.commit())
-            .is_ok();
-        self.our_serial = Some(imservice.serial());
-        ok
-    }
-
     fn update_strip(&mut self, imservice: Option<&IMService>) {
         let strip = match imservice {
             Some(im) => {
@@ -226,6 +213,10 @@ pub struct Submission {
     pressed: Vec<(KeyStateId, SubmittedAction)>,
     keymap_fds: Vec<vkeyboard::c::KeyMap>,
     keymap_idx: Option<usize>,
+    /// BackSpace of the current layout, for apps whose surrounding text
+    /// is stale (Chromium) or missing (foot)
+    erase_keycode: Option<KeyCode>,
+    last_time: Timestamp,
     autocorrect: Option<AutoCorrect>,
 }
 
@@ -244,13 +235,15 @@ impl Submission {
             pressed: Vec::new(),
             keymap_fds: Vec::new(),
             keymap_idx: None,
+            erase_keycode: None,
+            last_time: Timestamp(0),
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
         }
     }
 
     /// Autocorrect's look at a key before it goes out. True if it sent
     /// something else in its place (a correction, an undo).
-    fn autocorrect_press(&mut self, data: &SubmitData) -> bool {
+    fn autocorrect_press(&mut self, data: &SubmitData, time: Timestamp) -> bool {
         let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
             _ => return false,
@@ -269,7 +262,7 @@ impl Submission {
             SubmitData::Keycodes => { ac.tracker.reset(); None },
         };
         match edit {
-            Some(edit) => ac.apply(imservice, edit),
+            Some(edit) => self.apply_edit(edit, time),
             None => {
                 if let SubmitData::Text(_) = data {
                     // the text goes out as usual; mark it ours for sync()
@@ -278,6 +271,51 @@ impl Submission {
                 false
             },
         }
+    }
+
+    /// Replaces the text before the cursor. delete_surrounding_text is
+    /// used only when the app's last surrounding text shows the cursor
+    /// right after the text to delete: Chromium applies the deletion
+    /// against the surrounding text it last sent (stale after our
+    /// commits), and foot sends none. Otherwise BackSpace key presses.
+    fn apply_edit(&mut self, edit: Edit, time: Timestamp) -> bool {
+        let text = match CString::new(edit.insert.clone()) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let fresh = match &self.imservice {
+            Some(im) if im.is_active() => im.text_before_cursor()
+                .map(|b| b.ends_with(edit.deleted.as_str()))
+                .unwrap_or(false),
+            _ => return false,
+        };
+        let erase = if fresh { None } else { self.erase_keycode.clone() };
+        if let Some(kc) = erase {
+            self.select_keymap(kc.keymap_idx, time);
+            for _ in edit.deleted.chars() {
+                self.virtual_keyboard.switch(kc.code, PressType::Pressed, time);
+                self.virtual_keyboard.switch(kc.code, PressType::Released, time);
+            }
+        }
+        let im = match self.imservice.as_mut() {
+            Some(im) => im,
+            None => return false,
+        };
+        let ok = if fresh || self.erase_keycode.is_none() {
+            im.delete_surrounding_text(edit.delete_bytes, 0)
+                .and_then(|()| im.commit_string(&text))
+                .and_then(|()| im.commit())
+                .is_ok()
+        } else {
+            im.commit_string(&text)
+                .and_then(|()| im.commit())
+                .is_ok()
+        };
+        let serial = im.serial();
+        if let Some(ac) = &mut self.autocorrect {
+            ac.our_serial = Some(serial);
+        }
+        ok
     }
 
     fn autocorrect_update_strip(&mut self) {
@@ -295,8 +333,10 @@ impl Submission {
             Some(p) => p,
             None => return,
         };
+        let _ = imservice;
         if let Some(edit) = ac.tracker.pick(&pick, &mut ac.engine) {
-            ac.apply(imservice, edit);
+            let time = self.last_time;
+            self.apply_edit(edit, time);
         }
         self.autocorrect_update_strip();
     }
@@ -311,8 +351,9 @@ impl Submission {
         time: Timestamp,
     ) {
         let mods_are_on = !self.modifiers_active.is_empty();
+        self.last_time = time;
 
-        if !mods_are_on && self.autocorrect_press(&data) {
+        if !mods_are_on && self.autocorrect_press(&data, time) {
             self.pressed.push((key_id, SubmittedAction::IMService));
             self.autocorrect_update_strip();
             return;
@@ -523,6 +564,11 @@ impl Submission {
             ))
             .collect();
         self.keymap_idx = None;
+        self.erase_keycode = layout.views.values()
+            .flat_map(|(_, view)| view.get_rows().iter())
+            .flat_map(|(_, row)| row.get_buttons().iter())
+            .find(|(_, b)| b.action == crate::action::Action::Erase && !b.keycodes.is_empty())
+            .map(|(_, b)| b.keycodes[0].clone());
 
         // This can probably be eliminated,
         // because key presses can trigger an update anyway.
