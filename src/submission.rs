@@ -240,6 +240,29 @@ pub struct Submission {
     erase_keycode: Option<KeyCode>,
     last_time: Timestamp,
     autocorrect: Option<AutoCorrect>,
+    /// The text of a BackSpace-fallback edit, held back until the key's
+    /// release (or the next key): the BackSpaces travel as key events and
+    /// the commit as input-method events, and clients that handle the two
+    /// on separate paths (Qt6) applied the commit first and then deleted
+    /// it ("tehthe " -> "teht").
+    pending: PendingCommit,
+}
+
+/// A commit that waits for the BackSpaces that precede it to be applied
+#[derive(Default, Debug, PartialEq)]
+pub struct PendingCommit(Option<CString>);
+
+impl PendingCommit {
+    /// Holds `text`; if one is already held (two edits in one tap) the
+    /// later one wins only after the earlier went out, so callers flush first.
+    fn hold(&mut self, text: CString) {
+        debug_assert!(self.0.is_none(), "flush before holding another commit");
+        self.0 = Some(text);
+    }
+
+    fn take(&mut self) -> Option<CString> {
+        self.0.take()
+    }
 }
 
 pub enum SubmitData<'a> {
@@ -260,6 +283,7 @@ impl Submission {
             erase_keycode: None,
             last_time: Timestamp(0),
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
+            pending: PendingCommit::default(),
         }
     }
 
@@ -322,25 +346,41 @@ impl Submission {
                 self.virtual_keyboard.switch(kc.code, PressType::Released, time);
             }
         }
+        if !(fresh || self.erase_keycode.is_none()) {
+            // BackSpaces went out as key events: the commit follows on the key's release
+            self.pending.hold(text);
+            return true;
+        }
         let im = match self.imservice.as_mut() {
             Some(im) => im,
             None => return false,
         };
-        let ok = if fresh || self.erase_keycode.is_none() {
-            im.delete_surrounding_text(edit.delete_bytes, 0)
-                .and_then(|()| im.commit_string(&text))
-                .and_then(|()| im.commit())
-                .is_ok()
-        } else {
-            im.commit_string(&text)
-                .and_then(|()| im.commit())
-                .is_ok()
-        };
+        let ok = im.delete_surrounding_text(edit.delete_bytes, 0)
+            .and_then(|()| im.commit_string(&text))
+            .and_then(|()| im.commit())
+            .is_ok();
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
             ac.our_serial = Some(serial);
         }
         ok
+    }
+
+    /// Sends the commit a BackSpace-fallback edit held back
+    fn flush_pending(&mut self) {
+        let text = match self.pending.take() {
+            Some(t) => t,
+            None => return,
+        };
+        let im = match self.imservice.as_mut() {
+            Some(im) => im,
+            None => return,
+        };
+        let _ = im.commit_string(&text).and_then(|()| im.commit());
+        let serial = im.serial();
+        if let Some(ac) = &mut self.autocorrect {
+            ac.our_serial = Some(serial);
+        }
     }
 
     fn autocorrect_update_strip(&mut self) {
@@ -350,6 +390,7 @@ impl Submission {
     }
 
     pub fn pick_suggestion(&mut self, index: usize) {
+        self.flush_pending();
         let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
             _ => return,
@@ -375,6 +416,7 @@ impl Submission {
         keycodes: &Vec<KeyCode>,
         time: Timestamp,
     ) {
+        self.flush_pending();
         let mods_are_on = !self.modifiers_active.is_empty();
         self.last_time = time;
 
@@ -462,6 +504,7 @@ impl Submission {
     }
     
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
+        self.flush_pending();
         let index = self.pressed.iter().position(|(id, _)| *id == key_id);
         if let Some(index) = index {
             let (_id, action) = self.pressed.remove(index);
@@ -603,5 +646,22 @@ impl Submission {
 
         // Reset modifiers when changing layouts.
         self.clear_all_modifiers();
+    }
+}
+
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    /// The BackSpace-fallback commit is held until flushed, once
+    #[test]
+    fn commit_waits_for_the_backspaces() {
+        let mut p = PendingCommit::default();
+        assert_eq!(p.take(), None);
+        p.hold(CString::new("the ").unwrap());
+        // nothing is sent while held: take() is what the key's release calls
+        assert_eq!(p.take(), Some(CString::new("the ").unwrap()));
+        assert_eq!(p.take(), None, "a held commit goes out once");
     }
 }
