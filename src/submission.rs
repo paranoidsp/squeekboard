@@ -29,6 +29,9 @@ use crate::layout;
 use crate::util::vec_remove;
 use crate::vkeyboard;
 use crate::vkeyboard::VirtualKeyboard;
+use crate::autocorrect;
+use crate::autocorrect::engine::{Engine, Pick, Strip};
+use crate::autocorrect::tracker::{Edit, Tracker};
 
 // traits
 use std::iter::FromIterator;
@@ -64,7 +67,147 @@ pub mod c {
             .map(|imservice| imservice.is_active());
         (Some(true) == active) as u8
     }
+
+    /// A tap on the suggestion strip (panel.c)
+    #[no_mangle]
+    pub extern "C"
+    fn submission_pick_suggestion(submission: Submission, index: u32) {
+        let submission = submission.clone_ref();
+        let mut submission = submission.borrow_mut();
+        submission.pick_suggestion(index as usize);
+    }
+
+    #[cfg(not(test))]
+    extern "C" {
+        /// panel.c: NULL hides a slot; middle_kind 0 plain, 1 bold (Space commits it)
+        pub fn squeek_suggestions_set(
+            left: *const std::os::raw::c_char,
+            middle: *const std::os::raw::c_char,
+            right: *const std::os::raw::c_char,
+            middle_bold: u32,
+        );
+    }
+
+    #[cfg(test)]
+    pub unsafe fn squeek_suggestions_set(
+        _l: *const std::os::raw::c_char,
+        _m: *const std::os::raw::c_char,
+        _r: *const std::os::raw::c_char,
+        _b: u32,
+    ) {}
 }
+
+/// Autocorrect state next to the submission (squeekboard-omamobile)
+struct AutoCorrect {
+    engine: Engine,
+    tracker: Tracker,
+    activations: u32,
+    /// imservice serial when we last committed; surrounding text from the
+    /// same serial does not include our commit yet
+    our_serial: Option<u32>,
+    strip: Strip,
+    settings: Option<gio::Settings>,
+}
+
+impl AutoCorrect {
+    fn load() -> Option<AutoCorrect> {
+        if std::env::var_os("SQUEEKBOARD_NO_AUTOCORRECT").is_some() {
+            return None;
+        }
+        let engine = autocorrect::load_engine()?;
+        // Our keys exist only in squeekboard-omamobile's schema
+        let settings = gio::SettingsSchemaSource::default()
+            .and_then(|src| src.lookup("sm.puri.Squeekboard", true))
+            .filter(|schema| schema.has_key("autocorrect") && schema.has_key("suggestions"))
+            .map(|_| gio::Settings::new("sm.puri.Squeekboard"));
+        Some(AutoCorrect {
+            engine,
+            tracker: Tracker::new(),
+            activations: 0,
+            our_serial: None,
+            strip: [None, None, None],
+            settings,
+        })
+    }
+
+    fn setting(&self, key: &str) -> bool {
+        use gio::prelude::SettingsExt;
+        self.settings.as_ref().map(|s| s.boolean(key)).unwrap_or(true)
+    }
+
+    /// (autocorrect, suggestions) for this text field
+    fn wanted(&self, imservice: &IMService) -> (bool, bool) {
+        use imservice::{ContentHint, ContentPurpose};
+        if !imservice.is_active()
+            || imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) {
+            return (false, false);
+        }
+        let (ac, sugg) = match imservice.purpose() {
+            ContentPurpose::Normal | ContentPurpose::Alpha => (true, true),
+            ContentPurpose::Name => (false, true),
+            _ => (false, false),
+        };
+        let sugg = sugg && self.setting("suggestions");
+        (ac && self.setting("autocorrect"), sugg)
+    }
+
+    /// Follows focus changes and cursor moves the app reports
+    fn sync(&mut self, imservice: &IMService) {
+        if imservice.activations() != self.activations {
+            self.activations = imservice.activations();
+            self.tracker.reset();
+            self.our_serial = None;
+        }
+        if self.our_serial == Some(imservice.serial()) || !imservice.changed_by_other() {
+            return;
+        }
+        if let Some(before) = imservice.text_before_cursor() {
+            self.tracker.adopt(&before);
+        }
+    }
+
+    fn apply(&mut self, imservice: &mut IMService, edit: Edit) -> bool {
+        let text = match CString::new(edit.insert) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let ok = imservice.delete_surrounding_text(edit.delete_bytes, 0)
+            .and_then(|()| imservice.commit_string(&text))
+            .and_then(|()| imservice.commit())
+            .is_ok();
+        self.our_serial = Some(imservice.serial());
+        ok
+    }
+
+    fn update_strip(&mut self, imservice: Option<&IMService>) {
+        let strip = match imservice {
+            Some(im) => {
+                let (ac, sugg) = self.wanted(im);
+                if sugg {
+                    let before = im.text_before_cursor();
+                    self.tracker.strip(&self.engine, ac, before.as_deref())
+                } else {
+                    [None, None, None]
+                }
+            },
+            None => [None, None, None],
+        };
+        if strip == self.strip {
+            return;
+        }
+        let labels: Vec<Option<CString>> = strip.iter()
+            .map(|p| p.as_ref().and_then(|p| CString::new(p.label()).ok()))
+            .collect();
+        let ptr = |c: &Option<CString>| c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
+        // bold middle when Space will replace the word with it
+        let bold = matches!((&strip[0], &strip[1]), (Some(Pick::Verbatim(_)), Some(Pick::Word(_))));
+        unsafe {
+            c::squeek_suggestions_set(ptr(&labels[0]), ptr(&labels[1]), ptr(&labels[2]), bold as u32);
+        }
+        self.strip = strip;
+    }
+}
+
 
 #[derive(Clone, Copy)]
 pub struct Timestamp(pub u32);
@@ -83,6 +226,7 @@ pub struct Submission {
     pressed: Vec<(KeyStateId, SubmittedAction)>,
     keymap_fds: Vec<vkeyboard::c::KeyMap>,
     keymap_idx: Option<usize>,
+    autocorrect: Option<AutoCorrect>,
 }
 
 pub enum SubmitData<'a> {
@@ -100,7 +244,61 @@ impl Submission {
             pressed: Vec::new(),
             keymap_fds: Vec::new(),
             keymap_idx: None,
+            autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
         }
+    }
+
+    /// Autocorrect's look at a key before it goes out. True if it sent
+    /// something else in its place (a correction, an undo).
+    fn autocorrect_press(&mut self, data: &SubmitData) -> bool {
+        let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
+            (Some(ac), Some(im)) if im.is_active() => (ac, im),
+            _ => return false,
+        };
+        ac.sync(imservice);
+        let (want_ac, _) = ac.wanted(imservice);
+        let before = imservice.text_before_cursor();
+        let edit = match data {
+            SubmitData::Text(text) => match text.to_str() {
+                Ok(t) => ac.tracker.on_text(t, &ac.engine, want_ac, before.as_deref()),
+                Err(_) => { ac.tracker.reset(); None },
+            },
+            SubmitData::Erase => {
+                if want_ac { ac.tracker.on_erase(&mut ac.engine) } else { ac.tracker.on_erase_plain(); None }
+            },
+            SubmitData::Keycodes => { ac.tracker.reset(); None },
+        };
+        match edit {
+            Some(edit) => ac.apply(imservice, edit),
+            None => {
+                if let SubmitData::Text(_) = data {
+                    // the text goes out as usual; mark it ours for sync()
+                    ac.our_serial = Some(imservice.serial());
+                }
+                false
+            },
+        }
+    }
+
+    fn autocorrect_update_strip(&mut self) {
+        if let Some(ac) = &mut self.autocorrect {
+            ac.update_strip(self.imservice.as_deref());
+        }
+    }
+
+    pub fn pick_suggestion(&mut self, index: usize) {
+        let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
+            (Some(ac), Some(im)) if im.is_active() => (ac, im),
+            _ => return,
+        };
+        let pick = match ac.strip.get(index).cloned().flatten() {
+            Some(p) => p,
+            None => return,
+        };
+        if let Some(edit) = ac.tracker.pick(&pick, &mut ac.engine) {
+            ac.apply(imservice, edit);
+        }
+        self.autocorrect_update_strip();
     }
 
     /// Sends a submit text event if possible;
@@ -113,6 +311,15 @@ impl Submission {
         time: Timestamp,
     ) {
         let mods_are_on = !self.modifiers_active.is_empty();
+
+        if !mods_are_on && self.autocorrect_press(&data) {
+            self.pressed.push((key_id, SubmittedAction::IMService));
+            self.autocorrect_update_strip();
+            return;
+        }
+        if mods_are_on {
+            if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+        }
 
         let was_committed_as_text = match (&mut self.imservice, mods_are_on) {
             (Some(imservice), false) => {
@@ -185,6 +392,7 @@ impl Submission {
         };
         
         self.pressed.push((key_id, submit_action));
+        self.autocorrect_update_strip();
     }
     
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {

@@ -433,11 +433,13 @@ Outcome:
                            else {px_size.height / 2}
                            };
 
+                // squeekboard-omamobile: the suggestion strip sits on top of the keys
+                let strip_px = crate::autocorrect::squeek_suggestions_strip_height() * output.scale as u32;
                 (
                     PixelSize {
                         scale_factor: output.scale as u32,
                         // Set the height of the panel for the layout.
-                        pixels: if screen_width < screen_height {
+                        pixels: strip_px + if screen_width < screen_height {
                                  cmp::min((panel_height as f64 * scale_setting_vertical) as u32,
                                         (px_size.height as f64 * (2.0 / 3.0)) as u32)
                                         }

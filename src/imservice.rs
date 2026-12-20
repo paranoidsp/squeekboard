@@ -94,6 +94,7 @@ pub mod c {
                 .expect("Received invalid string")
                 .expect("Received null string"),
             surrounding_cursor: cursor,
+            surrounding_known: true,
             ..imservice.pending.clone()
         };
     }
@@ -153,6 +154,9 @@ pub mod c {
     {
         let imservice = check_imservice(imservice, im).unwrap();
 
+        if imservice.pending.active && !imservice.current.active {
+            imservice.activations += Wrapping(1u32);
+        }
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
@@ -300,6 +304,8 @@ impl TryFrom<u32> for ChangeCause {
 struct IMProtocolState {
     surrounding_text: CString,
     surrounding_cursor: u32,
+    /// The app sent surrounding text since activation
+    surrounding_known: bool,
     content_purpose: ContentPurpose,
     content_hint: ContentHint,
     text_change_cause: ChangeCause,
@@ -311,6 +317,7 @@ impl Default for IMProtocolState {
         IMProtocolState {
             surrounding_text: CString::default(),
             surrounding_cursor: 0, // TODO: mark that there's no cursor
+            surrounding_known: false,
             content_hint: ContentHint::NONE,
             content_purpose: ContentPurpose::Normal,
             text_change_cause: ChangeCause::InputMethod,
@@ -328,6 +335,8 @@ pub struct IMService {
     current: IMProtocolState, // turn current into an idiomatic representation?
     preedit_string: String,
     serial: Wrapping<u32>,
+    /// Counts activations (a new text field), for the autocorrect tracker
+    activations: Wrapping<u32>,
 }
 
 pub enum SubmitError {
@@ -349,6 +358,7 @@ impl IMService {
             current: IMProtocolState::default(),
             preedit_string: String::new(),
             serial: Wrapping(0u32),
+            activations: Wrapping(0u32),
         });
         unsafe {
             c::imservice_connect_listeners(
@@ -404,6 +414,24 @@ impl IMService {
     pub fn is_active(&self) -> bool {
         self.current.active
     }
+
+    /// The app's text before the cursor, if it sends surrounding text
+    pub fn text_before_cursor(&self) -> Option<String> {
+        if !self.current.surrounding_known { return None; }
+        let bytes = self.current.surrounding_text.as_bytes();
+        let cursor = (self.current.surrounding_cursor as usize).min(bytes.len());
+        std::str::from_utf8(&bytes[..cursor]).ok().map(String::from)
+    }
+
+    /// The last surrounding-text change was not ours (cursor moved, app edit)
+    pub fn changed_by_other(&self) -> bool {
+        matches!(self.current.text_change_cause, ChangeCause::Other)
+    }
+
+    pub fn serial(&self) -> u32 { self.serial.0 }
+    pub fn activations(&self) -> u32 { self.activations.0 }
+    pub fn purpose(&self) -> ContentPurpose { self.current.content_purpose }
+    pub fn hint(&self) -> ContentHint { self.current.content_hint }
 
     fn send_event(&self) {
         let state = &self.current;

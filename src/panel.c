@@ -41,6 +41,99 @@ on_surface_configure(struct squeek_panel_manager *self, PhoshLayerSurface *surfa
     squeek_panel_manager_configured(self, width, height);
 }
 
+/* squeekboard-omamobile: the suggestion strip above the keys.
+ * Rust (submission.rs) fills it through squeek_suggestions_set
+ * and gets taps through submission_pick_suggestion. */
+
+/// Defined in Rust: logical height of the strip, 0 when it is off
+uint32_t squeek_suggestions_strip_height(void);
+void submission_pick_suggestion(struct submission *submission, uint32_t index);
+
+static GtkWidget *suggestion_buttons[3];
+static struct submission *suggestion_submission;
+
+static const char SUGGESTIONS_CSS[] =
+    "#squeek-suggestions {"
+    "  background-color: mix(@theme_base_color, @theme_fg_color, 0.1);"
+    "  padding: 0 4px;"
+    "}"
+    "#squeek-suggestions button {"
+    "  background: none; border: none; box-shadow: none;"
+    "  color: @theme_fg_color; font-size: 1.1em; padding: 0 6px; min-height: 0;"
+    "  border-radius: 6px;"
+    "}"
+    "#squeek-suggestions button:active { background: alpha(@theme_fg_color, 0.11); }"
+    "#squeek-suggestions button.bold { font-weight: bold; }"
+    "#squeek-suggestions separator { background: alpha(@theme_fg_color, 0.15); margin: 8px 0; min-width: 1px; }";
+
+static void
+on_suggestion_clicked (GtkButton *button, gpointer data)
+{
+    (void)button;
+    if (suggestion_submission) {
+        submission_pick_suggestion(suggestion_submission, GPOINTER_TO_UINT(data));
+    }
+}
+
+/// Called from Rust. NULL empties a slot.
+void
+squeek_suggestions_set (const char *left, const char *middle, const char *right, uint32_t middle_bold)
+{
+    const char *labels[3] = { left, middle, right };
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *b = suggestion_buttons[i];
+        if (!b) {
+            continue;
+        }
+        gtk_button_set_label (GTK_BUTTON(b), labels[i] ? labels[i] : "");
+        gtk_widget_set_sensitive (b, labels[i] != NULL);
+        GtkWidget *label = gtk_bin_get_child (GTK_BIN(b));
+        if (GTK_IS_LABEL(label)) {
+            gtk_label_set_ellipsize (GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+        }
+    }
+    if (suggestion_buttons[1]) {
+        GtkStyleContext *ctx = gtk_widget_get_style_context (suggestion_buttons[1]);
+        if (middle_bold) {
+            gtk_style_context_add_class (ctx, "bold");
+        } else {
+            gtk_style_context_remove_class (ctx, "bold");
+        }
+    }
+}
+
+static GtkWidget *
+make_suggestions (struct submission *submission, uint32_t height)
+{
+    static gboolean css_loaded = FALSE;
+    if (!css_loaded) {
+        GtkCssProvider *css = gtk_css_provider_new ();
+        gtk_css_provider_load_from_data (css, SUGGESTIONS_CSS, -1, NULL);
+        gtk_style_context_add_provider_for_screen (gdk_screen_get_default (),
+            GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_object_unref (css);
+        css_loaded = TRUE;
+    }
+    suggestion_submission = submission;
+    GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_name (box, "squeek-suggestions");
+    gtk_widget_set_size_request (box, -1, (gint)height);
+    for (int i = 0; i < 3; i++) {
+        if (i > 0) {
+            gtk_box_pack_start (GTK_BOX(box), gtk_separator_new (GTK_ORIENTATION_VERTICAL), FALSE, FALSE, 0);
+        }
+        GtkWidget *b = gtk_button_new_with_label ("");
+        gtk_widget_set_can_focus (b, FALSE);
+        gtk_button_set_relief (GTK_BUTTON(b), GTK_RELIEF_NONE);
+        gtk_widget_set_sensitive (b, FALSE);
+        g_signal_connect (b, "clicked", G_CALLBACK(on_suggestion_clicked), GUINT_TO_POINTER(i));
+        gtk_box_pack_start (GTK_BOX(box), b, TRUE, TRUE, 0);
+        gtk_box_set_homogeneous (GTK_BOX(box), FALSE);
+        suggestion_buttons[i] = b;
+    }
+    return box;
+}
+
 static void
 make_widget (struct panel_manager *self)
 {
@@ -50,8 +143,17 @@ make_widget (struct panel_manager *self)
     self->widget = eek_gtk_keyboard_new (self->state, self->submission, self->state_manager, self->popover);
 
     gtk_widget_set_has_tooltip (self->widget, TRUE);
-    gtk_container_add (GTK_CONTAINER(self->window), self->widget);
-    gtk_widget_show_all(self->widget);
+    uint32_t strip = squeek_suggestions_strip_height ();
+    if (strip > 0) {
+        GtkWidget *vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_pack_start (GTK_BOX(vbox), make_suggestions (self->submission, strip), FALSE, FALSE, 0);
+        gtk_box_pack_start (GTK_BOX(vbox), self->widget, TRUE, TRUE, 0);
+        gtk_container_add (GTK_CONTAINER(self->window), vbox);
+        gtk_widget_show_all (vbox);
+    } else {
+        gtk_container_add (GTK_CONTAINER(self->window), self->widget);
+        gtk_widget_show_all(self->widget);
+    }
 }
 
 

@@ -32,6 +32,12 @@ install_data(
   install_dir: 'share/glib-2.0/schemas'
 )
 
+# squeekboard-omamobile: the autocorrect word list (tools/gen-lexicon.py)
+install_data(
+  'words/en.txt',
+  install_dir: get_option('datadir') / 'squeekboard' / 'words'
+)
+
 squeekboard_resources = gnome.compile_resources(
    'squeekboard-resources',
    'squeekboard.gresources.xml',

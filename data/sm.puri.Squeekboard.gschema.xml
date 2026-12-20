@@ -36,6 +36,24 @@
         It can be useful to deactivate this while designing layouts.
       </description>
     </key>
+    <key name='autocorrect' type='b'>
+      <default>true</default>
+      <summary>Correct misspelled words on Space and punctuation</summary>
+      <description>
+        squeekboard-omamobile: replaces an unknown word with the closest common
+        word when Space or . , ! ? ; : is pressed. Backspace right after undoes
+        it and remembers the word. Never in password, URL, email, number or
+        terminal fields.
+      </description>
+    </key>
+    <key name='suggestions' type='b'>
+      <default>true</default>
+      <summary>Show the word suggestion strip above the keys</summary>
+      <description>
+        squeekboard-omamobile: three suggestions for the word being typed; the
+        middle one is what Space commits. Takes effect when squeekboard restarts.
+      </description>
+    </key>
   </schema>
 </schemalist>
 

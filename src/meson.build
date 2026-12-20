@@ -46,6 +46,7 @@ deps = [
   dependency('gtk+-3.0', version: '>=3.0'),
   dependency('libbsd'),
   dependency('libfeedback-0.0'),
+  dependency('hunspell'), # squeekboard-omamobile autocorrect
   dependency('wayland-client', version: '>=1.14'),
   dependency('xkbcommon'),
   cc.find_library('m'),

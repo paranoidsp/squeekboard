@@ -30,6 +30,40 @@ fn read_lexicon(lang: &str) -> Option<String> {
     dirs.iter().filter_map(|d| std::fs::read_to_string(d.join(format!("{}.txt", lang))).ok()).next()
 }
 
+/// Logical height of the suggestion strip (panel.c draws it, state.rs adds it
+/// to the panel so the keys keep their size)
+pub const STRIP_HEIGHT: u32 = 44;
+
+fn setting_on(key: &str) -> bool {
+    use gio::prelude::SettingsExt;
+    match gio::SettingsSchemaSource::default()
+        .and_then(|src| src.lookup("sm.puri.Squeekboard", true))
+    {
+        Some(schema) if schema.has_key(key) => gio::Settings::new("sm.puri.Squeekboard").boolean(key),
+        _ => true,
+    }
+}
+
+/// The strip is shown: suggestions on, word list installed
+pub fn strip_enabled() -> bool {
+    std::env::var_os("SQUEEKBOARD_NO_AUTOCORRECT").is_none()
+        && read_lexicon_path("en").is_some()
+        && setting_on("suggestions")
+}
+
+#[no_mangle]
+pub extern "C" fn squeek_suggestions_strip_height() -> u32 {
+    if strip_enabled() { STRIP_HEIGHT } else { 0 }
+}
+
+fn read_lexicon_path(lang: &str) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = match std::env::var_os("SQUEEKBOARD_WORDS_DIR") {
+        Some(d) => vec![PathBuf::from(d)],
+        None => WORDS_DIRS.iter().map(PathBuf::from).collect(),
+    };
+    dirs.iter().map(|d| d.join(format!("{}.txt", lang))).find(|p| p.exists())
+}
+
 /// Loads the English engine. None if the word list is missing.
 pub fn load_engine() -> Option<Engine> {
     let lex = Lexicon::parse(&read_lexicon("en")?);
