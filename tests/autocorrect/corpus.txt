@@ -1,0 +1,78 @@
+# Autocorrect corpus: "<text before Space> -> <what the last word becomes>", "=" means leave it.
+# Typos (Stevia 2026-12-15 set first)
+teh -> the
+thr -> the
+yiu -> you
+helo -> hello
+recieve -> receive
+dont -> don't
+smoither -> smoother
+Teh -> The
+Dont -> Don't
+im -> I'm
+i -> I
+cant -> can't
+didnt -> didn't
+wierd -> weird
+definately -> definitely
+becuase -> because
+tommorow -> tomorrow
+accomodate -> accommodate
+seperate -> separate
+thanks for teh -> the
+I will cal -> =
+see you tomorow -> tomorrow
+waht -> what
+whta -> what
+knwo -> know
+jsut -> just
+abd -> and
+adn -> and
+ot -> to
+fo -> of
+hte -> the
+taht -> that
+woudl -> would
+peopel -> people
+becasue -> because
+beleive -> believe
+goign -> going
+realy -> really
+hapy -> happy
+helllo -> hello
+keybaord -> keyboard
+mesage -> message
+# Never correct: valid words
+the -> =
+their -> =
+there -> =
+its -> =
+well -> =
+were -> =
+hello -> =
+Monday -> =
+running -> =
+# Never correct: case, code, URLs, paths, mail, numbers
+API -> =
+SSH -> =
+USB -> =
+myVar -> =
+iPhone -> =
+foo_bar -> =
+v2 -> =
+a/b -> =
+example.co -> =
+github.com/teh -> =
+u@h -> =
+-f -> =
+--verbos -> =
+~/scr -> =
+http://teh -> =
+x2 -> =
+# Never correct: unfamiliar names (no close common word)
+karvi -> =
+phoc -> =
+hyprland -> =
+squeekboard -> =
+# Never correct: typed twice (the same word earlier in the text)
+I said teh and teh -> =

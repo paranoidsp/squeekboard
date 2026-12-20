@@ -25,6 +25,7 @@ mod logging;
 mod action;
 pub mod actors;
 mod animation;
+pub mod autocorrect;
 pub mod data;
 mod drawing;
 mod event_loop;

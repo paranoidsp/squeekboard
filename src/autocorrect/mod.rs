@@ -1,0 +1,154 @@
+/*! Autocorrect and word suggestions (squeekboard-omamobile).
+ *
+ * `engine` decides; `tracker` follows the word being typed and turns
+ * decisions into input-method requests; the strip is drawn in panel.c.
+ */
+
+pub mod engine;
+pub mod hunspell;
+pub mod tracker;
+
+use std::path::PathBuf;
+
+use self::engine::{Engine, Lexicon, Personal, Speller};
+
+/// Data directory for the word lists
+const WORDS_DIRS: &[&str] = &["/usr/share/squeekboard/words"];
+
+pub fn personal_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|d| d.join("squeekboard/personal-words.txt"))
+}
+
+fn read_lexicon(lang: &str) -> Option<String> {
+    let dirs: Vec<PathBuf> = match std::env::var_os("SQUEEKBOARD_WORDS_DIR") {
+        Some(d) => vec![PathBuf::from(d)],
+        None => WORDS_DIRS.iter().map(PathBuf::from).collect(),
+    };
+    dirs.iter().filter_map(|d| std::fs::read_to_string(d.join(format!("{}.txt", lang))).ok()).next()
+}
+
+/// Loads the English engine. None if the word list is missing.
+pub fn load_engine() -> Option<Engine> {
+    let lex = Lexicon::parse(&read_lexicon("en")?);
+    let speller = hunspell::Hunspell::find("en_US").map(|h| Box::new(h) as Box<dyn Speller>);
+    if speller.is_none() {
+        eprintln!("squeekboard: autocorrect: no hunspell en_US dictionary, using the word list only");
+    }
+    Some(Engine::new(lex, speller, Personal::load(personal_path())))
+}
+
+/// The word right before the cursor, and the token (since whitespace) holding it.
+/// Leading apostrophes/quotes belong to the token, not the word.
+pub fn split_tail(before_cursor: &str) -> (&str, &str) {
+    let token_start = before_cursor
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let token = &before_cursor[token_start..];
+    let mut word_start = token.len();
+    for (i, c) in token.char_indices().rev() {
+        if engine::is_word_char(c) { word_start = i; } else { break; }
+    }
+    let mut word = &token[word_start..];
+    while word.starts_with('\'') { word = &word[1..]; }
+    (word, token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::engine::{Context, Pick};
+
+    #[test]
+    fn tails() {
+        assert_eq!(split_tail("hello wor"), ("wor", "wor"));
+        assert_eq!(split_tail("see example.co"), ("co", "example.co"));
+        assert_eq!(split_tail("he said 'teh"), ("teh", "'teh"));
+        assert_eq!(split_tail("don't"), ("don't", "don't"));
+        assert_eq!(split_tail("a "), ("", ""));
+        assert_eq!(split_tail(""), ("", ""));
+    }
+
+    /// Corpus test with the real word list and hunspell.
+    /// Needs SQUEEKBOARD_WORDS_DIR (default data/words) and a hunspell
+    /// en_US dictionary (SQUEEKBOARD_HUNSPELL_DIR); skipped without them.
+    fn real_engine() -> Option<Engine> {
+        if std::env::var_os("SQUEEKBOARD_WORDS_DIR").is_none() {
+            std::env::set_var("SQUEEKBOARD_WORDS_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/data/words"));
+        }
+        let lex = Lexicon::parse(&read_lexicon("en")?);
+        let sp = hunspell::Hunspell::find("en_US")?;
+        Some(Engine::new(lex, Some(Box::new(sp)), Personal::load(None)))
+    }
+
+    fn fix(e: &Engine, text: &str) -> Option<String> {
+        let (before, tail) = match text.rfind(' ') {
+            Some(i) => (&text[..i + 1], &text[i + 1..]),
+            None => ("", text),
+        };
+        let (word, token) = split_tail(tail);
+        e.correction(word, &Context { token, before: Some(before) })
+    }
+
+    #[test]
+    fn corpus() {
+        let e = match real_engine() {
+            Some(e) => e,
+            None => { eprintln!("SKIP corpus: no dictionary"); return; }
+        };
+        let corpus = include_str!("../../tests/autocorrect/corpus.txt");
+        let mut fails = Vec::new();
+        let mut n = 0;
+        for line in corpus.lines() {
+            let line = line.trim_end();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            let (input, expect) = line.split_once(" -> ").expect("corpus line: input -> expected|=");
+            n += 1;
+            let got = fix(&e, input);
+            let ok = match expect {
+                "=" => got.is_none(),
+                exp => got.as_deref() == Some(exp),
+            };
+            if !ok { fails.push(format!("{:?} -> expected {} got {:?}", input, expect, got)); }
+        }
+        eprintln!("corpus: {}/{} ok", n - fails.len(), n);
+        assert!(fails.is_empty(), "corpus failures:\n{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn strip_shape() {
+        let e = match real_engine() { Some(e) => e, None => return };
+        let s = e.strip("teh", &Context::bare("teh"), true);
+        assert_eq!(s[0], Some(Pick::Verbatim("teh".into())));
+        assert_eq!(s[1], Some(Pick::Word("the".into())));
+        let s = e.strip("hel", &Context::bare("hel"), true);
+        assert!(s.iter().flatten().any(|p| *p == Pick::Word("help".into())), "{:?}", s);
+        let s = e.strip("hello", &Context::bare("hello"), true);
+        assert_eq!(s[1], Some(Pick::Word("hello".into())));
+    }
+
+    #[test]
+    fn personal_words_stop_corrections() {
+        let mut e = match real_engine() { Some(e) => e, None => return };
+        assert_eq!(e.correction("phonr", &Context::bare("phonr")).as_deref(), Some("phone"));
+        e.personal.add("phonr");
+        assert_eq!(e.correction("phonr", &Context::bare("phonr")), None);
+    }
+
+    #[test]
+    fn speed() {
+        let e = match real_engine() { Some(e) => e, None => return };
+        let t = std::time::Instant::now();
+        for w in ["teh", "recieve", "definately", "accomodate", "thsi", "qwzx", "tommorow"] {
+            let t1 = std::time::Instant::now();
+            let _ = e.strip(w, &Context::bare(w), true);
+            eprintln!("strip {} {:?}", w, t1.elapsed());
+        }
+        eprintln!("7 strips in {:?}", t.elapsed());
+    }
+}

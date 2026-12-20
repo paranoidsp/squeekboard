@@ -1,0 +1,505 @@
+/*! The correction engine: no GTK, no Wayland, testable on the host.
+ *
+ * Lexicon: "word count" lines (data/words/en.txt), most frequent first.
+ * A word is "known" if the lexicon, the personal dictionary or hunspell
+ * accepts it. Unknown words are corrected to the best lexicon candidate
+ * by a QWERTY-weighted Damerau-Levenshtein distance minus a frequency bonus,
+ * if the distance is below a length-scaled threshold (after the 2026-12-15
+ * Stevia patch in mobile-os). Hunspell suggestions are a fallback.
+ */
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
+/// Spell checker interface, so tests can run without hunspell.
+pub trait Speller {
+    fn spell(&self, word: &str) -> bool;
+    fn suggest(&self, word: &str) -> Vec<String>;
+}
+
+impl Speller for super::hunspell::Hunspell {
+    fn spell(&self, word: &str) -> bool { super::hunspell::Hunspell::spell(self, word) }
+    fn suggest(&self, word: &str) -> Vec<String> { super::hunspell::Hunspell::suggest(self, word) }
+}
+
+struct Entry {
+    /// As it should be written ("I", "Monday", "don't")
+    display: String,
+    lower: String,
+    chars: Vec<char>,
+    freq: u32,
+}
+
+pub struct Lexicon {
+    entries: Vec<Entry>,
+    /// Indices into entries, sorted by `lower`
+    sorted: Vec<usize>,
+    by_lower: HashMap<String, usize>,
+    log_max: f32,
+}
+
+impl Lexicon {
+    pub fn parse(text: &str) -> Lexicon {
+        let mut entries = Vec::new();
+        let mut by_lower = HashMap::new();
+        for line in text.lines() {
+            if line.starts_with('#') { continue; }
+            let mut it = line.split_whitespace();
+            let (w, f) = match (it.next(), it.next()) {
+                (Some(w), Some(f)) => (w, f.parse::<u32>().unwrap_or(1)),
+                (Some(w), None) => (w, 1),
+                _ => continue,
+            };
+            let lower = w.to_lowercase();
+            if by_lower.contains_key(&lower) { continue; }
+            by_lower.insert(lower.clone(), entries.len());
+            let chars = lower.chars().collect();
+            entries.push(Entry { display: w.to_string(), lower, chars, freq: f.max(1) });
+        }
+        let mut sorted: Vec<usize> = (0..entries.len()).collect();
+        sorted.sort_by(|a, b| entries[*a].lower.cmp(&entries[*b].lower));
+        let max = entries.iter().map(|e| e.freq).max().unwrap_or(1).max(2);
+        Lexicon { entries, sorted, by_lower, log_max: (max as f32).ln() }
+    }
+
+    pub fn len(&self) -> usize { self.entries.len() }
+
+    fn get_ranked(&self, lower: &str) -> Option<(usize, &Entry)> {
+        self.by_lower.get(lower).map(|i| (*i, &self.entries[*i]))
+    }
+
+    fn get(&self, lower: &str) -> Option<&Entry> {
+        self.by_lower.get(lower).map(|i| &self.entries[*i])
+    }
+
+    fn freq_bonus(&self, freq: u32) -> f32 {
+        (freq as f32).ln().max(0.0) / self.log_max
+    }
+
+    /// Entries starting with `prefix` (lowercase), most frequent first.
+    fn completions(&self, prefix: &str, limit: usize) -> Vec<&Entry> {
+        let start = self.sorted.partition_point(|i| self.entries[*i].lower.as_str() < prefix);
+        let mut found: Vec<&Entry> = self.sorted[start..].iter()
+            .map(|i| &self.entries[*i])
+            .take_while(|e| e.lower.starts_with(prefix))
+            .collect();
+        found.sort_by(|a, b| b.freq.cmp(&a.freq));
+        found.truncate(limit);
+        found
+    }
+}
+
+// ---- keyboard geometry ----
+
+const ROWS: [(&str, f32); 3] = [("qwertyuiop", 0.0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.0)];
+
+fn key_pos(c: char) -> Option<(f32, f32)> {
+    for (y, (row, off)) in ROWS.iter().enumerate() {
+        if let Some(x) = row.find(c) {
+            return Some((x as f32 + off, y as f32));
+        }
+    }
+    None
+}
+
+fn neighbours(a: char, b: char) -> bool {
+    static TABLE: std::sync::OnceLock<[[bool; 26]; 26]> = std::sync::OnceLock::new();
+    let idx = |c: char| if c.is_ascii_lowercase() { Some(c as usize - 'a' as usize) } else { None };
+    match (idx(a), idx(b)) {
+        (Some(x), Some(y)) => TABLE.get_or_init(|| {
+            let mut t = [[false; 26]; 26];
+            for i in 0..26u8 {
+                for j in 0..26u8 {
+                    t[i as usize][j as usize] = neighbours_geom((b'a' + i) as char, (b'a' + j) as char);
+                }
+            }
+            t
+        })[x][y],
+        _ => neighbours_geom(a, b),
+    }
+}
+
+fn neighbours_geom(a: char, b: char) -> bool {
+    match (key_pos(a), key_pos(b)) {
+        (Some((ax, ay)), Some((bx, by))) => {
+            let d = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+            d > 0.0 && d <= 1.2
+        }
+        _ => false,
+    }
+}
+
+const SUB_NEAR: f32 = 0.5;
+const SUB_FAR: f32 = 1.0;
+const INDEL: f32 = 1.0;
+const INDEL_DOUBLE: f32 = 0.4;
+const INDEL_APOS: f32 = 0.2;
+const TRANSPOSE: f32 = 0.45;
+
+/// Weighted optimal-string-alignment distance from what was typed
+/// to a candidate. Both lowercase. Returns > max if it exceeds max.
+pub fn distance(typed: &str, cand: &str, max: f32) -> f32 {
+    let t: Vec<char> = typed.chars().collect();
+    let c: Vec<char> = cand.chars().collect();
+    distance_chars(&t, &c, max)
+}
+
+const MAXW: usize = 40;
+
+/// `distance` on char slices, without allocating (words up to 39 chars)
+pub fn distance_chars(t: &[char], c: &[char], max: f32) -> f32 {
+    let (n, m) = (t.len(), c.len());
+    if n >= MAXW || m >= MAXW { return max + 1.0; }
+    let big = max + 1.0;
+    // cost of deleting typed[i-1] (an extra key)
+    let del = |i: usize| -> f32 {
+        let ch = t[i - 1];
+        if ch == '\'' { INDEL_APOS }
+        else if i >= 2 && t[i - 2] == ch { INDEL_DOUBLE }
+        else { INDEL }
+    };
+    // cost of inserting cand[j-1] (a missed key)
+    let ins = |j: usize| -> f32 {
+        let ch = c[j - 1];
+        if ch == '\'' { INDEL_APOS }
+        else if j >= 2 && c[j - 2] == ch { INDEL_DOUBLE }
+        else { INDEL }
+    };
+    let mut d = [[0f32; MAXW]; MAXW];
+    for i in 1..=n { d[i][0] = d[i - 1][0] + del(i); }
+    for j in 1..=m { d[0][j] = d[0][j - 1] + ins(j); }
+    for i in 1..=n {
+        let mut row_min = f32::MAX;
+        for j in 1..=m {
+            let sub = if t[i - 1] == c[j - 1] { 0.0 }
+                else if neighbours(t[i - 1], c[j - 1]) { SUB_NEAR }
+                else { SUB_FAR };
+            let mut v = (d[i - 1][j - 1] + sub)
+                .min(d[i - 1][j] + del(i))
+                .min(d[i][j - 1] + ins(j));
+            if i > 1 && j > 1 && t[i - 1] == c[j - 2] && t[i - 2] == c[j - 1] && t[i - 1] != t[i - 2] {
+                v = v.min(d[i - 2][j - 2] + TRANSPOSE);
+            }
+            d[i][j] = v;
+            row_min = row_min.min(v).min(d[i][0]);
+        }
+        if row_min > max { return big; }
+    }
+    d[n][m]
+}
+
+/// Apostrophe-less spellings that are words of their own to hunspell
+/// but almost always mean the contraction when typed on a phone
+const CONTRACTIONS: &[(&str, &str)] = &[
+    ("im", "I'm"), ("ive", "I've"), ("cant", "can't"), ("wont", "won't"),
+    ("dont", "don't"), ("didnt", "didn't"), ("doesnt", "doesn't"), ("isnt", "isn't"),
+    ("arent", "aren't"), ("wasnt", "wasn't"), ("werent", "weren't"), ("havent", "haven't"),
+    ("hasnt", "hasn't"), ("hadnt", "hadn't"), ("couldnt", "couldn't"), ("wouldnt", "wouldn't"),
+    ("shouldnt", "shouldn't"), ("youre", "you're"), ("youve", "you've"), ("theyre", "they're"),
+    ("theyve", "they've"), ("thats", "that's"), ("whats", "what's"), ("shes", "she's"),
+    ("theres", "there's"), ("wheres", "where's"), ("hows", "how's"), ("aint", "ain't"),
+    ("youll", "you'll"), ("theyll", "they'll"),
+];
+
+/// Largest distance accepted for an autocorrection, by typed length
+fn threshold(len: usize) -> f32 {
+    match len {
+        0..=1 => 0.0,
+        2..=5 => 1.0,
+        6..=7 => 1.5,
+        _ => 2.0,
+    }
+}
+
+const FREQ_WEIGHT: f32 = 0.8;
+
+/// Frequency bonus below which a word only takes cheap (neighbour/double/
+/// transposition) corrections; 0.5 is about 5000 in the subtitle counts
+const RARE_BONUS: f32 = 0.5;
+
+/// Only common names get their capital fixed ("monday" -> "Monday", "i" -> "I")
+const CASE_FIX_RANK: usize = 3000;
+
+// ---- case ----
+
+fn is_all_upper(w: &str) -> bool {
+    w.chars().any(|c| c.is_alphabetic()) && w.chars().all(|c| !c.is_lowercase())
+}
+
+/// Lowercase, or capitalised (first letter only)
+fn simple_case(w: &str) -> bool {
+    w.chars().skip(1).all(|c| !c.is_uppercase())
+}
+
+fn capitalize(w: &str) -> String {
+    let mut cs = w.chars();
+    match cs.next() {
+        Some(f) => f.to_uppercase().chain(cs).collect(),
+        None => String::new(),
+    }
+}
+
+/// Gives the candidate the case the user typed with.
+pub fn apply_case(typed: &str, cand: &str) -> String {
+    if typed.chars().count() > 1 && is_all_upper(typed) {
+        cand.to_uppercase()
+    } else if typed.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+        capitalize(cand)
+    } else {
+        cand.to_string()
+    }
+}
+
+/// Chars that make a word (apostrophe only inside)
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphabetic() || c == '\''
+}
+
+/// What the strip offers, and what a tap does
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pick {
+    /// Keep the word as typed and learn it
+    Verbatim(String),
+    /// Replace the current word with this
+    Word(String),
+    /// Revert the last autocorrection to this original
+    Undo(String),
+}
+
+impl Pick {
+    pub fn label(&self) -> String {
+        match self {
+            Pick::Verbatim(w) | Pick::Undo(w) => format!("\u{201c}{}\u{201d}", w),
+            Pick::Word(w) => w.clone(),
+        }
+    }
+}
+
+/// Left, middle (what Space commits), right
+pub type Strip = [Option<Pick>; 3];
+
+pub struct Personal {
+    words: HashSet<String>,
+    path: Option<PathBuf>,
+}
+
+impl Personal {
+    pub fn load(path: Option<PathBuf>) -> Personal {
+        let words = path.as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|t| t.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect())
+            .unwrap_or_default();
+        Personal { words, path }
+    }
+    pub fn contains(&self, w: &str) -> bool { self.words.contains(&w.to_lowercase()) }
+    pub fn add(&mut self, w: &str) {
+        let l = w.to_lowercase();
+        if l.is_empty() || self.words.contains(&l) { return; }
+        self.words.insert(l);
+        if let Some(p) = &self.path {
+            if let Some(dir) = p.parent() { let _ = fs::create_dir_all(dir); }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{}", w);
+            }
+        }
+    }
+}
+
+pub struct Engine {
+    lex: Lexicon,
+    speller: Option<Box<dyn Speller>>,
+    pub personal: Personal,
+    fallback_cache: RefCell<HashMap<String, Vec<String>>>,
+    cand_cache: RefCell<HashMap<String, Vec<(String, f32, f32)>>>,
+}
+
+/// Where a word sits: the whole token around it and the text before the token
+pub struct Context<'a> {
+    /// Everything since the last whitespace up to the cursor (includes the word)
+    pub token: &'a str,
+    /// Text before the token, if the app sent surrounding text
+    pub before: Option<&'a str>,
+}
+
+impl<'a> Context<'a> {
+    pub fn bare(word: &'a str) -> Context<'a> { Context { token: word, before: None } }
+}
+
+impl Engine {
+    pub fn new(lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
+        Engine { lex, speller, personal, fallback_cache: RefCell::new(HashMap::new()),
+                 cand_cache: RefCell::new(HashMap::new()) }
+    }
+
+    /// The word is fine as typed
+    pub fn is_known(&self, word: &str) -> bool {
+        let lower = word.to_lowercase();
+        if self.personal.contains(&lower) { return true; }
+        if let Some(e) = self.lex.get(&lower) {
+            // "monday"/"i" are not right; "Monday", "MONDAY", "I" are
+            let typed_cap = word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+            if e.display == e.lower || typed_cap { return true; }
+        }
+        self.speller.as_ref().map(|s| s.spell(word)).unwrap_or(false)
+    }
+
+    /// Never-correct rules. `word` is the trailing word of `ctx.token`.
+    pub fn may_correct(&self, word: &str, ctx: &Context) -> bool {
+        let n = word.chars().count();
+        if n == 0 { return false; }
+        // single letters: only "i" -> "I"
+        if n == 1 && word != "i" { return false; }
+        if !word.chars().all(is_word_char) { return false; }
+        if word.starts_with('\'') { return false; }
+        if n > 1 && is_all_upper(word) { return false; }
+        if !simple_case(word) { return false; } // camelCase, iPhone
+        // the token must be just the word, optionally after opening punctuation
+        let prefix = &ctx.token[..ctx.token.len() - word.len()];
+        if !prefix.chars().all(|c| "\"'([{¡¿".contains(c)) { return false; }
+        // typed twice: the same word is already earlier in the text
+        if let Some(before) = ctx.before {
+            let lw = word.to_lowercase();
+            if before.split(|c: char| !is_word_char(c)).any(|w| w.to_lowercase() == lw) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Candidates (display form, distance, score), best first
+    fn candidates(&self, word: &str) -> Vec<(String, f32, f32)> {
+        let lower = word.to_lowercase();
+        if let Some(c) = self.cand_cache.borrow().get(&lower) { return c.clone(); }
+        let tchars: Vec<char> = lower.chars().collect();
+        let n = tchars.len();
+        let max = threshold(n);
+        let mut out: Vec<(String, f32, f32)> = Vec::new();
+        for e in &self.lex.entries {
+            let m = e.chars.len();
+            if m + 2 < n || m > n + 2 { continue; }
+            if e.lower == lower { continue; }
+            // never turn a word into a name ("karvi" -> "Kari")
+            if e.display != e.lower { continue; }
+            let d = distance_chars(&tchars, &e.chars, max);
+            let bonus = self.lex.freq_bonus(e.freq);
+            // a full-key edit only for a reasonably common word ("phoc" !-> "pho")
+            if d <= max && (d < 1.0 || bonus >= RARE_BONUS) {
+                out.push((e.display.clone(), d, d - FREQ_WEIGHT * bonus));
+            }
+        }
+        if out.is_empty() {
+            for s in self.fallback(word) {
+                let sl = s.to_lowercase();
+                if sl == lower || !s.chars().all(is_word_char) { continue; }
+                let d = distance(&lower, &sl, max);
+                // unknown frequency: cheap edits only, like a rare word
+                if d <= max && d < 1.0 { out.push((s.clone(), d, d)); }
+            }
+        }
+        out.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+        out.truncate(8);
+        let mut cache = self.cand_cache.borrow_mut();
+        if cache.len() > 512 { cache.clear(); }
+        cache.insert(lower, out.clone());
+        out
+    }
+
+    fn fallback(&self, word: &str) -> Vec<String> {
+        let sp = match &self.speller { Some(s) => s, None => return Vec::new() };
+        let mut cache = self.fallback_cache.borrow_mut();
+        if cache.len() > 512 { cache.clear(); }
+        cache.entry(word.to_string()).or_insert_with(|| sp.suggest(word)).clone()
+    }
+
+    /// What Space should turn `word` into, if anything
+    pub fn correction(&self, word: &str, ctx: &Context) -> Option<String> {
+        if !self.may_correct(word, ctx) { return None; }
+        let lower = word.to_lowercase();
+        // known only in another case: "i" -> "I", "monday" -> "Monday"
+        if let Some((rank, e)) = self.lex.get_ranked(&lower) {
+            if e.display != e.lower && word == lower && rank < CASE_FIX_RANK
+                && !self.personal.contains(&lower) {
+                return Some(e.display.clone());
+            }
+        }
+        if !self.personal.contains(&lower) {
+            if let Some((_, c)) = CONTRACTIONS.iter().find(|(k, _)| *k == lower) {
+                return Some(apply_case(word, c));
+            }
+        }
+        if self.is_known(word) { return None; }
+        if word.chars().count() < 2 { return None; }
+        self.candidates(word).into_iter().next().map(|(c, _, _)| apply_case(word, &c))
+    }
+
+    fn completions(&self, word: &str, limit: usize) -> Vec<String> {
+        let lower = word.to_lowercase();
+        self.lex.completions(&lower, limit + 1).into_iter()
+            .filter(|e| e.lower != lower)
+            .map(|e| apply_case(word, &e.display))
+            .take(limit)
+            .collect()
+    }
+
+    /// The strip for the word being typed
+    pub fn strip(&self, word: &str, ctx: &Context, autocorrect: bool) -> Strip {
+        if word.is_empty() { return [None, None, None]; }
+        let corr = if autocorrect { self.correction(word, ctx) } else { None };
+        match corr {
+            Some(c) => {
+                // the word may be unfinished: offer its best completion first
+                let mut right = self.completions(word, 2).into_iter().find(|w| *w != c);
+                if right.is_none() {
+                    right = self.candidates(word).into_iter()
+                        .map(|(w, _, _)| apply_case(word, &w))
+                        .find(|w| *w != c);
+                }
+                [Some(Pick::Verbatim(word.to_string())), Some(Pick::Word(c)), right.map(Pick::Word)]
+            }
+            None => {
+                let mut comps = self.completions(word, 2).into_iter();
+                let middle = if self.is_known(word) || !autocorrect {
+                    Pick::Word(word.to_string())
+                } else {
+                    Pick::Verbatim(word.to_string())
+                };
+                [comps.next().map(Pick::Word), Some(middle), comps.next().map(Pick::Word)]
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbour_keys() {
+        assert!(neighbours('e', 'r'));
+        assert!(neighbours('e', 'd'));
+        assert!(neighbours('z', 'a'));
+        assert!(!neighbours('q', 'p'));
+        assert!(!neighbours('a', 'a'));
+    }
+
+    #[test]
+    fn distances() {
+        assert_eq!(distance("teh", "the", 3.0), TRANSPOSE);
+        assert_eq!(distance("thr", "the", 3.0), SUB_NEAR);
+        assert_eq!(distance("dont", "don't", 3.0), INDEL_APOS);
+        assert_eq!(distance("hapy", "happy", 3.0), INDEL_DOUBLE);
+        assert_eq!(distance("helllo", "hello", 3.0), INDEL_DOUBLE);
+        assert!(distance("abcdef", "zzzzzz", 1.0) > 1.0);
+    }
+
+    #[test]
+    fn casing() {
+        assert_eq!(apply_case("Teh", "the"), "The");
+        assert_eq!(apply_case("teh", "the"), "the");
+        assert_eq!(apply_case("i", "I"), "I");
+        assert_eq!(apply_case("Dont", "don't"), "Don't");
+    }
+}
