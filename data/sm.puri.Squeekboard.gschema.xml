@@ -54,6 +54,23 @@
         middle one is what Space commits. Takes effect when squeekboard restarts.
       </description>
     </key>
+    <key name='capitalize-first' type='b'>
+      <default>true</default>
+      <summary>Capitalise the first word of a text field</summary>
+      <description>
+        squeekboard-omamobile: the first letter typed in an empty text field
+        is a capital. Backspace right after takes the capital back for good.
+        Never in password, URL, email, number or terminal fields.
+      </description>
+    </key>
+    <key name='capitalize-after-stop' type='b'>
+      <default>true</default>
+      <summary>Capitalise after a full stop, ! ? and a new line</summary>
+      <description>
+        squeekboard-omamobile: the first letter after ". ", "! ", "? " or a
+        new line is a capital. Backspace right after takes it back for good.
+      </description>
+    </key>
   </schema>
 </schemalist>
 

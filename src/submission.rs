@@ -151,12 +151,34 @@ impl AutoCorrect {
         (ac && self.setting("autocorrect"), sugg)
     }
 
+    /// (capitalise first word, capitalise after a stop) for this text field.
+    /// Names are capitalised too; passwords, URLs, email, numbers and
+    /// terminals never.
+    fn caps_wanted(&self, imservice: &IMService) -> (bool, bool) {
+        use imservice::{ContentHint, ContentPurpose};
+        if !imservice.is_active()
+            || imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) {
+            return (false, false);
+        }
+        match imservice.purpose() {
+            ContentPurpose::Normal | ContentPurpose::Alpha | ContentPurpose::Name => (
+                self.setting("capitalize-first"),
+                self.setting("capitalize-after-stop"),
+            ),
+            _ => (false, false),
+        }
+    }
+
     /// Follows focus changes and cursor moves the app reports
     fn sync(&mut self, imservice: &IMService) {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
             self.tracker.reset();
             self.our_serial = None;
+            // a newly focused field: where its text leaves the cursor
+            if let Some(before) = imservice.text_before_cursor() {
+                self.tracker.adopt(&before);
+            }
         }
         if self.our_serial == Some(imservice.serial()) || !imservice.changed_by_other() {
             return;
@@ -248,6 +270,8 @@ impl Submission {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
             _ => return false,
         };
+        let (cap_first, cap_after) = ac.caps_wanted(imservice);
+        ac.tracker.set_caps(cap_first, cap_after);
         ac.sync(imservice);
         let (want_ac, _) = ac.wanted(imservice);
         let before = imservice.text_before_cursor();

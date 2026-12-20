@@ -137,7 +137,7 @@ const SUB_FAR: f32 = 1.0;
 const INDEL: f32 = 1.0;
 const INDEL_DOUBLE: f32 = 0.4;
 const INDEL_APOS: f32 = 0.2;
-const TRANSPOSE: f32 = 0.3;
+const TRANSPOSE: f32 = 0.4;
 
 /// Weighted optimal-string-alignment distance from what was typed
 /// to a candidate. Both lowercase. Returns > max if it exceeds max.

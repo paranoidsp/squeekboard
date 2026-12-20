@@ -40,6 +40,28 @@ pub struct Tracker {
     last: Option<LastCorrection>,
     /// Time (ms) of the last key we saw, for fields without surrounding text
     last_key_ms: Option<u32>,
+    /// Capitalise the first word of the field / after . ! ? and a newline
+    caps_first: bool,
+    caps_after: bool,
+    /// The next letter starts a sentence: Some(true) after the field start
+    /// or a sentence end, Some(false) in a sentence, None when unknown
+    at_start: Option<bool>,
+    /// . ! or ? was typed and a space may follow
+    pending_end: bool,
+    /// The sentence start is the field's first word (not after a stop)
+    start_is_field: bool,
+}
+
+/// Where the text before the cursor leaves the next letter: Some(true) at
+/// the field start (`first`) or after a sentence end or newline (`after`).
+pub fn sentence_start(before: &str, first: bool, after: bool) -> Option<bool> {
+    if before.is_empty() { return Some(first); }
+    if before.ends_with('\n') { return Some(after); }
+    let trimmed = before.trim_end_matches([' ', '\t']);
+    if trimmed.len() == before.len() { return Some(false); }   // inside a word or after a mark
+    if trimmed.is_empty() { return Some(first); }
+    if trimmed.ends_with('\n') { return Some(after); }
+    Some(after && trimmed.ends_with(['.', '!', '?']))
 }
 
 /// In a field that sends no surrounding text a tap can move the cursor
@@ -65,7 +87,14 @@ impl Tracker {
         self.last_key_ms = Some(now_ms);
     }
 
+    pub fn set_caps(&mut self, first: bool, after: bool) {
+        self.caps_first = first;
+        self.caps_after = after;
+    }
+
     pub fn reset(&mut self) {
+        self.at_start = None;
+        self.pending_end = false;
         self.word.clear();
         self.token.clear();
         self.last = None;
@@ -74,6 +103,8 @@ impl Tracker {
     /// Takes the app's text before the cursor as the truth
     /// (cursor moved, text changed by the app, field focused).
     pub fn adopt(&mut self, before_cursor: &str) {
+        self.at_start = sentence_start(before_cursor, self.caps_first, self.caps_after);
+        self.pending_end = false;
         let (w, t) = split_tail(before_cursor);
         if w != self.word || t != self.token {
             self.word = w.to_string();
@@ -97,6 +128,28 @@ impl Tracker {
         surrounding_before: Option<&str>,
     ) -> Option<Edit> {
         let mut edit = None;
+        let mut cap = None;
+        if self.at_start == Some(true) && self.word.is_empty() && text.chars().count() == 1 {
+            let c = text.chars().next().unwrap();
+            if c.is_lowercase() {
+                let up: String = c.to_uppercase().collect();
+                cap = Some(Edit { delete_bytes: 0, insert: up, deleted: String::new() });
+            }
+        }
+        // follow sentence boundaries
+        match text {
+            "." | "!" | "?" => { self.pending_end = true; self.at_start = Some(false); }
+            " " => {
+                if self.pending_end && self.caps_after { self.at_start = Some(true); }
+                self.pending_end = false;
+            }
+            "\n" => { self.at_start = Some(self.caps_after); self.pending_end = false; }
+            _ => {
+                self.pending_end = false;
+                // a sentence start survives spaces only; anything else ends it
+                if self.at_start.is_some() { self.at_start = Some(false); }
+            }
+        }
         if is_trigger(text) && autocorrect && !self.word.is_empty() {
             let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
             if let Some(c) = engine.correction(&self.word, &ctx) {
@@ -113,7 +166,9 @@ impl Tracker {
         } else {
             self.last = None;
         }
-        // follow the text
+        // follow the text (as shown: a capital we made counts as typed)
+        let shown: String = cap.as_ref().map(|e| e.insert.clone()).unwrap_or_else(|| text.to_string());
+        let text = shown.as_str();
         let chars: Vec<char> = text.chars().collect();
         if chars.len() == 1 && is_word_char(chars[0]) {
             self.word.push(chars[0]);
@@ -129,12 +184,14 @@ impl Tracker {
             self.word.clear();
             if text == " " { self.token.clear(); }
         }
+        if edit.is_none() { edit = cap; }
         edit
     }
 
     /// Backspace. Right after a correction it reverts it (and the engine
     /// learns the original); otherwise None and the key goes out as usual.
     pub fn on_erase(&mut self, engine: &mut Engine) -> Option<Edit> {
+        self.forget_start();
         if let Some(l) = self.last.take() {
             engine.personal.add(&l.original);
             self.word.clear();
@@ -153,8 +210,16 @@ impl Tracker {
         None
     }
 
+    /// Backspace: a capital we made stays as the owner wants it (lower case),
+    /// and after any erase the sentence start is no longer known
+    fn forget_start(&mut self) {
+        self.at_start = if self.at_start.is_some() { Some(false) } else { None };
+        self.pending_end = false;
+    }
+
     /// Backspace with autocorrect off: just follow it
     pub fn on_erase_plain(&mut self) {
+        self.forget_start();
         self.last = None;
         self.word.pop();
         self.token.pop();
@@ -197,6 +262,83 @@ mod tests {
 
     fn type_str(t: &mut Tracker, e: &Engine, s: &str) -> Vec<Edit> {
         s.chars().filter_map(|c| t.on_text(&c.to_string(), e, true, None)).collect()
+    }
+
+    /// Types `s` key by key; returns what the app would show
+    fn shown(t: &mut Tracker, e: &Engine, s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            let k = c.to_string();
+            match t.on_text(&k, e, false, None) {
+                Some(ed) => { assert_eq!(ed.delete_bytes, 0); out.push_str(&ed.insert) }
+                None => out.push(c),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sentence_starts() {
+        assert_eq!(sentence_start("", true, true), Some(true));
+        assert_eq!(sentence_start("", false, true), Some(false));
+        assert_eq!(sentence_start("Hi. ", true, true), Some(true));
+        assert_eq!(sentence_start("Hi. ", true, false), Some(false));
+        assert_eq!(sentence_start("Hi!  ", true, true), Some(true));
+        assert_eq!(sentence_start("Really? ", true, true), Some(true));
+        assert_eq!(sentence_start("Hi.", true, true), Some(false));
+        assert_eq!(sentence_start("Hi, ", true, true), Some(false));
+        assert_eq!(sentence_start("Hi there", true, true), Some(false));
+        assert_eq!(sentence_start("one\n", true, true), Some(true));
+        assert_eq!(sentence_start("e.g. ", true, true), Some(true)); // known limit: abbreviations
+    }
+
+    #[test]
+    fn capitalises_first_word_and_after_stops() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        assert_eq!(shown(&mut t, &e, "hello world. it is ok! sure? yes"), "Hello world. It is ok! Sure? Yes");
+        // a comma or a second space does not start a sentence; extra spaces keep it
+        assert_eq!(shown(&mut t, &e, ", and so.  ok"), ", and so.  Ok");
+    }
+
+    #[test]
+    fn caps_toggles_are_independent() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, false);
+        t.adopt("");
+        assert_eq!(shown(&mut t, &e, "a b. c"), "A b. c");
+        let mut t = Tracker::new();
+        t.set_caps(false, true);
+        t.adopt("");
+        assert_eq!(shown(&mut t, &e, "a b. c"), "a b. C");
+        let mut t = Tracker::new();
+        t.set_caps(false, false);
+        t.adopt("");
+        assert_eq!(shown(&mut t, &e, "a b. c"), "a b. c");
+    }
+
+    #[test]
+    fn backspace_keeps_the_lower_case() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        assert_eq!(shown(&mut t, &e, "h"), "H");
+        t.on_erase_plain();
+        assert_eq!(shown(&mut t, &e, "h"), "h"); // not capitalised again
+        assert_eq!(shown(&mut t, &e, "i. x"), "i. X"); // the next sentence is
+    }
+
+    #[test]
+    fn unknown_position_does_not_capitalise() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        // no surrounding text, nothing adopted (a blind field after focus)
+        assert_eq!(shown(&mut t, &e, "abc"), "abc");
     }
 
     #[test]
