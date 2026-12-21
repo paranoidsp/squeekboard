@@ -67,7 +67,7 @@ pub mod c {
         imservice.pending = IMProtocolState {
             active: true,
             ..IMProtocolState::default()
-        };
+        }.keep_private_type(&imservice.current);
     }
     
     #[no_mangle]
@@ -323,6 +323,68 @@ impl Default for IMProtocolState {
             text_change_cause: ChangeCause::InputMethod,
             active: false,
         }
+    }
+}
+
+impl IMProtocolState {
+    /// The field's content type as `activate` leaves it.
+    ///
+    /// The protocol resets the content type on every activation and the
+    /// compositor sends a new one only when the text input committed one in
+    /// that cycle. Qt 6 sends it once per field, so when a password field
+    /// is re-entered (a lock screen after the display was off) the
+    /// activation arrives with no content type and the field looked like
+    /// plain text: the suggestion strip showed the password being typed
+    /// (osk-lock-password-strip, Hyprland + Qt 6.12, 2026-12-21). A private
+    /// type (hidden text, sensitive data, password or PIN) therefore
+    /// survives an activation that brings no content type of its own. The
+    /// cost is the safe direction: a later field that never states its type
+    /// gets no suggestions until it does.
+    fn keep_private_type(self, previous: &IMProtocolState) -> IMProtocolState {
+        let private = previous.content_hint
+            .intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
+            || matches!(previous.content_purpose, ContentPurpose::Password | ContentPurpose::Pin);
+        if private {
+            IMProtocolState {
+                content_hint: previous.content_hint,
+                content_purpose: previous.content_purpose,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_private_type_tests {
+    use super::*;
+
+    fn state(hint: ContentHint, purpose: ContentPurpose) -> IMProtocolState {
+        IMProtocolState { content_hint: hint, content_purpose: purpose, ..IMProtocolState::default() }
+    }
+
+    #[test]
+    fn sensitive_hint_survives_activation() {
+        let s = IMProtocolState { active: true, ..IMProtocolState::default() }
+            .keep_private_type(&state(ContentHint::SENSITIVE_DATA, ContentPurpose::Normal));
+        assert!(s.content_hint.contains(ContentHint::SENSITIVE_DATA));
+        assert!(s.active);
+    }
+
+    #[test]
+    fn password_purpose_survives_activation() {
+        let s = IMProtocolState::default()
+            .keep_private_type(&state(ContentHint::NONE, ContentPurpose::Password));
+        assert_eq!(s.content_purpose, ContentPurpose::Password);
+    }
+
+    #[test]
+    fn plain_type_resets() {
+        let s = IMProtocolState::default()
+            .keep_private_type(&state(ContentHint::SPELLCHECK, ContentPurpose::Email));
+        assert_eq!(s.content_hint, ContentHint::NONE);
+        assert_eq!(s.content_purpose, ContentPurpose::Normal);
     }
 }
 
