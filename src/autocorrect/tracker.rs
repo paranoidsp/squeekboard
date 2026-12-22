@@ -45,7 +45,11 @@ fn is_trigger(text: &str) -> bool {
 struct Sent {
     text: String,
     states: std::collections::VecDeque<String>,
-    /// `text` starts at an unknown place (after a reset), not from a report
+    /// The newest of `states` a report has shown. Reports come in order: one
+    /// that fits only an older state is news (the app went back to it, or
+    /// emptied the field)
+    seen: usize,
+    /// What stands before `text` is not known
     open: bool,
 }
 
@@ -56,6 +60,7 @@ const SENT_CHARS: usize = 64;
 impl Sent {
     fn restart(&mut self, text: Option<&str>) {
         self.states.clear();
+        self.seen = 0;
         self.open = text.is_none();
         self.text = text.unwrap_or("").to_string();
         if text.is_some() { self.remember(); }
@@ -64,7 +69,7 @@ impl Sent {
     fn remember(&mut self) {
         let n = self.text.chars().count();
         if n > SENT_CHARS { self.text = self.text.chars().skip(n - SENT_CHARS).collect(); }
-        if self.states.len() == SENT_STATES { self.states.pop_front(); }
+        if self.states.len() == SENT_STATES { self.states.pop_front(); self.seen = self.seen.saturating_sub(1); }
         self.states.push_back(self.text.clone());
     }
 
@@ -81,10 +86,19 @@ impl Sent {
         if self.text.pop().is_none() { self.restart(None); } else { self.remember(); }
     }
 
-    /// The report is how the text read a few keys ago
-    fn is_late(&self, report: &str) -> bool {
-        let r = split_tail(report);
-        self.states.iter().any(|s| split_tail(s) == r)
+    /// `state` is what the report shows. The report may be only the current
+    /// line (GTK3), and we may know only the end of the text.
+    fn shows(&self, report: &str, state: &str) -> bool {
+        let line = |t: &str| t.rsplit('\n').next().unwrap_or("").to_string();
+        let (r, s) = (line(report), line(state));
+        if r == s { return true; }
+        let partly = self.open || state.chars().count() >= SENT_CHARS;
+        partly && !r.is_empty() && !s.is_empty() && split_tail(&r) == split_tail(&s) && (r.ends_with(&s) || s.ends_with(&r))
+    }
+
+    /// The report is how the text read a few keys ago: the first state it fits
+    fn late(&self, report: &str) -> Option<usize> {
+        (self.seen..self.states.len()).find(|i| self.shows(report, &self.states[*i]))
     }
 
     /// The report plus the keys it does not show yet: finds the place in
@@ -198,7 +212,16 @@ impl Tracker {
     /// `complete` adds. True if the app's text replaced what we followed.
     pub fn follow(&mut self, report: &str, cause_other: bool) -> bool {
         if cause_other { self.adopt(report); return true; }
-        if self.agrees_with(report) || self.sent.is_late(report) { return false; }
+        if let Some(i) = self.sent.late(report) { self.sent.seen = i; return false; }
+        if self.agrees_with(report) { return false; }
+        if report.is_empty() {
+            // emptied by the app. What we typed since is on its way: likely the
+            // last key only; the next reports complete it if it was more
+            let last = self.sent.text.chars().last().filter(|c| !c.is_whitespace()).map(String::from).unwrap_or_default();
+            self.adopt(&last);
+            self.sent.open = true;
+            return true;
+        }
         match self.sent.complete(report) {
             // (a field that shows what is typed in capitals is no news)
             Some(text) if split_tail(&text).1.to_lowercase() != self.token.to_lowercase() => { self.adopt(&text); true },
@@ -209,7 +232,7 @@ impl Tracker {
     /// The app's text cannot be what we followed, however late it is: an edit
     /// made for our idea of the word would hit other letters
     pub fn contradicts(&self, report: &str) -> bool {
-        !self.agrees_with(report) && !self.sent.is_late(report)
+        !self.agrees_with(report) && self.sent.late(report).is_none()
             && self.sent.complete(report).map(|t| !self.agrees_with(&t)).unwrap_or(true)
     }
 
@@ -292,7 +315,8 @@ impl Tracker {
         if n == 0 || n > LATE_CAPITAL_MAX || self.token != word || !run.ends_with(word.as_str()) { return None; }
         let before = before?;
         // the report, or (Chromium, one commit behind) the report and our last letter
-        let whole = before == word || self.last_commit.as_deref()
+        // or it is a few letters behind: the field held only the start of our word
+        let whole = (!before.is_empty() && word.starts_with(before)) || self.last_commit.as_deref()
             .map(|c| c.chars().count() == 1 && format!("{}{}", before, c) == word).unwrap_or(false);
         if !whole || !word.chars().next().map(char::is_lowercase).unwrap_or(false) { return None; }
         let up: String = word.chars().next().unwrap().to_uppercase().chain(word.chars().skip(1)).collect();
@@ -594,6 +618,35 @@ mod tests {
                 assert!(t.on_text(&c.to_string(), &e, true, Some(report)).is_none());
             }
             assert_eq!(t.word(), "this");
+        }
+    }
+
+    #[test]
+    fn a_field_emptied_after_it_was_seen_full() {
+        // host, Chromium: "ok", the page clears the field, "so"; the report
+        // is one key behind ("" at the 'o')
+        let e = engine();
+        for behind in 1..3 {
+            let mut t = Tracker::new();
+            t.set_caps(true, true);
+            t.adopt("");
+            let _ = type_str(&mut t, &e, "o");
+            assert!(!t.follow("", false));
+            let _ = type_str(&mut t, &e, "k");
+            assert!(!t.follow("O", false));
+            let mut states = vec!["O".to_string(), "".to_string()];
+            for c in "some".chars() {
+                let report = states[states.len().saturating_sub(behind).max(if c == 's' { 0 } else { 1 })].clone();
+                if c != 's' || behind == 2 { t.follow(if c == 's' { "O" } else { &report }, false); }
+                let mut now = states.last().unwrap().clone();
+                match t.on_text(&c.to_string(), &e, true, Some(&report)) {
+                    Some(ed) => { assert!(now.ends_with(&ed.deleted), "{:?} {:?}", now, ed); now = format!("{}{}", &now[..now.len() - ed.deleted.len()], ed.insert); },
+                    None => now.push(c),
+                }
+                states.push(now);
+            }
+            assert_eq!(states.last().unwrap(), "Some", "{} behind", behind);
+            assert_eq!(t.word(), "Some");
         }
     }
 
