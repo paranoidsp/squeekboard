@@ -59,7 +59,23 @@ pub struct Tracker {
     last_commit: Option<String>,
     /// Lower case originals whose correction was undone in this field
     declined: Vec<String>,
+    /// Letters typed one after the other since the last separator, all as
+    /// plain keys that we did not capitalise; None after a BackSpace (the
+    /// owner may have taken a capital back)
+    run: Option<String>,
 }
+
+/// "i.e." "e.g." "a.m." "etc.": a stop that rarely ends a sentence. A missing
+/// capital is easier to live with than a wrong one ("i.e. This").
+pub fn is_abbreviation(token: &str) -> bool {
+    let t = match token.trim_start_matches(['(', '"', '\'', '[']).strip_suffix('.') { Some(t) => t, None => return false };
+    if ["etc", "vs", "ie", "eg", "approx", "incl"].contains(&t.to_lowercase().as_str()) { return true; }
+    t.contains('.') && t.split('.').all(|p| p.chars().count() == 1 && p.chars().all(char::is_alphabetic))
+}
+
+/// A field that holds nothing but this many letters of ours at most still
+/// gets its first letter capitalised (late_capital)
+const LATE_CAPITAL_MAX: usize = 4;
 
 /// Where the text before the cursor leaves the next letter: Some(true) at
 /// the field start (`first`) or after a sentence end or newline (`after`).
@@ -70,7 +86,8 @@ pub fn sentence_start(before: &str, first: bool, after: bool) -> Option<bool> {
     if trimmed.len() == before.len() { return Some(false); }   // inside a word or after a mark
     if trimmed.is_empty() { return Some(first); }
     if trimmed.ends_with('\n') { return Some(after); }
-    Some(after && trimmed.ends_with(['.', '!', '?']))
+    let last = trimmed.rsplit(char::is_whitespace).next().unwrap_or("");
+    Some(after && trimmed.ends_with(['.', '!', '?']) && !is_abbreviation(last))
 }
 
 /// In a field that sends no surrounding text a tap can move the cursor
@@ -116,7 +133,7 @@ pub fn one_behind(before_cursor: &str, last_commit: Option<&str>) -> Option<Stri
 }
 
 impl Tracker {
-    pub fn new() -> Tracker { Tracker::default() }
+    pub fn new() -> Tracker { Tracker { run: Some(String::new()), ..Tracker::default() } }
 
     /// Adopts the one-commit-behind reading of a report (one_behind) when
     /// it disagrees with what we follow and is not just an older state of
@@ -184,7 +201,29 @@ impl Tracker {
         contractions::with_next_word(&text).filter(|(old, _)| !self.is_declined(old))
     }
 
+    /// The whole text before the cursor is a few letters we have just typed,
+    /// and they began in lower case: the field was emptied without a word to
+    /// us (a chat app after Send; GTK3 and Chromium report it only with a
+    /// later commit), so its first word started in lower case. The edit
+    /// replaces them and brings `next` along.
+    fn late_capital(&mut self, next: &str, before: Option<&str>) -> Option<Edit> {
+        // (GTK3's text view reports only the current line, hence caps_after too)
+        if !self.caps_first || !self.caps_after || next.chars().count() != 1 { return None; }
+        let run = self.run.as_deref()?;
+        let word = self.word.clone();
+        let n = word.chars().count();
+        if n == 0 || n > LATE_CAPITAL_MAX || self.token != word || !run.ends_with(word.as_str()) { return None; }
+        let before = before?;
+        // the report, or (Chromium, one commit behind) the report and our last letter
+        let whole = before == word || self.last_commit.as_deref()
+            .map(|c| c.chars().count() == 1 && format!("{}{}", before, c) == word).unwrap_or(false);
+        if !whole || !word.chars().next().map(char::is_lowercase).unwrap_or(false) { return None; }
+        let up: String = word.chars().next().unwrap().to_uppercase().chain(word.chars().skip(1)).collect();
+        Some(Edit { delete_bytes: word.len() as u32, insert: format!("{}{}", up, next), deleted: word })
+    }
+
     pub fn reset(&mut self) {
+        self.run = Some(String::new());
         self.at_start = None;
         self.pending_end = false;
         self.word.clear();
@@ -235,6 +274,7 @@ impl Tracker {
     ) -> Option<Edit> {
         let mut edit = None;
         let mut cap = None;
+        let late = if text.chars().all(is_word_char) { self.late_capital(text, surrounding_before) } else { None };
         if self.at_start == Some(true) && self.word.is_empty() && text.chars().count() == 1 {
             let c = text.chars().next().unwrap();
             if c.is_lowercase() {
@@ -246,7 +286,7 @@ impl Tracker {
         match text {
             "." | "!" | "?" => { self.pending_end = true; self.at_start = Some(false); }
             " " => {
-                if self.pending_end && self.caps_after { self.at_start = Some(true); }
+                if self.pending_end && self.caps_after && !is_abbreviation(&self.token) { self.at_start = Some(true); }
                 self.pending_end = false;
             }
             "\n" => { self.at_start = Some(self.caps_after); self.pending_end = false; }
@@ -279,6 +319,14 @@ impl Tracker {
         } else {
             self.last = None;
         }
+        // letters typed in a row, for late_capital
+        if cap.is_some() {
+            self.run = None;
+        } else if !text.is_empty() && text.chars().all(is_word_char) {
+            if let Some(r) = &mut self.run { r.push_str(text); }
+        } else {
+            self.run = Some(String::new());
+        }
         // follow the text (as shown: a capital we made counts as typed)
         let shown: String = cap.as_ref().map(|e| e.insert.clone()).unwrap_or_else(|| text.to_string());
         let text = shown.as_str();
@@ -298,6 +346,13 @@ impl Tracker {
             if text == " " { self.token.clear(); }
         }
         if edit.is_none() { edit = cap; }
+        if let (None, Some(l)) = (&edit, late) {
+            // the word in front of the cursor now reads as the edit leaves it
+            self.word = l.insert.clone();
+            self.token = l.insert.clone();
+            self.run = None;
+            edit = Some(l);
+        }
         edit
     }
 
@@ -328,6 +383,7 @@ impl Tracker {
     fn forget_start(&mut self) {
         self.at_start = if self.at_start.is_some() { Some(false) } else { None };
         self.pending_end = false;
+        self.run = None;
     }
 
     /// Backspace with autocorrect off: just follow it
@@ -494,6 +550,72 @@ mod tests {
         let _ = type_str(&mut t, &e, "e");
         let _ = type_str(&mut t, &e, "teh");
         assert_eq!(t.word(), "Eteh");
+    }
+
+    #[test]
+    fn abbreviations_do_not_end_a_sentence() {
+        for t in ["i.e.", "e.g.", "(i.e.", "a.m.", "U.S.", "etc.", "vs."] { assert!(is_abbreviation(t), "{}", t); }
+        for t in ["end.", "a.", "example.com.", "ok", "...", "."] { assert!(!is_abbreviation(t), "{}", t); }
+        assert_eq!(sentence_start("so i.e. ", true, true), Some(false));
+        assert_eq!(sentence_start("so. ", true, true), Some(true));
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("ok ");
+        assert_eq!(shown(&mut t, &e, "i.e. this. that"), "i.e. this. That");
+    }
+
+    /// Types `s` into a field that shows its text at once
+    fn typed_fresh(t: &mut Tracker, e: &Engine, text: &mut String, s: &str) {
+        for c in s.chars() {
+            match t.on_text(&c.to_string(), e, true, Some(text.as_str())) {
+                Some(ed) => {
+                    assert!(text.ends_with(&ed.deleted), "{:?} {:?}", text, ed);
+                    text.truncate(text.len() - ed.deleted.len());
+                    text.push_str(&ed.insert);
+                }
+                None => text.push(c),
+            }
+        }
+    }
+
+    #[test]
+    fn an_emptied_field_gets_its_capital_at_the_second_letter() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "hello you ");
+        assert_eq!(text, "Hello you ");
+        text.clear();               // the app sends the message and says nothing
+        typed_fresh(&mut t, &e, &mut text, "so");
+        assert_eq!(text, "So");
+        typed_fresh(&mut t, &e, &mut text, " it");
+        assert_eq!(text, "So it");
+        // a capital the owner took back stays away
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        assert_eq!(t.on_text("s", &e, true, Some("")).unwrap().insert, "S");
+        let mut e2 = engine();
+        t.on_erase(&mut e2);
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "so it");
+        assert_eq!(text, "so it");
+        // in the middle of a text: never
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("we ");
+        let mut text = "we ".to_string();
+        typed_fresh(&mut t, &e, &mut text, "so it");
+        assert_eq!(text, "we so it");
+        // switched off
+        let mut t = Tracker::new();
+        t.set_caps(false, true);
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "so it");
+        assert_eq!(text, "so it");
     }
 
     fn engine() -> Engine {

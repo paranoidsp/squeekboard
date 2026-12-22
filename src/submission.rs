@@ -278,6 +278,8 @@ pub struct Submission {
     /// it ("tehthe " -> "teht").
     pending: PendingCommit,
     held_pick: Option<HeldPick>,
+    /// An edit waiting for the app's report, nothing sent yet
+    waiting: Option<Waiting>,
     /// A held commit whose field went away
     parked: Option<Parked>,
     /// a watch_held() timer is running
@@ -295,6 +297,43 @@ pub struct PendingCommit(Option<CString>);
 /// next key press still sends it at once.
 const HELD_PICK_TICK_MS: u64 = 10;
 const HELD_PICK_TICKS: u32 = 25;
+
+/// How many looks an edit waits for a report that shows the word it replaces
+/// before it falls back to BackSpaces
+const REPORT_TICKS: u32 = 12;
+
+/// An edit that has not touched the app yet: its last report lags behind
+/// what we typed (Qt6 now and then, Chromium 159 always), so it is asked for
+/// a fresh one with an empty commit. The edit then goes out as one deletion
+/// and insertion, which nothing can come between.
+struct Waiting {
+    edit: Edit,
+    serial: u32,
+    ticks: u32,
+    field: u32,
+}
+
+/// What a held edit still has to do, looked at every HELD_PICK_TICK_MS
+#[derive(Debug, PartialEq)]
+enum Wait { Keep, Send, BackSpaces }
+
+fn waiting_step(before: Option<&str>, deleted: &str, new_report: bool, ticks: u32) -> Wait {
+    if new_report && before.map(|b| b.ends_with(deleted)).unwrap_or(false) { return Wait::Send; }
+    if ticks >= REPORT_TICKS { Wait::BackSpaces } else { Wait::Keep }
+}
+
+/// A key pressed while the text `held` (an insertion, or a commit behind
+/// BackSpaces) has not gone out joins it: `edit` is what the tracker made of
+/// the key (None: `text` as it is). False if it does not fit.
+fn join_held(held: &mut String, edit: Option<&Edit>, text: &str) -> bool {
+    match edit {
+        Some(e) => match held.strip_suffix(e.deleted.as_str()) {
+            Some(rest) => { *held = format!("{}{}", rest, e.insert); true },
+            None => false,
+        },
+        None => { held.push_str(text); true },
+    }
+}
 
 /// A commit (a Space correction or a strip pick) that waits behind BackSpace key events
 struct HeldPick {
@@ -385,7 +424,7 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     {
         let mut s = match submission.try_borrow_mut() { Ok(s) => s, Err(_) => return };
         let parked = s.parked.as_ref().map(|p| p.ticks < PARKED_TICKS).unwrap_or(false);
-        if (s.held_pick.is_none() && !parked) || s.watching { return; }
+        if (s.held_pick.is_none() && s.waiting.is_none() && !parked) || s.watching { return; }
         s.watching = true;
     }
     let submission = submission.clone();
@@ -448,6 +487,7 @@ impl Submission {
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
             pending: PendingCommit::default(),
             held_pick: None,
+            waiting: None,
             parked: None,
             watching: false,
         }
@@ -509,15 +549,28 @@ impl Submission {
                 .unwrap_or(false),
             _ => return false,
         };
-        let erase = if fresh { None } else { self.erase_keycode.clone() };
-        if let Some(kc) = erase {
-            self.select_keymap(kc.keymap_idx, time);
-            for _ in edit.deleted.chars() {
-                self.virtual_keyboard.switch(kc.code, PressType::Pressed, time);
-                self.virtual_keyboard.switch(kc.code, PressType::Released, time);
+        if !fresh && !edit.deleted.is_empty() {
+            if let Some(im) = self.imservice.as_mut().filter(|im| im.text_before_cursor().is_some()) {
+                // the app does report its text, only not this far yet
+                let _ = im.commit();
+                self.waiting = Some(Waiting { edit, serial: im.serial(), ticks: 0, field: im.activations() });
+                return true;
             }
         }
-        if !(fresh || self.erase_keycode.is_none()) {
+        self.send_edit(edit, text, fresh || self.erase_keycode.is_none(), time)
+    }
+
+    /// Sends an edit: as one deletion and insertion (`atomic`), or with
+    /// BackSpace keys and the insertion held until they have landed
+    fn send_edit(&mut self, edit: Edit, text: CString, atomic: bool, time: Timestamp) -> bool {
+        if !atomic {
+            if let Some(kc) = self.erase_keycode.clone() {
+                self.select_keymap(kc.keymap_idx, time);
+                for _ in edit.deleted.chars() {
+                    self.virtual_keyboard.switch(kc.code, PressType::Pressed, time);
+                    self.virtual_keyboard.switch(kc.code, PressType::Released, time);
+                }
+            }
             // BackSpaces went out as key events: the commit follows once the
             // app shows them applied (watch_held), or with the next key
             self.pending.hold(text);
@@ -544,6 +597,59 @@ impl Submission {
             ac.last_commit = Some(edit.insert.clone());
         }
         ok
+    }
+
+    /// Sends a waiting edit now: whole if the app's text allows it, else
+    /// with BackSpaces. Its field gone: nothing was changed there, drop it.
+    fn flush_waiting(&mut self) {
+        let w = match self.waiting.take() { Some(w) => w, None => return };
+        let fresh = match &self.imservice {
+            Some(im) if im.is_active() && im.activations() == w.field => im.text_before_cursor()
+                .map(|b| b.ends_with(w.edit.deleted.as_str())).unwrap_or(false),
+            _ => return,
+        };
+        let time = self.last_time;
+        if let Ok(text) = CString::new(w.edit.insert.clone()) {
+            let atomic = fresh || self.erase_keycode.is_none();
+            self.send_edit(w.edit, text, atomic, time);
+        }
+    }
+
+    /// A key while an edit is on its way: it joins the edit's text, so that
+    /// it cannot overtake it. True if it did.
+    fn join_key(&mut self, data: &SubmitData, time: Timestamp) -> bool {
+        let here = self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations());
+        let field = self.waiting.as_ref().map(|w| w.field).or(self.held_pick.as_ref().map(|h| h.field));
+        if field.is_none() || field != here { return false; }
+        let held = match (&self.waiting, &self.pending.0) {
+            (Some(w), _) => w.edit.insert.clone(),
+            (None, Some(t)) => match t.to_str() { Ok(t) => t.to_string(), Err(_) => return false },
+            _ => return false,
+        };
+        let (ac, im) = match (&mut self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => (ac, im),
+            _ => return false,
+        };
+        let (want_ac, _) = ac.wanted(im);
+        ac.tracker.on_key_time(time.0, true);
+        let mut held = held;
+        let joined = match data {
+            SubmitData::Text(text) => match text.to_str() {
+                Ok(t) => {
+                    let edit = ac.tracker.on_text(t, &ac.engine, want_ac, None);
+                    join_held(&mut held, edit.as_ref(), t)
+                },
+                Err(_) => return false,
+            },
+            // a BackSpace has to wait its turn; it follows the edit out
+            _ => return false,
+        };
+        if !joined { return false; }
+        match &mut self.waiting {
+            Some(w) => w.edit.insert = held,
+            None => self.pending.0 = CString::new(held).ok(),
+        }
+        true
     }
 
     /// Sends the commit a BackSpace-fallback edit held back
@@ -600,6 +706,7 @@ impl Submission {
     /// A tap on the strip. True if its commit is held behind BackSpace
     /// key events: the caller then runs watch_held().
     pub fn pick_suggestion(&mut self, index: usize) -> bool {
+        self.flush_waiting();
         self.flush_pending();
         let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
@@ -621,6 +728,18 @@ impl Submission {
 
     /// One look at a held strip pick. False when there is nothing left to watch.
     pub fn poll_held_pick(&mut self) -> bool {
+        if let Some(w) = &mut self.waiting {
+            w.ticks += 1;
+            let step = match &self.imservice {
+                Some(im) if im.is_active() && im.activations() == w.field =>
+                    waiting_step(im.text_before_cursor().as_deref(), &w.edit.deleted, im.serial() != w.serial, w.ticks),
+                _ => Wait::BackSpaces,      // flush_waiting drops it
+            };
+            if step == Wait::Keep { return true; }
+            self.flush_waiting();
+            self.autocorrect_update_strip();
+            return self.held_pick.is_some() || self.parked.is_some();
+        }
         if self.held_pick.is_none() { return self.poll_parked(); }
         let hp = match &mut self.held_pick {
             Some(h) => h,
@@ -674,10 +793,16 @@ impl Submission {
         keycodes: &Vec<KeyCode>,
         time: Timestamp,
     ) {
-        self.flush_pending();
-        self.deliver_parked();
         let mods_are_on = !self.modifiers_active.is_empty();
         self.last_time = time;
+        if !mods_are_on && self.join_key(&data, time) {
+            self.pressed.push((key_id, SubmittedAction::IMService));
+            self.autocorrect_update_strip();
+            return;
+        }
+        self.flush_waiting();
+        self.flush_pending();
+        self.deliver_parked();
 
         if !mods_are_on && self.autocorrect_press(&data, time) {
             self.pressed.push((key_id, SubmittedAction::IMService));
@@ -992,6 +1117,30 @@ mod pending_tests {
         assert_eq!(text_before_word(Some("so its "), Some("a"), "its a").as_deref(), Some("so "));
         assert_eq!(text_before_word(Some("so t"), Some("h"), "teh"), None, "too old to know");
         assert_eq!(text_before_word(None, Some("h"), "teh"), None);
+    }
+
+    #[test]
+    fn an_edit_waits_for_a_report_that_shows_its_word() {
+        // Chromium 159 reports one commit late: "wier" when "wierd" is there
+        assert_eq!(waiting_step(Some("ok wier"), "wierd", false, 1), Wait::Keep);
+        assert_eq!(waiting_step(Some("ok wierd"), "wierd", true, 2), Wait::Send);
+        assert_eq!(waiting_step(Some("ok wier"), "wierd", true, 2), Wait::Keep, "still late");
+        assert_eq!(waiting_step(Some("ok wier"), "wierd", true, REPORT_TICKS), Wait::BackSpaces);
+        assert_eq!(waiting_step(None, "wierd", true, REPORT_TICKS), Wait::BackSpaces);
+    }
+
+    #[test]
+    fn keys_join_an_edit_on_its_way() {
+        let e = |d: &str, i: &str| Edit { delete_bytes: d.len() as u32, insert: i.into(), deleted: d.into() };
+        let mut h = "I ".to_string();
+        for c in ["t", "e", "h"] { assert!(join_held(&mut h, None, c)); }
+        assert_eq!(h, "I teh");
+        assert!(join_held(&mut h, Some(&e("teh", "the ")), " "), "a correction of a word not yet sent");
+        assert_eq!(h, "I the ");
+        assert!(join_held(&mut h, Some(&e("", "S")), "s"), "a capital");
+        assert_eq!(h, "I the S");
+        assert!(!join_held(&mut h, Some(&e("its a", "it's a ")), " "), "reaches into text already sent");
+        assert_eq!(h, "I the S");
     }
 
     #[test]
