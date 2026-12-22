@@ -201,7 +201,9 @@ impl AutoCorrect {
         // the app's own edits (cursor moves, a field it cleared or filled)
         if self.our_serial == Some(imservice.serial()) { return; }      // nothing new since our commit
         if let Some(before) = imservice.text_before_cursor() {
-            self.tracker.follow(&before, imservice.changed_by_other());
+            // (no key of ours since the focus came: nothing on its way)
+            let settled = self.our_serial.map(|s| imservice.serial().wrapping_sub(s) >= 2).unwrap_or(true);
+            self.tracker.follow(&before, imservice.changed_by_other(), settled);
         }
     }
 

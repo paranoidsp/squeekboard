@@ -126,9 +126,6 @@ impl Sent {
 #[derive(Default)]
 pub struct Tracker {
     sent: Sent,
-    /// The app's last report held all we had sent (Qt6, GTK3), unlike
-    /// Chromium's; kept from field to field, the next key sets it right
-    prompt: bool,
     /// The word before the cursor, as far as we know
     word: String,
     /// The token (since the last whitespace) holding it
@@ -212,20 +209,21 @@ impl Tracker {
     /// its field after sending (7T traces 2026-12-22: 'E', cleared, 'hi' was
     /// followed as "Ehi"); there the text gives it away: it is no state the
     /// field should have been in. It may still lack our latest keys, which
-    /// `complete` adds. True if the app's text replaced what we followed.
-    pub fn follow(&mut self, report: &str, cause_other: bool) -> bool {
+    /// `complete` adds. `settled`: the app has reported more than once since our
+    /// last key, so that key is in (one report may be the answer to the key, and
+    /// Chromium answers with the text before it). True if the app's text replaced what we followed.
+    pub fn follow(&mut self, report: &str, cause_other: bool, settled: bool) -> bool {
         if cause_other { self.adopt(report); return true; }
         if let Some(i) = self.sent.late(report) {
             self.sent.seen = i;
-            if self.sent.states.len() > 1 { self.prompt = i + 1 == self.sent.states.len(); }
             return false;
         }
         if self.agrees_with(report) { return false; }
         if report.is_empty() {
-            // emptied by the app. Where reports lag, what we typed since is on
-            // its way: likely the last key only; the next reports complete it
-            // if it was more
-            if self.prompt { self.adopt(report); return true; }
+            // emptied by the app. Unless settled, what we typed since is on its
+            // way: likely the last key only; the next reports complete it if
+            // it was more
+            if settled { self.adopt(report); return true; }
             let last = self.sent.text.chars().last().filter(|c| !c.is_whitespace()).map(String::from).unwrap_or_default();
             self.adopt(&last);
             self.sent.open = true;
@@ -622,7 +620,7 @@ mod tests {
             let text = "ok so this is good and that is all this";
             for (i, c) in text.char_indices() {
                 let report = &text[..i.saturating_sub(behind)];
-                assert!(!t.follow(report, false), "{} behind at {:?}", behind, &text[..i]);
+                assert!(!t.follow(report, false, false), "{} behind at {:?}", behind, &text[..i]);
                 assert!(!t.contradicts(report));
                 assert!(t.on_text(&c.to_string(), &e, true, Some(report)).is_none());
             }
@@ -640,13 +638,13 @@ mod tests {
             t.set_caps(true, true);
             t.adopt("");
             let _ = type_str(&mut t, &e, "o");
-            assert!(!t.follow("", false));
+            assert!(!t.follow("", false, false));
             let _ = type_str(&mut t, &e, "k");
-            assert!(!t.follow("O", false));
+            assert!(!t.follow("O", false, false));
             let mut states = vec!["O".to_string(), "".to_string()];
             for c in "some".chars() {
                 let report = states[states.len().saturating_sub(behind).max(if c == 's' { 0 } else { 1 })].clone();
-                if c != 's' || behind == 2 { t.follow(if c == 's' { "O" } else { &report }, false); }
+                if c != 's' || behind == 2 { t.follow(if c == 's' { "O" } else { &report }, false, false); }
                 let mut now = states.last().unwrap().clone();
                 match t.on_text(&c.to_string(), &e, true, Some(&report)) {
                     Some(ed) => { assert!(now.ends_with(&ed.deleted), "{:?} {:?}", now, ed); now = format!("{}{}", &now[..now.len() - ed.deleted.len()], ed.insert); },
@@ -668,7 +666,7 @@ mod tests {
         t.set_caps(true, true);
         t.adopt("");
         for (report, key) in [("", "o"), ("O", "k"), ("", "s"), ("S", "o")] {
-            t.follow(report, false);
+            t.follow(report, false, true);
             let ed = t.on_text(key, &e, true, Some(report));
             if key == "s" { assert_eq!(ed.map(|e| (e.deleted, e.insert)), Some(("".into(), "S".into()))); }
         }
@@ -691,7 +689,7 @@ mod tests {
                 let last = states.len() - 1;
                 seen = seen.max(last.saturating_sub((seed >> 16) as usize % 6));
                 let report = states[seen].clone();
-                assert!(!t.follow(&report, false), "{:?} after {:?}", report, states[last]);
+                assert!(!t.follow(&report, false, false), "{:?} after {:?}", report, states[last]);
                 let mut now = states[last].clone();
                 match t.on_text(&c.to_string(), e, true, Some(&report)) {
                     Some(ed) => { now = format!("{}{}", now.strip_suffix(ed.deleted.as_str()).expect("the word is there"), ed.insert); },
@@ -731,7 +729,7 @@ mod tests {
         let reports = [("", "t"), ("E", "e"), ("t", "h"), ("te", " ")];
         let mut adopted = vec![];
         for (report, key) in reports.iter() {
-            if t.follow(report, false) { adopted.push(*report); }
+            if t.follow(report, false, false) { adopted.push(*report); }
             let edits = type_str(&mut t, &e, key);
             if *key == " " {
                 let ed = edits.last().expect("a correction on Space");
@@ -753,15 +751,15 @@ mod tests {
         t.adopt("so ");
         let mut shown = "so ".to_string();
         for c in "teh".chars() {
-            assert!(!t.follow(&shown, false), "fresh {:?}", shown);
+            assert!(!t.follow(&shown, false, false), "fresh {:?}", shown);
             let k = c.to_string();
             let _ = t.on_text(&k, &e, true, None);
             shown.push(c);
         }
-        assert!(!t.follow(&shown, false));
+        assert!(!t.follow(&shown, false, false));
         let edits = type_str(&mut t, &e, " ");
         assert_eq!(edits.last().map(|ed| ed.insert.as_str()), Some("the "));
-        assert!(!t.follow("so teh", false), "the correction is not in yet");
+        assert!(!t.follow("so teh", false, false), "the correction is not in yet");
     }
 
     #[test]
@@ -777,7 +775,7 @@ mod tests {
         let _ = type_str(&mut t, &e, "t");
         assert_eq!(t.word(), "Et");
         assert!(!t.agrees_with("t"));
-        assert!(t.follow("t", false));
+        assert!(t.follow("t", false, false));
         let edits = type_str(&mut t, &e, "eh ");
         let last = edits.last().expect("a correction on Space");
         assert_eq!(last.insert, "the ");
@@ -791,7 +789,7 @@ mod tests {
         let mut t = Tracker::new();
         t.adopt("");
         let _ = type_str(&mut t, &e, "free");
-        assert!(!t.follow("fre", false));
+        assert!(!t.follow("fre", false, false));
     }
 
     #[test]
@@ -904,7 +902,7 @@ mod tests {
         typed_fresh(&mut t, &e, &mut text, "ok");
         text.clear();
         typed_fresh(&mut t, &e, &mut text, "s");
-        assert!(t.follow("s", false));
+        assert!(t.follow("s", false, false));
         t.adopt("s");
         typed_fresh(&mut t, &e, &mut text, "o it");
         assert_eq!(text, "So it");
@@ -1247,7 +1245,7 @@ mod tests {
         let e = engine();
         let mut t = Tracker::new();
         type_str(&mut t, &e, "teh");
-        assert!(!t.follow("TEH", false));
+        assert!(!t.follow("TEH", false, false));
         assert_eq!(t.word(), "teh");
     }
 
