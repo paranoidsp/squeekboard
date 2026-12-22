@@ -65,6 +65,17 @@
         terminal fields.
       </description>
     </key>
+    <key name='swipe-typing' type='b'>
+      <default>false</default>
+      <summary>Type words by sliding over the letters</summary>
+      <description>
+        squeekboard-omamobile, experimental: slide from letter to letter
+        without lifting the finger. The strip offers other readings; Backspace
+        right after takes the word back. While this is on, a letter is typed
+        when the finger lifts. English only; never in password, URL, email,
+        number or terminal fields.
+      </description>
+    </key>
     <key name='suggestions' type='b'>
       <default>true</default>
       <summary>Show the word suggestion strip above the keys</summary>

@@ -75,6 +75,11 @@ pub fn load_engine() -> Option<Engine> {
     Some(Engine::new(lex, speller, Personal::load(personal_path())))
 }
 
+/// Swipe typing's words: the same list
+pub fn load_swiper() -> crate::swipe::Swiper {
+    crate::swipe::Swiper::parse(&read_lexicon("en").unwrap_or_default())
+}
+
 /// The word right before the cursor, and the token (since whitespace) holding it.
 /// Leading apostrophes/quotes belong to the token, not the word.
 pub fn split_tail(before_cursor: &str) -> (&str, &str) {
