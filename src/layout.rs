@@ -360,48 +360,12 @@ pub mod c {
 
             let pressed_buttons = layout.state.active_buttons.clone();
             let pressed_buttons = pressed_buttons.iter_pressed();
-            let button_info = layout.find_index_by_position(point);
-
-            if let Some((row, position_in_row)) = button_info {
-                let current_pos = ButtonPosition {
-                    view: layout.state.current_view.clone(),
-                    row,
-                    position_in_row,
-                };
-                let mut found = false;
-                for (button, _key_state) in pressed_buttons {
-                    if button == &current_pos {
-                        found = true;
-                    } else {
-                        seat::handle_release_key(
-                            layout,
-                            &mut submission,
-                            Some(&ui_backend),
-                            time,
-                            Some((&popover_state, app_state.clone())),
-                            button,
-                        );
-                    }
-                }
-                if !found {
-                    let button = ButtonPosition {
-                        view: layout.state.current_view.clone(),
-                        row,
-                        position_in_row,
-                    };
-                    seat::handle_press_key(
-                        layout,
-                        &mut submission,
-                        time,
-                        &button,
-                    );
-                    // maybe TODO: draw on the display buffer here
-                    unsafe {
-                        eek_gtk_keyboard_emit_feedback(ui_keyboard);
-                    }
-                }
-            } else {
-                for (button, _key_state) in pressed_buttons {
+            // One touch types one key, the one it landed on. A thumb rolls a
+            // little while it is down; pressing whatever key it rolls onto
+            // typed that one too ("hio", or a space, a "v" and a space).
+            // Slid well away, the key is let go: that stops a repeating BackSpace.
+            for (button, _key_state) in pressed_buttons {
+                if !layout.is_near_button(button, &point) {
                     seat::handle_release_key(
                         layout,
                         &mut submission,
@@ -929,6 +893,22 @@ impl Layout {
         let (offset, view) = self.get_current_view_position();
         view.find_button_by_position(point - offset)
             .map(|(_b, i)| i)
+    }
+
+    /// Is the point on this button of the current view, or less than a
+    /// letter key away from it?
+    fn is_near_button(&self, pos: &ButtonPosition, point: &c::Point) -> bool {
+        const AWAY_X: f64 = 40.0;
+        const AWAY_Y: f64 = 50.0;
+        if pos.view != self.state.current_view { return false; }
+        let mut near = false;
+        self.foreach_visible_button(|offset, button, index| {
+            if index == (pos.row, pos.position_in_row) {
+                near = point.x > offset.x - AWAY_X && point.x < offset.x + button.size.width + AWAY_X
+                    && point.y > offset.y - AWAY_Y && point.y < offset.y + button.size.height + AWAY_Y;
+            }
+        });
+        near
     }
 
     /// Returns index within current view too.
@@ -1603,6 +1583,24 @@ mod test {
             view.find_button_by_position(c::Point { x: 25.0, y: 5.0 })
                 .unwrap().0.name.to_str().unwrap() == "B"
         );
+    }
+
+    #[test]
+    fn a_rolling_finger_stays_on_its_key() {
+        let key = |n: &str| Button { size: Size { width: 36.0, height: 52.0 }, ..make_button(n.into()) };
+        let view = View::new(vec![(0.0, Row::new(vec![(0.0, key("i")), (40.0, key("o")), (80.0, key("p"))]))]);
+        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
+            keymaps: Vec::new(),
+            kind: ArrangementKind::Base,
+            margins: Margins { top: 0.0, left: 0.0, right: 0.0, bottom: 0.0 },
+            views: hashmap! { "base".into() => (c::Point { x: 0.0, y: 0.0 }, view) },
+            purpose: ContentPurpose::Normal,
+        } };
+        let i = ButtonPosition { view: "base".into(), row: 0, position_in_row: 0 };
+        for (x, y, near) in [(18.0, 26.0, true), (44.0, 26.0, true), (74.0, 26.0, true), (18.0, 90.0, true), (90.0, 26.0, false), (18.0, 120.0, false)] {
+            assert_eq!(layout.is_near_button(&i, &c::Point { x, y }), near, "{} {}", x, y);
+        }
+        assert!(!layout.is_near_button(&ButtonPosition { view: "upper".into(), ..i }, &c::Point { x: 18.0, y: 26.0 }), "another view");
     }
 
     #[test]
