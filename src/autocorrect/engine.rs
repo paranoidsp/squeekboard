@@ -165,10 +165,11 @@ pub fn distance(typed: &str, cand: &str, max: f32) -> f32 {
 const MAXW: usize = 40;
 
 /// `distance` on char slices, without allocating (words up to 39 chars)
-pub fn distance_chars(t: &[char], c: &[char], max: f32) -> f32 { distance_taps(t, &[], c, max) }
+pub fn distance_chars(t: &[char], c: &[char], max: f32) -> f32 { distance_taps(t, &[], c, max, &mut [[0f32; MAXW]; MAXW]) }
 
 /// With where each letter was hit, if known (`taps` as long as `t`)
-fn distance_taps(t: &[char], taps: &[Option<Tap>], c: &[char], max: f32) -> f32 {
+/// `d` is scratch space: clearing 6 KB for each of 30,000 words took longer than the sums
+fn distance_taps(t: &[char], taps: &[Option<Tap>], c: &[char], max: f32, d: &mut [[f32; MAXW]; MAXW]) -> f32 {
     let (n, m) = (t.len(), c.len());
     if n >= MAXW || m >= MAXW { return max + 1.0; }
     let big = max + 1.0;
@@ -186,7 +187,7 @@ fn distance_taps(t: &[char], taps: &[Option<Tap>], c: &[char], max: f32) -> f32 
         else if j >= 2 && c[j - 2] == ch { INDEL_DOUBLE }
         else { INDEL }
     };
-    let mut d = [[0f32; MAXW]; MAXW];
+    d[0][0] = 0.0;
     for i in 1..=n { d[i][0] = d[i - 1][0] + del(i); }
     for j in 1..=m { d[0][j] = d[0][j - 1] + ins(j); }
     for i in 1..=n {
@@ -480,13 +481,17 @@ impl Engine {
         let n = tchars.len();
         let max = threshold(n);
         let mut out: Vec<(String, f32, f32)> = Vec::new();
+        let mut scratch = [[0f32; MAXW]; MAXW];
         for e in &self.lex.entries {
             let m = e.chars.len();
             if m + 2 < n || m > n + 2 { continue; }
             if e.lower == lower { continue; }
+            // the first letter is right, a neighbour, swapped, missed or extra
+            let (a, b) = (tchars[0], e.chars[0]);
+            if a != b && !neighbours(a, b) && e.chars.get(1) != Some(&a) && tchars.get(1) != Some(&b) { continue; }
             // never turn a word into a name ("karvi" -> "Kari")
             if e.display != e.lower { continue; }
-            let d = distance_taps(&tchars, taps, &e.chars, max);
+            let d = distance_taps(&tchars, taps, &e.chars, max, &mut scratch);
             let bonus = self.lex.freq_bonus(e.freq);
             // a full-key edit only for a reasonably common word ("phoc" !-> "pho")
             if d <= max && (d < 1.0 || bonus >= RARE_BONUS) {
