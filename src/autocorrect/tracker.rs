@@ -5,6 +5,7 @@
  * input-method-v2 (delete_surrounding_text + commit_string, one commit).
  */
 
+use super::contractions;
 use super::engine::{is_word_char, Context, Engine, Pick, Strip};
 use super::split_tail;
 
@@ -24,6 +25,10 @@ struct LastCorrection {
     /// What was committed: the correction and its separator
     committed: String,
     sep: String,
+    /// Undoing it teaches the original word for good; otherwise it is only
+    /// left alone until the next field (contractions, "i": Backspace may
+    /// just have been meant for the space)
+    learn: bool,
 }
 
 /// Separators that trigger autocorrect
@@ -50,6 +55,10 @@ pub struct Tracker {
     pending_end: bool,
     /// The sentence start is the field's first word (not after a stop)
     start_is_field: bool,
+    /// The text of our last commit, to complete a report one commit behind
+    last_commit: Option<String>,
+    /// Lower case originals whose correction was undone in this field
+    declined: Vec<String>,
 }
 
 /// Where the text before the cursor leaves the next letter: Some(true) at
@@ -141,6 +150,37 @@ impl Tracker {
         self.caps_after = after;
     }
 
+    /// Another field: forget what was declined in the last one too
+    pub fn new_field(&mut self) {
+        self.reset();
+        self.declined.clear();
+        self.last_commit = None;
+    }
+
+    pub fn note_commit(&mut self, text: Option<&str>) {
+        self.last_commit = text.map(String::from);
+    }
+
+    fn is_declined(&self, text: &str) -> bool {
+        !self.declined.is_empty() && self.declined.contains(&text.to_lowercase())
+    }
+
+    /// Space after the word that shows what the ambiguous one before it was
+    /// ("its a" -> "it's a"). This edits a word finished earlier, so it needs
+    /// the app's own text to end with both words: no text, no change.
+    fn earlier_word_edit(&self, surrounding: Option<&str>) -> Option<(String, String)> {
+        let report = surrounding?;
+        let text = if self.agrees_with(report) {
+            report.to_string()
+        } else {
+            // Chromium, one commit behind. Not one_behind(): "se" + "e" ends
+            // with our commit already, yet the word we follow is "see"
+            let c = self.last_commit.as_deref().filter(|c| c.chars().count() == 1)?;
+            Some(format!("{}{}", report, c)).filter(|t| self.agrees_with(t))?
+        };
+        contractions::with_next_word(&text).filter(|(old, _)| !self.is_declined(old))
+    }
+
     pub fn reset(&mut self) {
         self.at_start = None;
         self.pending_end = false;
@@ -213,19 +253,25 @@ impl Tracker {
                 if self.at_start.is_some() { self.at_start = Some(false); }
             }
         }
-        if is_trigger(text) && autocorrect && !self.word.is_empty() {
+        if is_trigger(text) && autocorrect && !self.token.is_empty() {
             let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
-            if let Some(c) = engine.correction(&self.word, &ctx) {
-                let committed = format!("{}{}", c, text);
-                edit = Some(Edit { delete_bytes: self.word.len() as u32, insert: committed.clone(), deleted: self.word.clone() });
-                self.last = Some(LastCorrection {
-                    original: self.word.clone(),
-                    committed,
-                    sep: text.to_string(),
-                });
-            } else {
-                self.last = None;
-            }
+            // "i." may become "i.e." (earlier_word_edit decides at the space);
+            // "i:" and "i;" are more likely a variable
+            let skip = self.word.is_empty() || self.is_declined(&self.word)
+                || (self.word == "i" && matches!(text, "." | ":" | ";"));
+            let change = if skip { None } else {
+                engine.correction(&self.word, &ctx).map(|c| (self.word.clone(), c))
+            };
+            let change = match change {
+                None if text == " " => self.earlier_word_edit(surrounding_before),
+                c => c,
+            };
+            self.last = change.map(|(original, new)| {
+                let committed = format!("{}{}", new, text);
+                edit = Some(Edit { delete_bytes: original.len() as u32, insert: committed.clone(), deleted: original.clone() });
+                let learn = !original.contains([' ', '.']) && !contractions::is_ours(&original.to_lowercase());
+                LastCorrection { original, committed, sep: text.to_string(), learn }
+            });
         } else {
             self.last = None;
         }
@@ -256,7 +302,7 @@ impl Tracker {
     pub fn on_erase(&mut self, engine: &mut Engine) -> Option<Edit> {
         self.forget_start();
         if let Some(l) = self.last.take() {
-            engine.personal.add(&l.original);
+            if l.learn { engine.personal.add(&l.original); } else { self.declined.push(l.original.to_lowercase()); }
             self.word.clear();
             self.token.clear();
             if l.sep != " " {
@@ -309,7 +355,7 @@ impl Tracker {
             return [Some(Pick::Undo(l.original.clone())), None, None];
         }
         let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
-        engine.strip(&self.word, &ctx, autocorrect)
+        engine.strip(&self.word, &ctx, autocorrect && !self.is_declined(&self.word))
     }
 }
 
@@ -610,5 +656,117 @@ mod tests {
         let edit = t.pick(&Pick::Word("hello".into()), &mut e);
         assert_eq!(edit, Some(Edit { delete_bytes: 3, insert: "hello ".into(), deleted: "hel".into() }));
         assert_eq!(t.word(), "");
+    }
+
+    // ---- contractions and "i" ----
+
+    fn contraction_engine() -> Engine {
+        let lex = Lexicon::parse("I 1000\nthe 100\nI'm 90\nI'll 90\nI've 90\nI'd 90\nwell 80\nit's 70\nits 60\n\
+            so 50\na 50\nis 50\nsee 50\nthink 50\ngood 50\nown 50\nbut 50\nlet's 40\ngo 40\nid 9\nill 9\nshell 9\nlets 9\n");
+        Engine::new(lex, None, Personal::load(None))
+    }
+
+    /// An app that reports its text `lag` commits late (GTK3, Qt6: 0,
+    /// Chromium 159: 1), or never (None). '<' is Backspace.
+    fn app(e: &mut Engine, lag: Option<usize>, keys: &str) -> String {
+        let mut t = Tracker::new();
+        t.adopt("");
+        let mut states = vec![String::new()];
+        let mut last: Option<String> = None;
+        for c in keys.chars() {
+            let report = lag.map(|l| states[states.len().saturating_sub(1 + l)].clone());
+            t.note_commit(last.as_deref());
+            let mut shown = states.last().unwrap().clone();
+            let k = c.to_string();
+            let edit = if c == '<' { t.on_erase(e) } else { t.on_text(&k, e, true, report.as_deref()) };
+            match edit {
+                Some(ed) => {
+                    assert!(shown.ends_with(&ed.deleted), "{:?} does not end with {:?}", shown, ed.deleted);
+                    assert_eq!(ed.deleted.len(), ed.delete_bytes as usize);
+                    shown.truncate(shown.len() - ed.deleted.len());
+                    shown.push_str(&ed.insert);
+                    last = Some(ed.insert);
+                }
+                None if c == '<' => { shown.pop(); }
+                None => { shown.push(c); last = Some(k); }
+            }
+            states.push(shown);
+        }
+        states.pop().unwrap()
+    }
+
+    #[test]
+    fn contractions_and_i_as_typed() {
+        let e = &mut contraction_engine();
+        for (keys, want) in [
+            ("so i think i dont, but i cant ", "so I think I don't, but I can't "),
+            ("i'm so i'll see. i've ", "I'm so I'll see. I've "),
+            ("Dont Im ", "Don't I'm "),
+            ("hes dont dont ", "he's don't don't "),
+            ("its own ", "its own "),
+            ("it's own let's a I'm ", "it's own let's a I'm "),
+            ("DONT ", "DONT "),
+        ] {
+            assert_eq!(app(e, Some(0), keys), want);
+            assert_eq!(app(e, Some(1), keys), want, "one commit behind");
+            assert_eq!(app(e, None, keys), want, "no surrounding text");
+        }
+    }
+
+    #[test]
+    fn next_word_decides_only_with_the_apps_text() {
+        let e = &mut contraction_engine();
+        for lag in [0, 1] {
+            assert_eq!(app(e, Some(lag), "so its a good "), "so it's a good ");
+            assert_eq!(app(e, Some(lag), "Lets go "), "Let's go ");
+            assert_eq!(app(e, Some(lag), "so well see "), "so we'll see ");
+            assert_eq!(app(e, Some(lag), "its good its own "), "its good its own ");
+        }
+        assert_eq!(app(e, None, "so its a good "), "so its a good ");
+        // two commits behind: not enough to be sure
+        assert_eq!(app(e, Some(2), "so its a good "), "so its a good ");
+        // only Space decides
+        assert_eq!(app(e, Some(0), "so its a, "), "so its a, ");
+    }
+
+    #[test]
+    fn backspace_restores_and_is_not_learned() {
+        let e = &mut contraction_engine();
+        assert_eq!(app(e, Some(0), "so i <"), "so i ");
+        assert_eq!(app(e, Some(0), "dont <"), "dont ");
+        assert_eq!(app(e, Some(0), "dont,<"), "dont,");
+        assert_eq!(app(e, Some(0), "so its a <"), "so its a ");
+        assert_eq!(app(e, Some(1), "so its a <"), "so its a ");
+        // declined for this field
+        assert_eq!(app(e, Some(0), "i <i dont <dont "), "i i dont dont ");
+        assert_eq!(app(e, Some(0), "its a <its a "), "its a its a ");
+        // and back in the next one
+        assert_eq!(app(e, Some(0), "i dont "), "I don't ");
+    }
+
+    #[test]
+    fn i_is_left_alone_inside_tokens() {
+        let e = &mut contraction_engine();
+        for keys in ["i.e. ", "x/i ", "a-i ", "i.", "i: ", "v.i ", "example.i "] {
+            let got = app(e, Some(0), keys);
+            assert_eq!(got, keys, "{:?}", keys);
+        }
+        assert_eq!(app(e, Some(0), "so is i. "), "so is I. ");
+        assert_eq!(app(e, Some(0), "so is i. <"), "so is i. ");
+        assert_eq!(app(e, Some(0), "(i think "), "(I think ");
+    }
+
+    #[test]
+    fn strip_offers_the_other_form() {
+        let mut e = contraction_engine();
+        for (typed, other) in [("its", "it's"), ("Its", "It's"), ("it's", "its"), ("well", "we'll"),
+                               ("ill", "I'll"), ("id", "I'd"), ("shell", "she'll"), ("Lets", "Let's")] {
+            let mut t = Tracker::new();
+            type_str(&mut t, &e, typed);
+            let s = t.strip(&e, true, None);
+            assert!(s.contains(&Some(Pick::Word(other.into()))), "{} {:?}", typed, s);
+            let ed = t.pick(&Pick::Word(other.into()), &mut e).unwrap();
+            assert_eq!((ed.deleted.as_str(), ed.insert), (typed, format!("{} ", other)));
+        }
     }
 }

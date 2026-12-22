@@ -4,6 +4,7 @@
  * decisions into input-method requests; the strip is drawn in panel.c.
  */
 
+pub mod contractions;
 pub mod engine;
 pub mod hunspell;
 pub mod tracker;
@@ -184,5 +185,55 @@ mod tests {
             eprintln!("strip {} {:?}", w, t1.elapsed());
         }
         eprintln!("7 strips in {:?}", t.elapsed());
+    }
+
+    /// Types `line` key by key into an app that reports its text at once
+    fn typed(e: &Engine, line: &str) -> String {
+        let mut t = super::tracker::Tracker::new();
+        t.adopt("");
+        let mut shown = String::new();
+        for c in line.chars() {
+            match t.on_text(&c.to_string(), e, true, Some(shown.as_str())) {
+                Some(ed) => {
+                    assert!(shown.ends_with(&ed.deleted));
+                    shown.truncate(shown.len() - ed.deleted.len());
+                    shown.push_str(&ed.insert);
+                }
+                None => shown.push(c),
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn sentences() {
+        let e = match real_engine() { Some(e) => e, None => { eprintln!("SKIP sentences: no dictionary"); return; } };
+        let mut fails = Vec::new();
+        for line in include_str!("../../tests/autocorrect/sentences.txt").lines() {
+            if line.is_empty() || line.starts_with('#') { continue; }
+            let (input, expect) = line.split_once(" -> ").expect("typed -> shown|=");
+            let expect = if expect == "=" { input } else { expect };
+            let got = typed(&e, &format!("{} ", input));
+            if got != format!("{} ", expect) { fails.push(format!("{:?} -> {:?}, expected {:?}", input, got, expect)); }
+        }
+        assert!(fails.is_empty(), "sentence failures:\n{}", fails.join("\n"));
+    }
+
+    /// Types every line of a text file through the tracker, into an app that
+    /// reports fresh text, and writes what comes out next to it. For
+    /// measuring a change on real text:
+    /// SQUEEKBOARD_REPLAY=in.txt cargo test --release --lib replay_text -- --ignored
+    /// (writes in.txt.out)
+    #[test]
+    #[ignore]
+    fn replay_text() {
+        let path = std::env::var("SQUEEKBOARD_REPLAY").expect("SQUEEKBOARD_REPLAY=<file>");
+        let e = real_engine().expect("dictionary");
+        let mut out = String::new();
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            out.push_str(&typed(&e, line));
+            out.push('\n');
+        }
+        std::fs::write(path + ".out", out).unwrap();
     }
 }

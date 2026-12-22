@@ -176,7 +176,7 @@ impl AutoCorrect {
     fn sync(&mut self, imservice: &IMService) {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
-            self.tracker.reset();
+            self.tracker.new_field();
             self.our_serial = None;
             self.last_commit = None;
             // a newly focused field: where its text leaves the cursor
@@ -392,6 +392,7 @@ impl Submission {
         ac.sync(imservice);
         let (want_ac, _) = ac.wanted(imservice);
         let before = imservice.text_before_cursor();
+        ac.tracker.note_commit(ac.last_commit.as_deref());
         ac.tracker.on_key_time(time.0, before.is_some());
         let edit = match data {
             SubmitData::Text(text) => match text.to_str() {

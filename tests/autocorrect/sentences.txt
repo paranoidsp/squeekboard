@@ -1,0 +1,50 @@
+# Whole sentences typed key by key: "<typed> -> <what the app shows>", "=" means unchanged.
+# Contractions and "i" (KV 2026-12-22). Every line ends as if Space followed.
+# Corrected
+i think its a good idea -> I think it's a good idea
+its not working -> it's not working
+Its the best one -> It's the best one
+lets go -> let's go
+Lets see what happens -> Let's see what happens
+ok lets try again -> ok let's try again
+i dont know if well be there -> I don't know if we'll be there
+so well see you tomorrow -> so we'll see you tomorrow
+i think were going to be late -> I think we're going to be late
+Were not coming -> We're not coming
+ill be there soon -> I'll be there soon
+ok ill call you later -> ok I'll call you later
+id like that -> I'd like that
+i think shell be fine -> I think she'll be fine
+hope hell be ok -> hope he'll be ok
+i said i cant and i wont -> I said I can't and I won't
+im sure youre right but thats not what i meant -> I'm sure you're right but that's not what I meant
+i'm sure i'll do it when i've eaten -> I'm sure I'll do it when I've eaten
+so do i. -> so do I.
+# Both spellings are words and nothing settles it: left for the strip
+the dog wagged its tail -> =
+its own fault -> =
+its possible uses -> =
+Well see for yourself -> =
+Well be careful -> =
+all is well -> =
+as well be ready -> =
+they were going home -> =
+Were you there -> =
+if they were not late -> =
+she was ill just before -> =
+the old and ill have to wait -> =
+the id like all others -> =
+the door lets you in -> =
+she opens it and lets go -> =
+what the hell be careful -> =
+the shell be damned -> =
+a garden shed not a house -> =
+as was his wont -> =
+# Written with the apostrophe: never touched
+it's a dog and that's its bone -> =
+Let's go, we're late and I'll drive -> =
+he'll say she'll come if we'd ask -> =
+I won't and I can't -> =
+# Not a pronoun
+e.g. this, i.e. that -> =
+file a/i or x-i or foo.i -> =

@@ -113,3 +113,49 @@ ok so -> =
 lol -> =
 idk -> =
 btw -> =
+# Contractions, both ways (osk-contractions, KV 2026-12-22)
+ive -> I've
+Im -> I'm
+youre -> you're
+theyre -> they're
+thats -> that's
+Thats -> That's
+weve -> we've
+hes -> he's
+whos -> who's
+itll -> it'll
+isnt -> isn't
+wouldve -> would've
+i dont know and they dont -> don't
+that wont -> won't
+as was his wont -> =
+don't -> =
+it's -> =
+Let's -> =
+we're -> =
+# Both spellings are words: one word is never enough
+its -> =
+Its -> =
+lets -> =
+Lets -> =
+well -> =
+were -> =
+ill -> =
+id -> =
+hell -> =
+shell -> =
+shed -> =
+wed -> =
+whore -> =
+DONT -> =
+# Standalone i (osk-capital-i, KV 2026-12-22)
+when i think i -> I
+i'm -> I'm
+i'll -> I'll
+i've -> I've
+i'd -> I'd
+(i -> I
+a/i -> =
+foo.i -> =
+x-i -> =
+I -> =

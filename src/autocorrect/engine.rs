@@ -14,6 +14,8 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
+use super::contractions;
+
 /// Spell checker interface, so tests can run without hunspell.
 pub trait Speller {
     fn spell(&self, word: &str) -> bool;
@@ -191,19 +193,6 @@ pub fn distance_chars(t: &[char], c: &[char], max: f32) -> f32 {
     d[n][m]
 }
 
-/// Apostrophe-less spellings that are words of their own to hunspell
-/// but almost always mean the contraction when typed on a phone
-const CONTRACTIONS: &[(&str, &str)] = &[
-    ("im", "I'm"), ("ive", "I've"), ("cant", "can't"), ("wont", "won't"),
-    ("dont", "don't"), ("didnt", "didn't"), ("doesnt", "doesn't"), ("isnt", "isn't"),
-    ("arent", "aren't"), ("wasnt", "wasn't"), ("werent", "weren't"), ("havent", "haven't"),
-    ("hasnt", "hasn't"), ("hadnt", "hadn't"), ("couldnt", "couldn't"), ("wouldnt", "wouldn't"),
-    ("shouldnt", "shouldn't"), ("youre", "you're"), ("youve", "you've"), ("theyre", "they're"),
-    ("theyve", "they've"), ("thats", "that's"), ("whats", "what's"), ("shes", "she's"),
-    ("theres", "there's"), ("wheres", "where's"), ("hows", "how's"), ("aint", "ain't"),
-    ("youll", "you'll"), ("theyll", "they'll"),
-];
-
 /// Common chat words that neither the subtitle word list nor hunspell
 /// en_US know in lower case (hunspell has "OK" only), so they were "typos":
 /// "ok" -> "oi" on the 7T (2026-12-22, regression osk-autocorrect-ok-to-oi).
@@ -369,8 +358,9 @@ impl Engine {
         let prefix = &ctx.token[..ctx.token.len() - word.len()];
         if !prefix.chars().all(|c| "\"'([{¡¿".contains(c)) { return false; }
         // typed twice: the same word is already earlier in the text
-        if let Some(before) = ctx.before {
-            let lw = word.to_lowercase();
+        // (says nothing about "i" or "dont")
+        let lw = word.to_lowercase();
+        if let Some(before) = ctx.before.filter(|_| !contractions::is_ours(&lw)) {
             if before.split(|c: char| !is_word_char(c)).any(|w| w.to_lowercase() == lw) {
                 return false;
             }
@@ -435,7 +425,7 @@ impl Engine {
             }
         }
         if !self.personal.contains(&lower) {
-            if let Some((_, c)) = CONTRACTIONS.iter().find(|(k, _)| *k == lower) {
+            if let Some(c) = contractions::plain(&lower, ctx.before) {
                 return Some(apply_case(word, c));
             }
         }
@@ -475,7 +465,10 @@ impl Engine {
                 } else {
                     Pick::Verbatim(word.to_string())
                 };
-                [comps.next().map(Pick::Word), Some(middle), comps.next().map(Pick::Word)]
+                let left = comps.next();
+                // "its": offer "it's", and the other way round
+                let right = contractions::other_form(word).or_else(|| comps.next());
+                [left.map(Pick::Word), Some(middle), right.map(Pick::Word)]
             }
         }
     }
