@@ -204,6 +204,14 @@ const CONTRACTIONS: &[(&str, &str)] = &[
     ("youll", "you'll"), ("theyll", "they'll"),
 ];
 
+/// Common chat words that neither the subtitle word list nor hunspell
+/// en_US know in lower case (hunspell has "OK" only), so they were "typos":
+/// "ok" -> "oi" on the 7T (2026-12-22, regression osk-autocorrect-ok-to-oi).
+/// Each was checked against data/words/en.txt and en_US.dic.
+pub const CHAT_WORDS: &[&str] = &[
+    "ok", "lol", "omg", "btw", "pls", "plz", "thx", "ty", "np", "idk", "imo", "brb", "tbh", "fyi",
+];
+
 /// Largest distance accepted for an autocorrection, by typed length
 fn threshold(len: usize) -> f32 {
     match len {
@@ -338,6 +346,7 @@ impl Engine {
     pub fn is_known(&self, word: &str) -> bool {
         let lower = word.to_lowercase();
         if self.personal.contains(&lower) { return true; }
+        if CHAT_WORDS.contains(&lower.as_str()) { return true; }
         if let Some(e) = self.lex.get(&lower) {
             // "monday"/"i" are not right; "Monday", "MONDAY", "I" are
             let typed_cap = word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
@@ -497,6 +506,19 @@ pub mod tests {
         assert_eq!(distance("hapy", "happy", 3.0), INDEL_DOUBLE);
         assert_eq!(distance("helllo", "hello", 3.0), INDEL_DOUBLE);
         assert!(distance("abcdef", "zzzzzz", 1.0) > 1.0);
+    }
+
+    #[test]
+    fn chat_words_are_known() {
+        // a lexicon with "oi" but no "ok", like data/words/en.txt
+        let lex = Lexicon::parse("oi 10736\nokay 1428884\nlot 500\n");
+        let e = Engine::new(lex, None, Personal::load(None));
+        for w in ["ok", "Ok", "lol", "btw", "idk"] {
+            assert!(e.is_known(w), "{} is known", w);
+            assert_eq!(e.correction(w, &Context::bare(w)), None, "{} is left alone", w);
+        }
+        // a real typo next to them is still corrected
+        assert_eq!(e.correction("okau", &Context::bare("okau")), Some("okay".to_string()));
     }
 
     #[test]
