@@ -103,7 +103,7 @@ struct Word { display: String, path: Vec<u8>, ln_freq: f32 }
 pub struct Weights { pub place: f32, pub shape: f32, pub pass: f32, pub len: f32, pub freq: f32, pub ends: f32 }
 
 impl Default for Weights {
-    fn default() -> Weights { Weights { place: 6.0, shape: 60.0, pass: 6.0, len: 3.0, freq: 0.6, ends: 1.5 } }
+    fn default() -> Weights { Weights { place: 6.0, shape: 120.0, pass: 2.1, len: 8.4, freq: 0.6, ends: 2.1 } }
 }
 
 /// How far from the first and last letter's centre the finger may start and end
