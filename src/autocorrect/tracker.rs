@@ -321,7 +321,7 @@ impl Tracker {
         }
         // letters typed in a row, for late_capital
         if cap.is_some() {
-            self.run = None;
+            self.run = Some(String::new());
         } else if !text.is_empty() && text.chars().all(is_word_char) {
             if let Some(r) = &mut self.run { r.push_str(text); }
         } else {
@@ -350,7 +350,7 @@ impl Tracker {
             // the word in front of the cursor now reads as the edit leaves it
             self.word = l.insert.clone();
             self.token = l.insert.clone();
-            self.run = None;
+            self.run = Some(String::new());
             edit = Some(l);
         }
         edit
@@ -592,6 +592,18 @@ mod tests {
         typed_fresh(&mut t, &e, &mut text, "so");
         assert_eq!(text, "So");
         typed_fresh(&mut t, &e, &mut text, " it");
+        assert_eq!(text, "So it");
+        // sent without a space at the end: the report shows "s", not "Oks"
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "ok");
+        text.clear();
+        typed_fresh(&mut t, &e, &mut text, "s");
+        assert!(app_changed_text(false, false, t.agrees_with("s"), true, t.lags("s")));
+        t.adopt("s");
+        typed_fresh(&mut t, &e, &mut text, "o it");
         assert_eq!(text, "So it");
         // a capital the owner took back stays away
         let mut t = Tracker::new();

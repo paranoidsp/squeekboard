@@ -107,6 +107,8 @@ struct AutoCorrect {
     our_serial: Option<u32>,
     /// The text of our last commit, to recognise the app's report of it
     last_commit: Option<String>,
+    /// This field answers a commit with the text from before it (Chromium 159)
+    late_reports: bool,
     strip: Strip,
     settings: Option<gio::Settings>,
 }
@@ -128,6 +130,7 @@ impl AutoCorrect {
             activations: 0,
             our_serial: None,
             last_commit: None,
+            late_reports: false,
             strip: [None, None, None],
             settings,
         })
@@ -189,6 +192,7 @@ impl AutoCorrect {
             self.tracker.new_field();
             self.our_serial = None;
             self.last_commit = None;
+            self.late_reports = false;
             // a newly focused field: where its text leaves the cursor
             if let Some(before) = imservice.text_before_cursor() {
                 self.tracker.adopt(&before);
@@ -317,8 +321,15 @@ struct Waiting {
 #[derive(Debug, PartialEq)]
 enum Wait { Keep, Send, BackSpaces }
 
-fn waiting_step(before: Option<&str>, deleted: &str, new_report: bool, ticks: u32) -> Wait {
+/// Looks after which an app that has said nothing since our own edit is
+/// taken to be one that never does (Qt6 after a deletion and insertion)
+const SILENT_TICKS: u32 = 4;
+
+/// `ours`: `deleted` is what we last put in, and the app has not reported
+/// since. It is then right before the cursor (a moved cursor is reported).
+fn waiting_step(before: Option<&str>, deleted: &str, new_report: bool, ours: bool, ticks: u32) -> Wait {
     if new_report && before.map(|b| b.ends_with(deleted)).unwrap_or(false) { return Wait::Send; }
+    if ours && !new_report && ticks >= SILENT_TICKS { return Wait::Send; }
     if ticks >= REPORT_TICKS { Wait::BackSpaces } else { Wait::Keep }
 }
 
@@ -552,6 +563,9 @@ impl Submission {
         if !fresh && !edit.deleted.is_empty() {
             if let Some(im) = self.imservice.as_mut().filter(|im| im.text_before_cursor().is_some()) {
                 // the app does report its text, only not this far yet
+                if let Some(ac) = &mut self.autocorrect {
+                    ac.late_reports |= ac.last_commit.is_some() && ac.our_serial != Some(im.serial());
+                }
                 let _ = im.commit();
                 self.waiting = Some(Waiting { edit, serial: im.serial(), ticks: 0, field: im.activations() });
                 return true;
@@ -601,10 +615,12 @@ impl Submission {
 
     /// Sends a waiting edit now: whole if the app's text allows it, else
     /// with BackSpaces. Its field gone: nothing was changed there, drop it.
-    fn flush_waiting(&mut self) {
+    fn flush_waiting(&mut self) { self.send_waiting(false) }
+
+    fn send_waiting(&mut self, whole: bool) {
         let w = match self.waiting.take() { Some(w) => w, None => return };
         let fresh = match &self.imservice {
-            Some(im) if im.is_active() && im.activations() == w.field => im.text_before_cursor()
+            Some(im) if im.is_active() && im.activations() == w.field => whole || im.text_before_cursor()
                 .map(|b| b.ends_with(w.edit.deleted.as_str())).unwrap_or(false),
             _ => return,
         };
@@ -731,12 +747,15 @@ impl Submission {
         if let Some(w) = &mut self.waiting {
             w.ticks += 1;
             let step = match &self.imservice {
-                Some(im) if im.is_active() && im.activations() == w.field =>
-                    waiting_step(im.text_before_cursor().as_deref(), &w.edit.deleted, im.serial() != w.serial, w.ticks),
+                Some(im) if im.is_active() && im.activations() == w.field => {
+                    let ours = self.autocorrect.as_ref().map(|ac| !ac.late_reports && ac.our_serial == Some(im.serial())
+                        && ac.last_commit.as_deref() == Some(w.edit.deleted.as_str())).unwrap_or(false);
+                    waiting_step(im.text_before_cursor().as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
+                },
                 _ => Wait::BackSpaces,      // flush_waiting drops it
             };
             if step == Wait::Keep { return true; }
-            self.flush_waiting();
+            self.send_waiting(step == Wait::Send);
             self.autocorrect_update_strip();
             return self.held_pick.is_some() || self.parked.is_some();
         }
@@ -1122,11 +1141,15 @@ mod pending_tests {
     #[test]
     fn an_edit_waits_for_a_report_that_shows_its_word() {
         // Chromium 159 reports one commit late: "wier" when "wierd" is there
-        assert_eq!(waiting_step(Some("ok wier"), "wierd", false, 1), Wait::Keep);
-        assert_eq!(waiting_step(Some("ok wierd"), "wierd", true, 2), Wait::Send);
-        assert_eq!(waiting_step(Some("ok wier"), "wierd", true, 2), Wait::Keep, "still late");
-        assert_eq!(waiting_step(Some("ok wier"), "wierd", true, REPORT_TICKS), Wait::BackSpaces);
-        assert_eq!(waiting_step(None, "wierd", true, REPORT_TICKS), Wait::BackSpaces);
+        assert_eq!(waiting_step(Some("ok wier"), "wierd", false, false, 1), Wait::Keep);
+        assert_eq!(waiting_step(Some("ok wierd"), "wierd", true, false, 2), Wait::Send);
+        assert_eq!(waiting_step(Some("ok wier"), "wierd", true, false, 2), Wait::Keep, "still late");
+        assert_eq!(waiting_step(Some("ok wier"), "wierd", true, false, REPORT_TICKS), Wait::BackSpaces);
+        assert_eq!(waiting_step(None, "wierd", true, false, REPORT_TICKS), Wait::BackSpaces);
+        // Backspace right after a correction in Qt6, which has not reported "I "
+        assert_eq!(waiting_step(Some("ok i"), "I ", false, true, 1), Wait::Keep);
+        assert_eq!(waiting_step(Some("ok i"), "I ", false, true, SILENT_TICKS), Wait::Send);
+        assert_eq!(waiting_step(Some("ok i"), "I ", true, true, SILENT_TICKS), Wait::Keep, "it did report, and disagrees");
     }
 
     #[test]
