@@ -105,6 +105,8 @@ struct AutoCorrect {
     /// imservice serial when we last committed; surrounding text from the
     /// same serial does not include our commit yet
     our_serial: Option<u32>,
+    /// The text of our last commit, to recognise the app's report of it
+    last_commit: Option<String>,
     strip: Strip,
     settings: Option<gio::Settings>,
 }
@@ -125,6 +127,7 @@ impl AutoCorrect {
             tracker: Tracker::new(),
             activations: 0,
             our_serial: None,
+            last_commit: None,
             strip: [None, None, None],
             settings,
         })
@@ -175,16 +178,26 @@ impl AutoCorrect {
             self.activations = imservice.activations();
             self.tracker.reset();
             self.our_serial = None;
+            self.last_commit = None;
             // a newly focused field: where its text leaves the cursor
             if let Some(before) = imservice.text_before_cursor() {
                 self.tracker.adopt(&before);
             }
         }
-        if self.our_serial == Some(imservice.serial()) || !imservice.changed_by_other() {
-            return;
-        }
+        // the app's own edits (cursor moves, a field it cleared or filled):
+        // believe its text when it says so, or when it shows our last commit
+        // but not the word we follow (app_changed_text)
         if let Some(before) = imservice.text_before_cursor() {
-            self.tracker.adopt(&before);
+            let has_ours = self.last_commit.as_deref().map(|c| before.ends_with(c)).unwrap_or(false);
+            if autocorrect::tracker::app_changed_text(
+                self.our_serial == Some(imservice.serial()),
+                imservice.changed_by_other(),
+                self.tracker.agrees_with(&before),
+                has_ours,
+                self.tracker.lags(&before),
+            ) {
+                self.tracker.adopt(&before);
+            }
         }
     }
 
@@ -313,9 +326,10 @@ impl Submission {
         match edit {
             Some(edit) => self.apply_edit(edit, time),
             None => {
-                if let SubmitData::Text(_) = data {
+                if let SubmitData::Text(t) = data {
                     // the text goes out as usual; mark it ours for sync()
                     ac.our_serial = Some(imservice.serial());
+                    ac.last_commit = t.to_str().ok().map(String::from);
                 }
                 false
             },
@@ -362,6 +376,7 @@ impl Submission {
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
             ac.our_serial = Some(serial);
+            ac.last_commit = Some(edit.insert.clone());
         }
         ok
     }
@@ -380,6 +395,7 @@ impl Submission {
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
             ac.our_serial = Some(serial);
+            ac.last_commit = text.to_str().ok().map(String::from);
         }
     }
 

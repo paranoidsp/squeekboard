@@ -69,6 +69,30 @@ pub fn sentence_start(before: &str, first: bool, after: bool) -> Option<bool> {
 /// forget it rather than delete text elsewhere with BackSpace.
 pub const BLIND_IDLE_MS: u32 = 2500;
 
+/// Should the tracker take the app's text as the truth at this key?
+/// `cause_other`: the app said the last change was not ours. GTK3 never
+/// says so for its own edits, and does not even report them until the
+/// next commit: after `gtk_entry_set_text("")` (an app clearing its field
+/// after sending) the keyboard still saw the old text, and the next word
+/// was followed as old-word + new letters ('E' + 'hi' -> corrected to
+/// 'Who'; 'E' + 'teh' never corrected). The first surrounding text after
+/// our next commit shows it: it ends with what we just committed
+/// (`has_our_commit`) but not with the word we follow. That is an app
+/// edit, so adopt it. Text that still lacks our commit, or whose last
+/// token is a shorter prefix of ours (`lags`), is a stale report (Chromium)
+/// and is left alone.
+pub fn app_changed_text(
+    same_serial: bool,
+    cause_other: bool,
+    agrees: bool,
+    has_our_commit: bool,
+    lags: bool,
+) -> bool {
+    if same_serial { return false; }    // nothing new since our commit
+    if cause_other { return true; }
+    !agrees && has_our_commit && !lags
+}
+
 impl Tracker {
     pub fn new() -> Tracker { Tracker::default() }
 
@@ -98,6 +122,20 @@ impl Tracker {
         self.word.clear();
         self.token.clear();
         self.last = None;
+    }
+
+    /// True when the app's text before the cursor ends with the word and
+    /// token we are following (so it agrees with what we typed)
+    pub fn agrees_with(&self, before_cursor: &str) -> bool {
+        let (w, t) = split_tail(before_cursor);
+        w == self.word && t == self.token
+    }
+
+    /// The app's last token is a shorter prefix of ours: its report
+    /// predates our latest letters
+    pub fn lags(&self, before_cursor: &str) -> bool {
+        let (_, t) = split_tail(before_cursor);
+        t.len() < self.token.len() && self.token.starts_with(t)
     }
 
     /// Takes the app's text before the cursor as the truth
@@ -254,6 +292,60 @@ impl Tracker {
 mod tests {
     use super::*;
     use crate::autocorrect::engine::{Lexicon, Personal};
+
+    #[test]
+    fn app_change_decision() {
+        assert!(!app_changed_text(true, true, false, true, false), "same serial: nothing new");
+        assert!(app_changed_text(false, true, true, false, false), "cause other is believed");
+        assert!(app_changed_text(false, false, false, true, false), "our commit is in, the rest disagrees: the app edited");
+        assert!(!app_changed_text(false, false, false, false, false), "our commit not in yet: stale report");
+        assert!(!app_changed_text(false, false, false, true, true), "a lagging prefix of our token is stale");
+        assert!(!app_changed_text(false, false, true, true, false), "agreeing text changes nothing");
+    }
+
+    #[test]
+    fn field_cleared_by_the_app_is_noticed_at_the_next_letter() {
+        // osk-autocorrect-stale-word (7T 2026-12-22, GTK3 trace): 'E' was
+        // typed, the app cleared the field without telling us, then 't':
+        // the next surrounding text is "t", not "Et"
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let _ = type_str(&mut t, &e, "e");
+        let _ = type_str(&mut t, &e, "t");
+        assert_eq!(t.word(), "Et");
+        assert!(!t.agrees_with("t"));
+        assert!(!t.lags("t"));
+        assert!(app_changed_text(false, false, t.agrees_with("t"), "t".ends_with("t"), t.lags("t")));
+        t.adopt("t");
+        let edits = type_str(&mut t, &e, "eh ");
+        let last = edits.last().expect("a correction on Space");
+        assert_eq!(last.insert, "the ");
+        assert_eq!(last.deleted, "teh");
+    }
+
+    #[test]
+    fn a_stale_report_is_not_adopted() {
+        // Chromium: the report after 'free' still says 'fre'
+        let e = engine();
+        let mut t = Tracker::new();
+        t.adopt("");
+        let _ = type_str(&mut t, &e, "free");
+        assert!(t.lags("fre"));
+        assert!(!app_changed_text(false, false, t.agrees_with("fre"), "fre".ends_with("e"), t.lags("fre")));
+    }
+
+    #[test]
+    fn without_the_reset_the_stale_prefix_spoils_the_word() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let _ = type_str(&mut t, &e, "e");
+        let _ = type_str(&mut t, &e, "teh");
+        assert_eq!(t.word(), "Eteh");
+    }
 
     fn engine() -> Engine {
         let lex = Lexicon::parse("the 100\nyou 90\nhello 50\nhelp 60\nkeyboard 10\n");
