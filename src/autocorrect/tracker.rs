@@ -36,8 +36,82 @@ fn is_trigger(text: &str) -> bool {
     matches!(text, " " | "." | "," | "!" | "?" | ";" | ":")
 }
 
+/// What the text before the cursor should read once the app has applied all
+/// we sent, and how it read after each of the last few keys. Reports come
+/// late: Chromium 159 by one commit always, by two or more when typing runs
+/// at 8-10 keys a second. A report is either one of these states (just late)
+/// or the app changed its text.
+#[derive(Default)]
+struct Sent {
+    text: String,
+    states: std::collections::VecDeque<String>,
+    /// `text` starts at an unknown place (after a reset), not from a report
+    open: bool,
+}
+
+/// Keys a report can be late by, and letters worth remembering
+const SENT_STATES: usize = 12;
+const SENT_CHARS: usize = 64;
+
+impl Sent {
+    fn restart(&mut self, text: Option<&str>) {
+        self.states.clear();
+        self.open = text.is_none();
+        self.text = text.unwrap_or("").to_string();
+        if text.is_some() { self.remember(); }
+    }
+
+    fn remember(&mut self) {
+        let n = self.text.chars().count();
+        if n > SENT_CHARS { self.text = self.text.chars().skip(n - SENT_CHARS).collect(); }
+        if self.states.len() == SENT_STATES { self.states.pop_front(); }
+        self.states.push_back(self.text.clone());
+    }
+
+    fn replace(&mut self, deleted: &str, insert: &str) {
+        match self.text.strip_suffix(deleted) {
+            Some(rest) => self.text = format!("{}{}", rest, insert),
+            None => { self.restart(None); self.text = insert.to_string(); },
+        }
+        self.remember();
+    }
+
+    fn erase(&mut self) {
+        // (an empty text says nothing about what BackSpace took)
+        if self.text.pop().is_none() { self.restart(None); } else { self.remember(); }
+    }
+
+    /// The report is how the text read a few keys ago
+    fn is_late(&self, report: &str) -> bool {
+        let r = split_tail(report);
+        self.states.iter().any(|s| split_tail(s) == r)
+    }
+
+    /// The report plus the keys it does not show yet: finds the place in
+    /// what we sent where the report stops. None when that is not clear.
+    fn complete(&self, report: &str) -> Option<String> {
+        let sent: Vec<char> = self.text.chars().collect();
+        let rep: Vec<char> = report.chars().rev().take(SENT_CHARS).collect();
+        let token = split_tail(report).1.chars().count();
+        let same = |a: &char, b: &char| a == b || a.to_lowercase().eq(b.to_lowercase());
+        let (mut best, mut at, mut tie) = (0, 0, false);
+        for m in 1..=sent.len() {
+            let n = sent[..m].iter().rev().zip(rep.iter()).take_while(|(a, b)| same(a, b)).count();
+            if n == 0 || (n < token && !(self.open && n == m)) { continue; }
+            if n > best { best = n; at = m; tie = false; } else if n == best { tie = true; }
+        }
+        if best == 0 {
+            // everything we know of came after this report
+            if !self.open || sent.is_empty() { return None; }
+            at = 0;
+        } else if tie { return None; }
+        Some(report.chars().chain(sent[at..].iter().copied()).collect())
+    }
+}
+
 #[derive(Default)]
 pub struct Tracker {
+    sent: Sent,
     /// The word before the cursor, as far as we know
     word: String,
     /// The token (since the last whitespace) holding it
@@ -112,57 +186,31 @@ pub fn sentence_start(before: &str, first: bool, after: bool) -> Option<bool> {
 /// forget it rather than delete text elsewhere with BackSpace.
 pub const BLIND_IDLE_MS: u32 = 2500;
 
-/// Should the tracker take the app's text as the truth at this key?
-/// `cause_other`: the app said the last change was not ours. GTK3 never
-/// says so for its own edits, and does not even report them until the
-/// next commit: after `gtk_entry_set_text("")` (an app clearing its field
-/// after sending) the keyboard still saw the old text, and the next word
-/// was followed as old-word + new letters ('E' + 'hi' -> corrected to
-/// 'Who'; 'E' + 'teh' never corrected). The first surrounding text after
-/// our next commit shows it: it ends with what we just committed
-/// (`has_our_commit`) but not with the word we follow. That is an app
-/// edit, so adopt it. Text that still lacks our commit, or whose last
-/// token is a shorter prefix of ours (`lags`), is a stale report (Chromium)
-/// and is left alone.
-pub fn app_changed_text(
-    same_serial: bool,
-    cause_other: bool,
-    agrees: bool,
-    has_our_commit: bool,
-    lags: bool,
-) -> bool {
-    if same_serial { return false; }    // nothing new since our commit
-    if cause_other { return true; }
-    !agrees && has_our_commit && !lags
-}
-
-/// Chromium 159 answers each of our commits with the text from *before*
-/// it, so its report is one commit behind, and a field the page cleared
-/// shows up only through that lag (7T trace 2026-12-22: after commit 'w' it
-/// reported "E", after 'i' "w", the 'E' long gone). The report plus our
-/// last commit is then the app's text. Only for a one-character commit: a
-/// correction's stale report must not be glued to its commit.
-pub fn one_behind(before_cursor: &str, last_commit: Option<&str>) -> Option<String> {
-    let c = last_commit?;
-    // (a field that upper-cases what is typed shows "TEH" for our 'h': fresh)
-    if c.chars().count() != 1 || before_cursor.to_lowercase().ends_with(&c.to_lowercase()) { return None; }
-    Some(format!("{}{}", before_cursor, c))
-}
-
 impl Tracker {
     pub fn new() -> Tracker { Tracker { run: Some(String::new()), ..Tracker::default() } }
 
-    /// Adopts the one-commit-behind reading of a report (one_behind) when
-    /// it disagrees with what we follow and is not just an older state of
-    /// it. True if it adopted.
-    pub fn adopt_one_behind(&mut self, before_cursor: &str, last_commit: Option<&str>) -> bool {
-        match one_behind(before_cursor, last_commit) {
-            Some(text) if !self.agrees_with(&text) && !self.lags(&text) => {
-                self.adopt(&text);
-                true
-            },
+    /// The app reported its text, and it is news since our last commit.
+    /// `cause_other`: the app says the change was not ours (a moved cursor):
+    /// believe it. GTK3 and Chromium do not say so when a page or app clears
+    /// its field after sending (7T traces 2026-12-22: 'E', cleared, 'hi' was
+    /// followed as "Ehi"); there the text gives it away: it is no state the
+    /// field should have been in. It may still lack our latest keys, which
+    /// `complete` adds. True if the app's text replaced what we followed.
+    pub fn follow(&mut self, report: &str, cause_other: bool) -> bool {
+        if cause_other { self.adopt(report); return true; }
+        if self.agrees_with(report) || self.sent.is_late(report) { return false; }
+        match self.sent.complete(report) {
+            // (a field that shows what is typed in capitals is no news)
+            Some(text) if split_tail(&text).1.to_lowercase() != self.token.to_lowercase() => { self.adopt(&text); true },
             _ => false,
         }
+    }
+
+    /// The app's text cannot be what we followed, however late it is: an edit
+    /// made for our idea of the word would hit other letters
+    pub fn contradicts(&self, report: &str) -> bool {
+        !self.agrees_with(report) && !self.sent.is_late(report)
+            && self.sent.complete(report).map(|t| !self.agrees_with(&t)).unwrap_or(true)
     }
 
     pub fn word(&self) -> &str { &self.word }
@@ -222,7 +270,7 @@ impl Tracker {
         let text = if self.agrees_with(report) {
             report.to_string()
         } else {
-            // Chromium, one commit behind. Not one_behind(): "se" + "e" ends
+            // Chromium, one commit behind. "se" + "e" ends
             // with our commit already, yet the word we follow is "see"
             let c = self.last_commit.as_deref().filter(|c| c.chars().count() == 1)?;
             Some(format!("{}{}", report, c)).filter(|t| self.agrees_with(t))?
@@ -252,6 +300,7 @@ impl Tracker {
     }
 
     pub fn reset(&mut self) {
+        self.sent.restart(None);
         self.auto_space = None;
         self.run = Some(String::new());
         self.at_start = None;
@@ -268,16 +317,10 @@ impl Tracker {
         w == self.word && t == self.token
     }
 
-    /// The app's last token is a shorter prefix of ours: its report
-    /// predates our latest letters
-    pub fn lags(&self, before_cursor: &str) -> bool {
-        let (_, t) = split_tail(before_cursor);
-        t.len() < self.token.len() && self.token.starts_with(t)
-    }
-
     /// Takes the app's text before the cursor as the truth
     /// (cursor moved, text changed by the app, field focused).
     pub fn adopt(&mut self, before_cursor: &str) {
+        self.sent.restart(Some(before_cursor));
         if self.auto_space.as_deref().map(|w| !before_cursor.ends_with(&format!("{} ", w))).unwrap_or(false) { self.auto_space = None; }
         self.at_start = sentence_start(before_cursor, self.caps_first, self.caps_after);
         self.pending_end = false;
@@ -296,7 +339,16 @@ impl Tracker {
     }
 
     /// The app is about to get `text`. Returns an edit to send instead.
-    pub fn on_text(
+    pub fn on_text(&mut self, text: &str, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Option<Edit> {
+        let edit = self.text_key(text, engine, autocorrect, surrounding_before);
+        match &edit {
+            Some(e) => self.sent.replace(&e.deleted, &e.insert),
+            None => self.sent.replace("", text),
+        }
+        edit
+    }
+
+    fn text_key(
         &mut self,
         text: &str,
         engine: &Engine,
@@ -427,6 +479,7 @@ impl Tracker {
             if l.sep != " " {
                 self.token = format!("{}{}", l.original, l.sep);
             }
+            self.sent.replace(&l.committed, &format!("{}{}", l.original, l.sep));
             return Some(Edit {
                 delete_bytes: l.committed.len() as u32,
                 insert: format!("{}{}", l.original, l.sep),
@@ -436,6 +489,7 @@ impl Tracker {
         self.word.pop();
         self.taps.pop();
         self.token.pop();
+        self.sent.erase();
         None
     }
 
@@ -456,6 +510,7 @@ impl Tracker {
         self.word.pop();
         self.taps.pop();
         self.token.pop();
+        self.sent.erase();
     }
 
     /// A tap on the strip
@@ -467,6 +522,7 @@ impl Tracker {
                 self.token.clear();
                 self.last = None;
                 self.auto_space = w.strip_suffix(' ').map(String::from);
+                self.sent.replace("", w);
                 Some(Edit { delete_bytes: 0, insert: w.clone(), deleted: String::new() })
             }
             Pick::Verbatim(w) | Pick::Word(w) => {
@@ -477,6 +533,7 @@ impl Tracker {
                 self.token.clear();
                 self.last = None;
                 self.auto_space = Some(w.clone());
+                self.sent.replace(&e.deleted, &e.insert);
                 Some(e)
             }
         }
@@ -496,23 +553,87 @@ mod tests {
     use super::*;
     use crate::autocorrect::engine::{Lexicon, Personal};
 
-    #[test]
-    fn app_change_decision() {
-        assert!(!app_changed_text(true, true, false, true, false), "same serial: nothing new");
-        assert!(app_changed_text(false, true, true, false, false), "cause other is believed");
-        assert!(app_changed_text(false, false, false, true, false), "our commit is in, the rest disagrees: the app edited");
-        assert!(!app_changed_text(false, false, false, false, false), "our commit not in yet: stale report");
-        assert!(!app_changed_text(false, false, false, true, true), "a lagging prefix of our token is stale");
-        assert!(!app_changed_text(false, false, true, true, false), "agreeing text changes nothing");
+    fn sent(text: &str) -> Sent {
+        let mut s = Sent::default();
+        s.restart(Some(""));
+        for c in text.chars() { s.replace("", &c.to_string()); }
+        s
     }
 
     #[test]
-    fn one_behind_reading() {
-        assert_eq!(one_behind("w", Some("i")).as_deref(), Some("wi"));
-        assert_eq!(one_behind("wi", Some("i")), None, "the report has our commit");
-        assert_eq!(one_behind("wierd", Some("Weird ")), None, "a correction is never glued");
-        assert_eq!(one_behind("w", None), None);
-        assert_eq!(one_behind("", Some("w")).as_deref(), Some("w"));
+    fn a_report_is_completed_with_the_keys_it_lacks() {
+        let s = sent("Eteh");
+        assert_eq!(s.complete("t").as_deref(), Some("teh"), "cleared after 'E', two keys behind");
+        assert_eq!(s.complete("teh").as_deref(), Some("teh"), "not behind");
+        assert_eq!(s.complete("Hello te").as_deref(), Some("Hello teh"), "the app put its own text before ours");
+        assert_eq!(s.complete("word"), None, "nothing of ours in it");
+        assert_eq!(sent("Ett").complete("t"), None, "either t: wait for the next report");
+        assert_eq!(sent("Ett").complete("tt").as_deref(), Some("tt"));
+        // where the text before our keys is unknown (arrow keys)
+        let mut o = Sent::default();
+        o.restart(None);
+        o.replace("", "x");
+        assert_eq!(o.complete("foo").as_deref(), Some("foox"));
+        assert_eq!(o.complete("foox").as_deref(), Some("foox"));
+    }
+
+    #[test]
+    fn late_reports_change_nothing() {
+        // host, Chromium, 9 keys a second (2026-12-22): the report was two
+        // keys behind, "so th" + 's' was followed as "ths" and "this" became
+        // "tthe"
+        let e = engine();
+        for behind in 0..6 {
+            let mut t = Tracker::new();
+            t.adopt("");
+            let text = "ok so this is good and that is all this";
+            for (i, c) in text.char_indices() {
+                let report = &text[..i.saturating_sub(behind)];
+                assert!(!t.follow(report, false), "{} behind at {:?}", behind, &text[..i]);
+                assert!(!t.contradicts(report));
+                assert!(t.on_text(&c.to_string(), &e, true, Some(report)).is_none());
+            }
+            assert_eq!(t.word(), "this");
+        }
+    }
+
+    /// Reports late by any number of keys, changing as we type, around a
+    /// correction: the text always comes out right
+    #[test]
+    fn late_by_any_number_of_keys() {
+        let e = &mut engine();
+        let mut seed = 7u32;
+        for _ in 0..300 {
+            let mut t = Tracker::new();
+            t.adopt("");
+            let mut states = vec![String::new()];
+            let mut seen = 0;
+            for c in "so teh free teh that is free ".chars() {
+                seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                let last = states.len() - 1;
+                seen = seen.max(last.saturating_sub((seed >> 16) as usize % 6));
+                let report = states[seen].clone();
+                assert!(!t.follow(&report, false), "{:?} after {:?}", report, states[last]);
+                let mut now = states[last].clone();
+                match t.on_text(&c.to_string(), e, true, Some(&report)) {
+                    Some(ed) => { now = format!("{}{}", now.strip_suffix(ed.deleted.as_str()).expect("the word is there"), ed.insert); },
+                    None => now.push(c),
+                }
+                states.push(now);
+            }
+            assert_eq!(states.last().unwrap(), "so the free the that is free ");
+        }
+    }
+
+    #[test]
+    fn an_edit_for_a_word_that_is_not_there_is_noticed() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.adopt("so ");
+        let _ = type_str(&mut t, &e, "teh");
+        assert!(!t.contradicts("so t"), "late");
+        assert!(!t.contradicts("so teh"));
+        assert!(t.contradicts("so other"));
     }
 
     /// Chromium 159 trace (7T, 2026-12-22): the harness probe 'E', a
@@ -530,21 +651,15 @@ mod tests {
         // (the page clears the field; Chromium says nothing)
         // (report at the key press, key): the report predates our last commit
         let reports = [("", "t"), ("E", "e"), ("t", "h"), ("te", " ")];
-        let mut last = "E".to_string();
         let mut adopted = vec![];
         for (report, key) in reports.iter() {
-            // sync() at the key press: 0011's rule, then the lag reading
-            let changed = app_changed_text(false, false, t.agrees_with(report),
-                report.ends_with(last.as_str()), t.lags(report));
-            assert!(!changed, "0011 alone cannot see it ({:?})", report);
-            if t.adopt_one_behind(report, Some(last.as_str())) { adopted.push(*report); }
+            if t.follow(report, false) { adopted.push(*report); }
             let edits = type_str(&mut t, &e, key);
             if *key == " " {
                 let ed = edits.last().expect("a correction on Space");
                 assert_eq!(ed.deleted, "teh");
                 assert_eq!(ed.insert, "the ");
             }
-            last = key.to_string();
         }
         assert_eq!(adopted, vec!["t"], "adopted once, at the first report that shows the clear");
         let undo = t.last.as_ref().expect("Space corrected the word");
@@ -559,19 +674,16 @@ mod tests {
         t.set_caps(true, true);
         t.adopt("so ");
         let mut shown = "so ".to_string();
-        let mut last: Option<String> = Some(" ".to_string());
         for c in "teh".chars() {
-            assert!(!t.adopt_one_behind(&shown, last.as_deref()), "fresh {:?}", shown);
+            assert!(!t.follow(&shown, false), "fresh {:?}", shown);
             let k = c.to_string();
             let _ = t.on_text(&k, &e, true, None);
             shown.push(c);
-            last = Some(k);
         }
-        assert!(!t.adopt_one_behind(&shown, last.as_deref()));
+        assert!(!t.follow(&shown, false));
         let edits = type_str(&mut t, &e, " ");
         assert_eq!(edits.last().map(|ed| ed.insert.as_str()), Some("the "));
-        // after the correction the commit is "the ": never glued
-        assert!(!t.adopt_one_behind("so teh", Some("the ")));
+        assert!(!t.follow("so teh", false), "the correction is not in yet");
     }
 
     #[test]
@@ -587,9 +699,7 @@ mod tests {
         let _ = type_str(&mut t, &e, "t");
         assert_eq!(t.word(), "Et");
         assert!(!t.agrees_with("t"));
-        assert!(!t.lags("t"));
-        assert!(app_changed_text(false, false, t.agrees_with("t"), "t".ends_with("t"), t.lags("t")));
-        t.adopt("t");
+        assert!(t.follow("t", false));
         let edits = type_str(&mut t, &e, "eh ");
         let last = edits.last().expect("a correction on Space");
         assert_eq!(last.insert, "the ");
@@ -603,8 +713,7 @@ mod tests {
         let mut t = Tracker::new();
         t.adopt("");
         let _ = type_str(&mut t, &e, "free");
-        assert!(t.lags("fre"));
-        assert!(!app_changed_text(false, false, t.agrees_with("fre"), "fre".ends_with("e"), t.lags("fre")));
+        assert!(!t.follow("fre", false));
     }
 
     #[test]
@@ -717,7 +826,7 @@ mod tests {
         typed_fresh(&mut t, &e, &mut text, "ok");
         text.clear();
         typed_fresh(&mut t, &e, &mut text, "s");
-        assert!(app_changed_text(false, false, t.agrees_with("s"), true, t.lags("s")));
+        assert!(t.follow("s", false));
         t.adopt("s");
         typed_fresh(&mut t, &e, &mut text, "o it");
         assert_eq!(text, "So it");
@@ -1057,11 +1166,10 @@ mod tests {
     #[test]
     fn a_field_that_upper_cases_is_not_one_behind() {
         // the report "TEH" already holds our 'h': gluing it gave "TEHh"
-        assert_eq!(one_behind("TEH", Some("h")), None);
         let e = engine();
         let mut t = Tracker::new();
         type_str(&mut t, &e, "teh");
-        assert!(!t.adopt_one_behind("TEH", Some("h")));
+        assert!(!t.follow("TEH", false));
         assert_eq!(t.word(), "teh");
     }
 

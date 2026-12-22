@@ -198,23 +198,10 @@ impl AutoCorrect {
                 self.tracker.adopt(&before);
             }
         }
-        // the app's own edits (cursor moves, a field it cleared or filled):
-        // believe its text when it says so, or when it shows our last commit
-        // but not the word we follow (app_changed_text)
+        // the app's own edits (cursor moves, a field it cleared or filled)
+        if self.our_serial == Some(imservice.serial()) { return; }      // nothing new since our commit
         if let Some(before) = imservice.text_before_cursor() {
-            let has_ours = self.last_commit.as_deref().map(|c| before.ends_with(c)).unwrap_or(false);
-            if autocorrect::tracker::app_changed_text(
-                self.our_serial == Some(imservice.serial()),
-                imservice.changed_by_other(),
-                self.tracker.agrees_with(&before),
-                has_ours,
-                self.tracker.lags(&before),
-            ) {
-                self.tracker.adopt(&before);
-            } else if self.our_serial != Some(imservice.serial()) {
-                // Chromium: a report one commit behind (one_behind)
-                self.tracker.adopt_one_behind(&before, self.last_commit.as_deref());
-            }
+            self.tracker.follow(&before, imservice.changed_by_other());
         }
     }
 
@@ -314,6 +301,9 @@ const REPORT_TICKS: u32 = 12;
 /// and insertion, which nothing can come between.
 struct Waiting {
     edit: Edit,
+    /// The keys as typed, for a correction: what goes out if the app's text
+    /// turns out to hold another word
+    typed: Option<String>,
     serial: u32,
     ticks: u32,
     field: u32,
@@ -541,7 +531,10 @@ impl Submission {
         };
         for w in ac.tracker.take_learned() { ac.engine.personal.add(&w); }
         match edit {
-            Some(edit) => self.apply_edit(edit, time),
+            Some(edit) => {
+                let typed = match data { SubmitData::Text(t) => t.to_str().ok().map(String::from), _ => None };
+                self.apply_edit(edit, typed, time)
+            },
             None => {
                 if let SubmitData::Text(t) = data {
                     // the text goes out as usual; mark it ours for sync()
@@ -558,7 +551,7 @@ impl Submission {
     /// right after the text to delete: Chromium applies the deletion
     /// against the surrounding text it last sent (stale after our
     /// commits), and foot sends none. Otherwise BackSpace key presses.
-    fn apply_edit(&mut self, edit: Edit, time: Timestamp) -> bool {
+    fn apply_edit(&mut self, edit: Edit, typed: Option<String>, time: Timestamp) -> bool {
         // a key the tracker swallowed (Space after a word that brought its own)
         if edit.deleted.is_empty() && edit.insert.is_empty() { return true; }
         let text = match CString::new(edit.insert.clone()) {
@@ -578,7 +571,7 @@ impl Submission {
                     ac.late_reports |= ac.last_commit.is_some() && ac.our_serial != Some(im.serial());
                 }
                 let _ = im.commit();
-                self.waiting = Some(Waiting { edit, serial: im.serial(), ticks: 0, field: im.activations() });
+                self.waiting = Some(Waiting { edit, typed, serial: im.serial(), ticks: 0, field: im.activations() });
                 return true;
             }
         }
@@ -637,6 +630,19 @@ impl Submission {
             _ => return,
         };
         let time = self.last_time;
+        if let (false, Some(typed)) = (fresh, &w.typed) {
+            // BackSpaces for a word that is not there would eat other letters:
+            // leave the text alone and send the keys as they were typed
+            let other = match (&self.imservice, &mut self.autocorrect) {
+                (Some(im), Some(ac)) if im.serial() != w.serial => im.text_before_cursor().filter(|b| ac.tracker.contradicts(b)),
+                _ => None,
+            };
+            if let (Some(before), Ok(text)) = (other, CString::new(typed.clone())) {
+                self.commit_text(text);
+                if let Some(ac) = &mut self.autocorrect { ac.tracker.adopt(&format!("{}{}", before, typed)); }
+                return;
+            }
+        }
         if let Ok(text) = CString::new(w.edit.insert.clone()) {
             let atomic = fresh || self.erase_keycode.is_none();
             self.send_edit(w.edit, text, atomic, time);
@@ -675,7 +681,10 @@ impl Submission {
         };
         if !joined { return false; }
         match &mut self.waiting {
-            Some(w) => w.edit.insert = held,
+            Some(w) => {
+                w.edit.insert = held;
+                if let (Some(typed), SubmitData::Text(t)) = (&mut w.typed, data) { typed.push_str(t.to_str().unwrap_or("")); }
+            },
             None => self.pending.0 = CString::new(held).ok(),
         }
         true
@@ -749,7 +758,7 @@ impl Submission {
         if let Pick::Rescue(_) = pick { self.parked = None; }
         if let Some(edit) = ac.tracker.pick(&pick, &mut ac.engine) {
             let time = self.last_time;
-            self.apply_edit(edit, time);
+            self.apply_edit(edit, None, time);
         }
         self.autocorrect_update_strip();
         self.held_pick.is_some()
