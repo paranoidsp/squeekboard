@@ -93,8 +93,33 @@ pub fn app_changed_text(
     !agrees && has_our_commit && !lags
 }
 
+/// Chromium 159 answers each of our commits with the text from *before*
+/// it, so its report is one commit behind, and a field the page cleared
+/// shows up only through that lag (7T trace 2026-12-22: after commit 'w' it
+/// reported "E", after 'i' "w", the 'E' long gone). The report plus our
+/// last commit is then the app's text. Only for a one-character commit: a
+/// correction's stale report must not be glued to its commit.
+pub fn one_behind(before_cursor: &str, last_commit: Option<&str>) -> Option<String> {
+    let c = last_commit?;
+    if c.chars().count() != 1 || before_cursor.ends_with(c) { return None; }
+    Some(format!("{}{}", before_cursor, c))
+}
+
 impl Tracker {
     pub fn new() -> Tracker { Tracker::default() }
+
+    /// Adopts the one-commit-behind reading of a report (one_behind) when
+    /// it disagrees with what we follow and is not just an older state of
+    /// it. True if it adopted.
+    pub fn adopt_one_behind(&mut self, before_cursor: &str, last_commit: Option<&str>) -> bool {
+        match one_behind(before_cursor, last_commit) {
+            Some(text) if !self.agrees_with(&text) && !self.lags(&text) => {
+                self.adopt(&text);
+                true
+            },
+            _ => false,
+        }
+    }
 
     pub fn word(&self) -> &str { &self.word }
 
@@ -301,6 +326,74 @@ mod tests {
         assert!(!app_changed_text(false, false, false, false, false), "our commit not in yet: stale report");
         assert!(!app_changed_text(false, false, false, true, true), "a lagging prefix of our token is stale");
         assert!(!app_changed_text(false, false, true, true, false), "agreeing text changes nothing");
+    }
+
+    #[test]
+    fn one_behind_reading() {
+        assert_eq!(one_behind("w", Some("i")).as_deref(), Some("wi"));
+        assert_eq!(one_behind("wi", Some("i")), None, "the report has our commit");
+        assert_eq!(one_behind("wierd", Some("Weird ")), None, "a correction is never glued");
+        assert_eq!(one_behind("w", None), None);
+        assert_eq!(one_behind("", Some("w")).as_deref(), Some("w"));
+    }
+
+    /// Chromium 159 trace (7T, 2026-12-22): the harness probe 'E', a
+    /// page-side clear, then a word; each report is one commit behind.
+    /// (Without the lag reading the word is "Eteh": the 7T learned exactly
+    /// that word when a test pressed Backspace after its correction.)
+    #[test]
+    fn chromium_clear_then_type_drops_the_stale_letter() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let _ = type_str(&mut t, &e, "e");
+        assert_eq!(t.word(), "E");
+        // (the page clears the field; Chromium says nothing)
+        // (report at the key press, key): the report predates our last commit
+        let reports = [("", "t"), ("E", "e"), ("t", "h"), ("te", " ")];
+        let mut last = "E".to_string();
+        let mut adopted = vec![];
+        for (report, key) in reports.iter() {
+            // sync() at the key press: 0011's rule, then the lag reading
+            let changed = app_changed_text(false, false, t.agrees_with(report),
+                report.ends_with(last.as_str()), t.lags(report));
+            assert!(!changed, "0011 alone cannot see it ({:?})", report);
+            if t.adopt_one_behind(report, Some(last.as_str())) { adopted.push(*report); }
+            let edits = type_str(&mut t, &e, key);
+            if *key == " " {
+                let ed = edits.last().expect("a correction on Space");
+                assert_eq!(ed.deleted, "teh");
+                assert_eq!(ed.insert, "the ");
+            }
+            last = key.to_string();
+        }
+        assert_eq!(adopted, vec!["t"], "adopted once, at the first report that shows the clear");
+        let undo = t.last.as_ref().expect("Space corrected the word");
+        assert_eq!(undo.original, "teh", "the Undo label reads \"teh\", not \"Eteh\"");
+    }
+
+    /// GTK3 reports the text after each commit: the lag reading never fires
+    #[test]
+    fn gtk3_fresh_reports_are_left_alone() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("so ");
+        let mut shown = "so ".to_string();
+        let mut last: Option<String> = Some(" ".to_string());
+        for c in "teh".chars() {
+            assert!(!t.adopt_one_behind(&shown, last.as_deref()), "fresh {:?}", shown);
+            let k = c.to_string();
+            let _ = t.on_text(&k, &e, true, None);
+            shown.push(c);
+            last = Some(k);
+        }
+        assert!(!t.adopt_one_behind(&shown, last.as_deref()));
+        let edits = type_str(&mut t, &e, " ");
+        assert_eq!(edits.last().map(|ed| ed.insert.as_str()), Some("the "));
+        // after the correction the commit is "the ": never glued
+        assert!(!t.adopt_one_behind("so teh", Some("the ")));
     }
 
     #[test]

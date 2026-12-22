@@ -197,6 +197,9 @@ impl AutoCorrect {
                 self.tracker.lags(&before),
             ) {
                 self.tracker.adopt(&before);
+            } else if self.our_serial != Some(imservice.serial()) {
+                // Chromium: a report one commit behind (one_behind)
+                self.tracker.adopt_one_behind(&before, self.last_commit.as_deref());
             }
         }
     }
