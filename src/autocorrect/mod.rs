@@ -187,6 +187,36 @@ mod tests {
         eprintln!("7 strips in {:?}", t.elapsed());
     }
 
+    /// CPU time of each key as on a phone, where the place of every tap is
+    /// known (without it a cache hid the cost: 1.43.1-11 candidate, 2026-12-22)
+    /// cargo test --release --lib key_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn key_cost() {
+        let e = real_engine().expect("SQUEEKBOARD_HUNSPELL_DIR");
+        // (the thread's CPU time; the libc crate is not a dependency)
+        let cpu = || -> f64 { std::fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<f64>().unwrap() / 1e6 };
+        for line in ["ok the other people think that ", "ok squeekboardish accomodatingly "] {
+            let mut t = super::tracker::Tracker::new();
+            t.adopt("");
+            let mut shown = String::new();
+            let mut ms = vec![];
+            for (i, c) in line.chars().enumerate() {
+                let a = cpu();
+                t.note_tap(Some((0.03 * (i % 5) as f32, -0.02)));
+                match t.on_text(&c.to_string(), &e, true, Some(shown.as_str())) {
+                    Some(ed) => { shown.truncate(shown.len() - ed.deleted.len()); shown.push_str(&ed.insert); },
+                    None => shown.push(c),
+                }
+                let _ = t.strip(&e, true, Some(shown.as_str()));
+                ms.push(cpu() - a);
+            }
+            let sum: f64 = ms.iter().sum();
+            ms.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("{:?}: median {:.2} ms, worst {:.2} ms, all {:.0} ms", line, ms[ms.len() / 2], ms[ms.len() - 1], sum);
+        }
+    }
+
     /// Types `line` key by key into an app that reports its text at once
     fn typed(e: &Engine, line: &str) -> String {
         let mut t = super::tracker::Tracker::new();

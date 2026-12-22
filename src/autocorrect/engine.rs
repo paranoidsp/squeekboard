@@ -165,21 +165,40 @@ pub fn distance(typed: &str, cand: &str, max: f32) -> f32 {
 const MAXW: usize = 40;
 
 /// `distance` on char slices, without allocating (words up to 39 chars)
-pub fn distance_chars(t: &[char], c: &[char], max: f32) -> f32 { distance_taps(t, &[], c, max, &mut [[0f32; MAXW]; MAXW]) }
+pub fn distance_chars(t: &[char], c: &[char], max: f32) -> f32 { distance_taps(t, &Costs::new(t, &[]), c, max, &mut [[0f32; MAXW]; MAXW]) }
 
-/// With where each letter was hit, if known (`taps` as long as `t`)
+/// What each typed letter costs to take for a-z, and to leave out: the same
+/// for every word of a search
+struct Costs { sub: Vec<[f32; 26]>, other: Vec<f32>, del: Vec<f32> }
+
+impl Costs {
+    /// With where each letter was hit, if known (`taps` as long as `t`)
+    fn new(t: &[char], taps: &[Option<Tap>]) -> Costs {
+        let sub = |i: usize, c: char| if t[i] == c { 0.0 }
+            else if let Some(Some(tap)) = taps.get(i) { tap_cost(t[i], *tap, c) }
+            else if neighbours(t[i], c) { SUB_NEAR }
+            else { SUB_FAR };
+        Costs {
+            sub: (0..t.len()).map(|i| std::array::from_fn(|k| sub(i, (b'a' + k as u8) as char))).collect(),
+            // (an apostrophe or an accented letter is on no key of the letters view)
+            other: (0..t.len()).map(|i| sub(i, '\u{0}')).collect(),
+            del: (0..t.len()).map(|i| if t[i] == '\'' { INDEL_APOS } else if i >= 1 && t[i - 1] == t[i] { INDEL_DOUBLE } else { INDEL }).collect(),
+        }
+    }
+
+    #[inline]
+    fn sub(&self, t: char, i: usize, c: char) -> f32 {
+        if c.is_ascii_lowercase() { self.sub[i][c as usize - 'a' as usize] } else if t == c { 0.0 } else { self.other[i] }
+    }
+}
+
 /// `d` is scratch space: clearing 6 KB for each of 30,000 words took longer than the sums
-fn distance_taps(t: &[char], taps: &[Option<Tap>], c: &[char], max: f32, d: &mut [[f32; MAXW]; MAXW]) -> f32 {
+fn distance_taps(t: &[char], costs: &Costs, c: &[char], max: f32, d: &mut [[f32; MAXW]; MAXW]) -> f32 {
     let (n, m) = (t.len(), c.len());
     if n >= MAXW || m >= MAXW { return max + 1.0; }
     let big = max + 1.0;
     // cost of deleting typed[i-1] (an extra key)
-    let del = |i: usize| -> f32 {
-        let ch = t[i - 1];
-        if ch == '\'' { INDEL_APOS }
-        else if i >= 2 && t[i - 2] == ch { INDEL_DOUBLE }
-        else { INDEL }
-    };
+    let del = |i: usize| -> f32 { costs.del[i - 1] };
     // cost of inserting cand[j-1] (a missed key)
     let ins = |j: usize| -> f32 {
         let ch = c[j - 1];
@@ -193,10 +212,7 @@ fn distance_taps(t: &[char], taps: &[Option<Tap>], c: &[char], max: f32, d: &mut
     for i in 1..=n {
         let mut row_min = f32::MAX;
         for j in 1..=m {
-            let sub = if t[i - 1] == c[j - 1] { 0.0 }
-                else if let Some(Some(tap)) = taps.get(i - 1) { tap_cost(t[i - 1], *tap, c[j - 1]) }
-                else if neighbours(t[i - 1], c[j - 1]) { SUB_NEAR }
-                else { SUB_FAR };
+            let sub = costs.sub(t[i - 1], i - 1, c[j - 1]);
             let mut v = (d[i - 1][j - 1] + sub)
                 .min(d[i - 1][j] + del(i))
                 .min(d[i][j - 1] + ins(j));
@@ -403,6 +419,8 @@ pub struct Engine {
     /// Common misspellings, always corrected
     misspelt: HashMap<&'static str, &'static str>,
     cand_cache: RefCell<HashMap<String, Vec<(String, f32, f32)>>>,
+    /// The last word looked up with its taps
+    last_search: RefCell<Option<(String, Vec<Option<Tap>>, Vec<(String, f32, f32)>)>>,
 }
 
 /// Where a word sits: the whole token around it and the text before the token
@@ -425,7 +443,7 @@ impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
         Engine { lex, speller, personal, fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
-                 misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()) }
+                 misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None) }
     }
 
     /// The word is fine as typed
@@ -476,12 +494,16 @@ impl Engine {
         let taps = if taps.len() == lower.chars().count() && taps.iter().any(Option::is_some) { taps } else { &[] };
         if taps.is_empty() {
             if let Some(c) = self.cand_cache.borrow().get(&lower) { return c.clone(); }
+        } else if let Some((w, t, c)) = &*self.last_search.borrow() {
+            // the strip asks twice for each key, Space once more
+            if *w == lower && t == taps { return c.clone(); }
         }
         let tchars: Vec<char> = lower.chars().collect();
         let n = tchars.len();
         let max = threshold(n);
         let mut out: Vec<(String, f32, f32)> = Vec::new();
         let mut scratch = [[0f32; MAXW]; MAXW];
+        let costs = Costs::new(&tchars, taps);
         for e in &self.lex.entries {
             let m = e.chars.len();
             if m + 2 < n || m > n + 2 { continue; }
@@ -491,7 +513,7 @@ impl Engine {
             if a != b && !neighbours(a, b) && e.chars.get(1) != Some(&a) && tchars.get(1) != Some(&b) { continue; }
             // never turn a word into a name ("karvi" -> "Kari")
             if e.display != e.lower { continue; }
-            let d = distance_taps(&tchars, taps, &e.chars, max, &mut scratch);
+            let d = distance_taps(&tchars, &costs, &e.chars, max, &mut scratch);
             let bonus = self.lex.freq_bonus(e.freq);
             // a full-key edit only for a reasonably common word ("phoc" !-> "pho")
             if d <= max && (d < 1.0 || bonus >= RARE_BONUS) {
@@ -502,7 +524,10 @@ impl Engine {
         // every unknown prefix, 2026-12-22, and Space never applies them.)
         out.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
         out.truncate(8);
-        if !taps.is_empty() { return out; }
+        if !taps.is_empty() {
+            *self.last_search.borrow_mut() = Some((lower, taps.to_vec(), out.clone()));
+            return out;
+        }
         let mut cache = self.cand_cache.borrow_mut();
         if cache.len() > 512 { cache.clear(); }
         cache.insert(lower, out.clone());
