@@ -434,6 +434,32 @@ mod field_counter_pending_tests {
     }
 }
 
+/// The byte length of `tail` at the end of `text`, a non-breaking space
+/// counting as a space
+fn tail_bytes(text: &str, tail: &str) -> Option<u32> {
+    let mut rest = text.chars().rev();
+    let mut n = 0;
+    for t in tail.chars().rev() {
+        let c = rest.next()?;
+        if c != t && !(c == '\u{a0}' && t == ' ') { return None; }
+        n += c.len_utf8() as u32;
+    }
+    Some(n)
+}
+
+#[cfg(test)]
+mod tail_pending_tests {
+    #[test]
+    fn non_breaking_spaces() {
+        use super::tail_bytes;
+        assert_eq!(tail_bytes("so weird\u{a0}", "weird "), Some(7));
+        assert_eq!(tail_bytes("so weird ", "weird "), Some(6));
+        assert_eq!(tail_bytes("so wier", "weird "), None);
+        assert_eq!(tail_bytes("d ", "weird "), None);
+        assert_eq!(tail_bytes("x", ""), Some(0));
+    }
+}
+
 pub enum SubmitError {
     /// The input method had not been activated
     NotActive,
@@ -511,7 +537,17 @@ impl IMService {
     }
 
     /// The app's text before the cursor, if it sends surrounding text
+    /// Non-breaking spaces, which web pages use for a space at the end of a
+    /// rich text box, read as spaces.
     pub fn text_before_cursor(&self) -> Option<String> {
+        self.raw_text_before_cursor().map(|t| t.replace('\u{a0}', " "))
+    }
+
+    /// How many bytes `text` takes before the cursor in the app's own text,
+    /// if that is what stands there
+    pub fn bytes_before_cursor(&self, text: &str) -> Option<u32> { tail_bytes(&self.raw_text_before_cursor()?, text) }
+
+    fn raw_text_before_cursor(&self) -> Option<String> {
         if !self.current.surrounding_known { return None; }
         let bytes = self.current.surrounding_text.as_bytes();
         let cursor = (self.current.surrounding_cursor as usize).min(bytes.len());

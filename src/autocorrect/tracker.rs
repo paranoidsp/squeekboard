@@ -6,7 +6,7 @@
  */
 
 use super::contractions;
-use super::engine::{is_word_char, Context, Engine, Pick, Strip};
+use super::engine::{is_word_char, Context, Engine, Pick, Strip, Tap};
 use super::split_tail;
 
 /// Replace `delete_bytes` before the cursor with `insert`
@@ -63,7 +63,24 @@ pub struct Tracker {
     /// plain keys that we did not capitalise; None after a BackSpace (the
     /// owner may have taken a capital back)
     run: Option<String>,
+    /// Where the next letter was hit; where each letter of `word` was
+    tap: Option<Tap>,
+    taps: Vec<Option<Tap>>,
+    /// `word` starts with a capital that we did not make
+    own_capital: bool,
+    at_start_was: Option<bool>,
+    /// The word we put in with a space of our own after it (a tap on the
+    /// strip), while that space is still the last thing in the text. The
+    /// owner's own Space is then swallowed, a stop takes our space's place.
+    auto_space: Option<String>,
+    /// The last word we corrected, and how often BackSpace came since: typed
+    /// again after erasing our word, it is what the owner wants
+    corrected: Option<(String, u32)>,
+    learned: Vec<String>,
 }
+
+/// Marks written right after a word
+fn closes(text: &str) -> bool { matches!(text, "." | "," | "!" | "?" | ";" | ":" | ")" | "]" | "}" | "%" | "\u{2019}" | "\u{201d}" | "\u{2026}") }
 
 /// "i.e." "e.g." "a.m." "etc.": a stop that rarely ends a sentence. A missing
 /// capital is easier to live with than a wrong one ("i.e. This").
@@ -171,9 +188,21 @@ impl Tracker {
     /// Another field: forget what was declined in the last one too
     pub fn new_field(&mut self) {
         self.reset();
+        self.corrected = None;
         self.declined.clear();
         self.last_commit = None;
     }
+
+    /// Where on its key the letter about to be typed was hit
+    pub fn note_tap(&mut self, tap: Option<Tap>) { self.tap = tap; }
+
+    /// The word's taps, if we saw all of it being typed
+    fn word_taps(&self) -> &[Option<Tap>] { if self.taps.len() == self.word.chars().count() { &self.taps } else { &[] } }
+
+    /// Words to remember for good
+    pub fn take_learned(&mut self) -> Vec<String> { std::mem::take(&mut self.learned) }
+
+    fn note_erase(&mut self) { if let Some(c) = &mut self.corrected { c.1 += 1; } }
 
     pub fn note_commit(&mut self, text: Option<&str>) {
         self.last_commit = text.map(String::from);
@@ -223,6 +252,7 @@ impl Tracker {
     }
 
     pub fn reset(&mut self) {
+        self.auto_space = None;
         self.run = Some(String::new());
         self.at_start = None;
         self.pending_end = false;
@@ -248,6 +278,7 @@ impl Tracker {
     /// Takes the app's text before the cursor as the truth
     /// (cursor moved, text changed by the app, field focused).
     pub fn adopt(&mut self, before_cursor: &str) {
+        if self.auto_space.as_deref().map(|w| !before_cursor.ends_with(&format!("{} ", w))).unwrap_or(false) { self.auto_space = None; }
         self.at_start = sentence_start(before_cursor, self.caps_first, self.caps_after);
         self.pending_end = false;
         let (w, t) = split_tail(before_cursor);
@@ -272,6 +303,19 @@ impl Tracker {
         autocorrect: bool,
         surrounding_before: Option<&str>,
     ) -> Option<Edit> {
+        if let Some(word) = self.auto_space.take() {
+            if text == " " {
+                self.tap = None;
+                return Some(Edit { delete_bytes: 0, insert: String::new(), deleted: String::new() });
+            }
+            if closes(text) {
+                self.tap = None;
+                self.token = format!("{}{}", word, text);
+                self.pending_end = matches!(text, "." | "!" | "?");
+                self.at_start = Some(false);
+                return Some(Edit { delete_bytes: 1, insert: text.to_string(), deleted: " ".into() });
+            }
+        }
         let mut edit = None;
         let mut cap = None;
         let late = if text.chars().all(is_word_char) { self.late_capital(text, surrounding_before) } else { None };
@@ -282,6 +326,7 @@ impl Tracker {
                 cap = Some(Edit { delete_bytes: 0, insert: up, deleted: String::new() });
             }
         }
+        self.at_start_was = self.at_start;
         // follow sentence boundaries
         match text {
             "." | "!" | "?" => { self.pending_end = true; self.at_start = Some(false); }
@@ -297,7 +342,13 @@ impl Tracker {
             }
         }
         if is_trigger(text) && !self.token.is_empty() {
-            let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
+            let kept = self.corrected.as_ref().map(|(w, n)| *n >= 2 && *w == self.word.to_lowercase()).unwrap_or(false);
+            if kept {
+                self.corrected = None;
+                self.declined.push(self.word.to_lowercase());
+                self.learned.push(self.word.clone());
+            }
+            let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital };
             // "i." may become "i.e." (earlier_word_edit decides at the space);
             // "i:" and "i;" are more likely a variable
             let skip = self.word.is_empty() || self.is_declined(&self.word)
@@ -314,6 +365,7 @@ impl Tracker {
                 let committed = format!("{}{}", new, text);
                 edit = Some(Edit { delete_bytes: original.len() as u32, insert: committed.clone(), deleted: original.clone() });
                 let learn = !original.contains([' ', '.']) && !contractions::is_ours(&original.to_lowercase());
+                if learn { self.corrected = Some((original.to_lowercase(), 0)); }
                 LastCorrection { original, committed, sep: text.to_string(), learn }
             });
         } else {
@@ -327,6 +379,11 @@ impl Tracker {
         } else {
             self.run = Some(String::new());
         }
+        let tap = self.tap.take();
+        if self.word.is_empty() {
+            self.taps.clear();
+            self.own_capital = cap.is_none() && self.at_start_was == Some(false) && text.chars().next().map(char::is_uppercase).unwrap_or(false);
+        }
         // follow the text (as shown: a capital we made counts as typed)
         let shown: String = cap.as_ref().map(|e| e.insert.clone()).unwrap_or_else(|| text.to_string());
         let text = shown.as_str();
@@ -334,6 +391,7 @@ impl Tracker {
         if chars.len() == 1 && is_word_char(chars[0]) {
             self.word.push(chars[0]);
             self.token.push(chars[0]);
+            self.taps.push(tap);
         } else if text.chars().any(char::is_whitespace) {
             self.word.clear();
             self.token = text.rsplit(char::is_whitespace).next().unwrap_or("").to_string();
@@ -359,7 +417,9 @@ impl Tracker {
     /// Backspace. Right after a correction it reverts it (and the engine
     /// learns the original); otherwise None and the key goes out as usual.
     pub fn on_erase(&mut self, engine: &mut Engine) -> Option<Edit> {
+        self.auto_space = None;
         self.forget_start();
+        self.note_erase();
         if let Some(l) = self.last.take() {
             if l.learn { engine.personal.add(&l.original); } else { self.declined.push(l.original.to_lowercase()); }
             self.word.clear();
@@ -374,6 +434,7 @@ impl Tracker {
             });
         }
         self.word.pop();
+        self.taps.pop();
         self.token.pop();
         None
     }
@@ -388,9 +449,12 @@ impl Tracker {
 
     /// Backspace with autocorrect off: just follow it
     pub fn on_erase_plain(&mut self) {
+        self.note_erase();
+        self.auto_space = None;
         self.forget_start();
         self.last = None;
         self.word.pop();
+        self.taps.pop();
         self.token.pop();
     }
 
@@ -402,6 +466,7 @@ impl Tracker {
                 self.word.clear();
                 self.token.clear();
                 self.last = None;
+                self.auto_space = w.strip_suffix(' ').map(String::from);
                 Some(Edit { delete_bytes: 0, insert: w.clone(), deleted: String::new() })
             }
             Pick::Verbatim(w) | Pick::Word(w) => {
@@ -411,6 +476,7 @@ impl Tracker {
                 self.word.clear();
                 self.token.clear();
                 self.last = None;
+                self.auto_space = Some(w.clone());
                 Some(e)
             }
         }
@@ -420,7 +486,7 @@ impl Tracker {
         if let Some(l) = &self.last {
             return [Some(Pick::Undo(l.original.clone())), None, None];
         }
-        let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
+        let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital };
         engine.strip(&self.word, &ctx, autocorrect && !self.is_declined(&self.word))
     }
 }
@@ -550,6 +616,56 @@ mod tests {
         let _ = type_str(&mut t, &e, "e");
         let _ = type_str(&mut t, &e, "teh");
         assert_eq!(t.word(), "Eteh");
+    }
+
+    /// KV, 2026-12-22, after an afternoon in the Claude app: "it kept double
+    /// spacing": tap a suggestion (it brings its own space), press Space
+    #[test]
+    fn a_picked_word_brings_one_space() {
+        let mut e = engine();
+        let mut run = |keys: &str| -> String {
+            let mut t = Tracker::new();
+            t.set_caps(false, true);
+            let mut text = "so ".to_string();
+            t.adopt(&text);
+            typed_fresh(&mut t, &e, &mut text, "hel");
+            let ed = t.pick(&Pick::Word("hello".into()), &mut e).unwrap();
+            text.truncate(text.len() - ed.deleted.len());
+            text.push_str(&ed.insert);
+            for c in keys.chars() {
+                if c == '<' { assert!(t.on_erase(&mut e).is_none()); text.pop(); } else { typed_fresh(&mut t, &e, &mut text, &c.to_string()); }
+            }
+            text
+        };
+        assert_eq!(run(" you"), "so hello you");
+        assert_eq!(run("you"), "so hello you");
+        assert_eq!(run("  you"), "so hello  you", "a second Space is meant");
+        assert_eq!(run(". you "), "so hello. You ");
+        assert_eq!(run(", you "), "so hello, you ");
+        assert_eq!(run("<s "), "so hellos ");
+        assert_eq!(run("< you"), "so hello you");
+        // the cursor went elsewhere: Space is a space
+        let mut t = Tracker::new();
+        t.adopt("hel");
+        t.pick(&Pick::Word("hello".into()), &mut e);
+        t.adopt("other");
+        assert!(t.on_text(" ", &e, false, Some("other")).is_none());
+    }
+
+    #[test]
+    fn typed_again_after_erasing_our_word_it_stays() {
+        let mut e = engine();
+        let mut t = Tracker::new();
+        t.adopt("");
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "so helko ");
+        assert_eq!(text, "so hello ");
+        t.last = None;              // (an undo at once is the other way, tested above)
+        for _ in 0..6 { assert!(t.on_erase(&mut e).is_none()); text.pop(); t.adopt(&text); }
+        assert_eq!(text, "so ");
+        typed_fresh(&mut t, &e, &mut text, "helko helko ");
+        assert_eq!(text, "so helko helko ");
+        assert_eq!(t.take_learned(), vec!["helko".to_string()]);
     }
 
     #[test]

@@ -301,6 +301,7 @@ pub mod c {
                 Point { x: x_widget, y: y_widget }
             );
 
+            let tap = layout.tap_at(&point);
             let index = layout.find_index_by_position(point);
 
             if let Some((row, position_in_row)) = index {
@@ -309,6 +310,7 @@ pub mod c {
                     row,
                     position_in_row,
                 };
+                submission.note_tap(tap);
                 seat::handle_press_key(
                     layout,
                     &mut submission,
@@ -909,6 +911,20 @@ impl Layout {
     }
     
     /// Returns index within current view
+    /// Where on its letter key a touch landed: from the centre, in units of
+    /// the distance to the next key and the next row
+    fn tap_at(&self, point: &c::Point) -> Option<(f32, f32)> {
+        let mut best: Option<(f64, (f32, f32))> = None;
+        self.foreach_visible_button(|offset, button, _| {
+            let (dx, dy) = (point.x - offset.x - button.size.width / 2.0, point.y - offset.y - button.size.height / 2.0);
+            let far = (dx / button.size.width).powi(2) + (dy / button.size.height).powi(2);
+            if best.map(|b| far < b.0).unwrap_or(true) {
+                best = Some((far, ((dx / button.size.width) as f32, (dy / button.size.height) as f32)));
+            }
+        });
+        best.map(|b| b.1)
+    }
+
     fn find_index_by_position(&self, point: c::Point) -> Option<(usize, usize)> {
         let (offset, view) = self.get_current_view_position();
         view.find_button_by_position(point - offset)

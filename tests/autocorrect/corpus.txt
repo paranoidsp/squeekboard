@@ -28,8 +28,8 @@ knwo -> know
 jsut -> just
 abd -> and
 adn -> and
-ot -> to
-fo -> of
+ot -> =
+fo -> =
 hte -> the
 taht -> that
 woudl -> would
@@ -159,3 +159,24 @@ a/i -> =
 foo.i -> =
 x-i -> =
 I -> =
+
+# left alone unless sure (KV 2026-12-22: "Keyboard mistakes with auto-correct were a problem still")
+behaviour -> =
+travelling -> =
+organise -> =
+colour -> =
+december -> =
+sms -> =
+usb -> =
+cpu -> =
+json -> =
+async -> =
+claude -> =
+sudo -> =
+todos -> =
+vpn -> =
+readme -> =
+karthik -> =
+we saw Phosh -> =
+behaviuor -> behaviour
+updtaes -> updates

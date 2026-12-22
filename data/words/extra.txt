@@ -1,0 +1,23 @@
+# Words neither word list knows, written by hand for squeekboard-omamobile. Autocorrect never changes them.
+# computing
+async await npm npx yaml json toml regex mutex cron systemd systemctl journalctl dmesg sudo ssh sshd scp rsync grep awk sed tmux vim nvim emacs bash zsh bashrc zshrc
+env venv pip numpy scipy pandas pytorch python rust rustc golang typescript javascript nodejs jsx tsx css html http https url urls uri api apis sdk cli gui ui ux ci cd pr prs repo repos
+git github gitlab gitea rebase rebased rebasing changelog readme semver config configs dotfiles localhost kubectl kubernetes docker podman nginx postgres sqlite mysql redis graphql
+uuid guid utf ascii int bool enum struct stdin stdout stderr printf argv param params middleware frontend backend fullstack webhook webhooks oauth jwt cors dns dhcp ipv vpn lan wan wlan ssid
+wifi wi-fi usb hdmi gpu cpu ram rom ssd nvme ufs emmc qemu virtio kvm vm vms img iso dtb uefi efi vbmeta fastboot adb bootloader initramfs initrd kernel kernels
+modem modems lte volte vowifi sim esim imei apn nfc bt ble gps gnss otg hotspot tethering tether firmware rootfs btrfs ext squashfs
+linux ubuntu debian fedora arch archlinux pacman aur apt yay hyprland wayland xorg waybar gnome kde gtk qt qml mesa vulkan opengl freedreno adreno snapdragon qualcomm
+android ios iphone ipad macos macbook windows pixel oneplus samsung xiaomi realme oppo vivo redmi google chrome chromium firefox electron
+app apps login logout signup username inbox todo todos dropdown navbar sidebar tooltip popup popups screenshot screenshots timestamp timestamps timezone changelogs hostname
+sms mms otp pdf csv xlsx docx pptx png jpg jpeg svg gif mp emoji emojis gb mb tb kb ghz mhz mah fps hz dpi rgb
+debug debugging debugger benchmark benchmarks refactor refactored refactoring subagent subagents backend chatbot chatbots llm llms ai ml openai anthropic claude chatgpt gpt gemini copilot codex
+tailscale wireguard cloudflare aws gcp azure vercel netlify heroku stripe figma notion slack discord zoom telegram whatsapp instagram youtube reddit twitter linkedin spotify netflix
+omarchy omamobile squeekboard daresso phosh postmarketos termux swype autocorrect autocomplete
+# India: names, places, companies, food, money
+aadhaar upi paytm phonepe gpay bhim neft rtgs imps ifsc pan gst emi crore crores lakh lakhs rupee rupees paise inr swiggy zomato zepto blinkit bigbasket dunzo ola uber rapido flipkart amazon myntra irctc jio airtel bsnl vi
+delhi mumbai bengaluru bangalore chennai kolkata hyderabad pune ahmedabad jaipur kochi goa gurgaon gurugram noida mysuru mysore mangalore coimbatore trivandrum lucknow kanpur nagpur indore bhopal surat patna chandigarh
+koramangala indiranagar whitefield jayanagar malleshwaram marathahalli bandra andheri kerala karnataka tamil telugu kannada malayalam hindi marathi bengali gujarati punjabi tamilnadu maharashtra rajasthan punjab haryana
+karthik anjali priya rohan ramesh suresh rahul rohit amit ankit anil sunil vijay ajay sanjay arjun aditya akash abhishek ashish deepak dinesh ganesh gaurav harsh kiran krishna lakshmi manish manoj mohan mukesh naveen neha nikhil nisha pooja pradeep prakash prasad pranav rajesh rakesh ravi ritu sachin sandeep santosh shruti shreya sneha sridhar srinivas swati varun vikas vikram vinay vishal vivek divya kavya meera radha rekha sita sunita usha vidya karan kunal mayank mihir tarun tushar yash aarav ananya ishaan karvi
+diwali holi navratri dussehra eid onam pongal rakhi pooja puja mandir prasad
+dosa dosas idli idlis vada sambar sambhar rasam chutney poha upma paneer roti rotis chapati paratha parathas naan dal daal biryani pulao raita chai lassi samosa samosas pakora pakoras jalebi gulab jamun halwa kheer ladoo laddu barfi thali tiffin nashta sabzi sabji masala ghee curd bhindi aloo gobi palak rajma chole bhature vadapav pav bhaji
+kurta saree sari salwar dupatta lungi dhoti chappal auto autos rickshaw mobike scooty petrol diesel challan prepone preponed timepass jugaad godown batchmate cooly

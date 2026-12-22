@@ -274,6 +274,8 @@ pub struct Submission {
     /// is stale (Chromium) or missing (foot)
     erase_keycode: Option<KeyCode>,
     last_time: Timestamp,
+    /// Where on its key the next press landed (layout.rs)
+    tap: Option<autocorrect::engine::Tap>,
     autocorrect: Option<AutoCorrect>,
     /// The text of a BackSpace-fallback edit, held back until the key's
     /// release (or the next key): the BackSpaces travel as key events and
@@ -495,6 +497,7 @@ impl Submission {
             keymap_idx: None,
             erase_keycode: None,
             last_time: Timestamp(0),
+            tap: None,
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
             pending: PendingCommit::default(),
             held_pick: None,
@@ -503,6 +506,10 @@ impl Submission {
             watching: false,
         }
     }
+
+    /// The next press landed here on its key, from the centre, in key widths
+    /// and row heights
+    pub fn note_tap(&mut self, tap: Option<autocorrect::engine::Tap>) { self.tap = tap; }
 
     /// Autocorrect's look at a key before it goes out. True if it sent
     /// something else in its place (a correction, an undo).
@@ -519,6 +526,7 @@ impl Submission {
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
         let before = imservice.text_before_cursor();
+        ac.tracker.note_tap(self.tap.take());
         ac.tracker.note_commit(ac.last_commit.as_deref());
         ac.tracker.on_key_time(time.0, before.is_some());
         let edit = match data {
@@ -531,6 +539,7 @@ impl Submission {
             },
             SubmitData::Keycodes => { ac.tracker.reset(); None },
         };
+        for w in ac.tracker.take_learned() { ac.engine.personal.add(&w); }
         match edit {
             Some(edit) => self.apply_edit(edit, time),
             None => {
@@ -550,6 +559,8 @@ impl Submission {
     /// against the surrounding text it last sent (stale after our
     /// commits), and foot sends none. Otherwise BackSpace key presses.
     fn apply_edit(&mut self, edit: Edit, time: Timestamp) -> bool {
+        // a key the tracker swallowed (Space after a word that brought its own)
+        if edit.deleted.is_empty() && edit.insert.is_empty() { return true; }
         let text = match CString::new(edit.insert.clone()) {
             Ok(t) => t,
             Err(_) => return false,
@@ -601,7 +612,8 @@ impl Submission {
             Some(im) => im,
             None => return false,
         };
-        let ok = im.delete_surrounding_text(edit.delete_bytes, 0)
+        let bytes = im.bytes_before_cursor(&edit.deleted).unwrap_or(edit.delete_bytes);
+        let ok = im.delete_surrounding_text(bytes, 0)
             .and_then(|()| im.commit_string(&text))
             .and_then(|()| im.commit())
             .is_ok();
@@ -648,6 +660,7 @@ impl Submission {
         };
         let (want_ac, _) = ac.wanted(im);
         ac.tracker.on_key_time(time.0, true);
+        ac.tracker.note_tap(self.tap.take());
         let mut held = held;
         let joined = match data {
             SubmitData::Text(text) => match text.to_str() {

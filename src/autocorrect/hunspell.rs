@@ -13,8 +13,6 @@ extern "C" {
     fn Hunspell_create(affpath: *const c_char, dpath: *const c_char) -> *mut c_void;
     fn Hunspell_destroy(h: *mut c_void);
     fn Hunspell_spell(h: *mut c_void, word: *const c_char) -> c_int;
-    fn Hunspell_suggest(h: *mut c_void, slst: *mut *mut *mut c_char, word: *const c_char) -> c_int;
-    fn Hunspell_free_list(h: *mut c_void, slst: *mut *mut *mut c_char, n: c_int);
     fn Hunspell_get_dic_encoding(h: *mut c_void) -> *const c_char;
 }
 
@@ -66,23 +64,6 @@ impl Hunspell {
         }
     }
 
-    pub fn suggest(&self, word: &str) -> Vec<String> {
-        let w = match CString::new(word) {
-            Ok(w) => w,
-            Err(_) => return Vec::new(),
-        };
-        let mut list: *mut *mut c_char = std::ptr::null_mut();
-        let n = unsafe { Hunspell_suggest(self.handle, &mut list, w.as_ptr()) };
-        let mut out = Vec::new();
-        if n > 0 && !list.is_null() {
-            for i in 0..n as isize {
-                let s = unsafe { CStr::from_ptr(*list.offset(i)) };
-                out.push(s.to_string_lossy().into_owned());
-            }
-            unsafe { Hunspell_free_list(self.handle, &mut list, n) };
-        }
-        out
-    }
 }
 
 impl Drop for Hunspell {

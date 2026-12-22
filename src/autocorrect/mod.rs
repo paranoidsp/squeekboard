@@ -127,7 +127,7 @@ mod tests {
             None => ("", text),
         };
         let (word, token) = split_tail(tail);
-        e.correction(word, &Context { token, before: Some(before) })
+        e.correction(word, &Context { token, before: Some(before), taps: &[], own_capital: false })
     }
 
     #[test]
