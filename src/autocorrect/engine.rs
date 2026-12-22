@@ -384,6 +384,8 @@ pub type Strip = [Option<Pick>; 3];
 pub struct Personal {
     words: HashSet<String>,
     path: Option<PathBuf>,
+    /// The word added last, while it can still be taken back
+    newest: Option<String>,
 }
 
 impl Personal {
@@ -392,17 +394,37 @@ impl Personal {
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|t| t.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect())
             .unwrap_or_default();
-        Personal { words, path }
+        Personal { words, path, newest: None }
     }
     pub fn contains(&self, w: &str) -> bool { self.words.contains(&w.to_lowercase()) }
     pub fn add(&mut self, w: &str) {
         let l = w.to_lowercase();
+        self.newest = None;
         if l.is_empty() || self.words.contains(&l) { return; }
+        self.newest = Some(w.to_string());
         self.words.insert(l);
         if let Some(p) = &self.path {
             if let Some(dir) = p.parent() { let _ = fs::create_dir_all(dir); }
             if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
                 let _ = writeln!(f, "{}", w);
+            }
+        }
+    }
+
+    /// From here on `forget_newest` is about what comes next
+    pub fn newest_is_old(&mut self) { self.newest = None; }
+
+    /// The BackSpace that taught us the newest word turned out to be about
+    /// something else (the cursor was elsewhere): forget it again
+    pub fn forget_newest(&mut self) {
+        let w = match self.newest.take() { Some(w) => w, None => return };
+        self.words.remove(&w.to_lowercase());
+        if let Some(p) = &self.path {
+            if let Ok(t) = fs::read_to_string(p) {
+                if let Some(rest) = t.strip_suffix(&format!("{}\n", w)) {
+                    // (cut, not rewritten: a full disk must not cost the other words)
+                    let _ = fs::OpenOptions::new().write(true).open(p).and_then(|f| f.set_len(rest.len() as u64));
+                }
             }
         }
     }

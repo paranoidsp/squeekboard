@@ -543,6 +543,11 @@ impl IMService {
         self.raw_text_before_cursor().map(|t| t.replace('\u{a0}', " "))
     }
 
+    /// All the app told of its text, on both sides of the cursor
+    pub fn text_around_cursor(&self) -> Option<String> {
+        if self.current.surrounding_known { Some(String::from_utf8_lossy(self.current.surrounding_text.as_bytes()).into_owned()) } else { None }
+    }
+
     /// How many bytes `text` takes before the cursor in the app's own text,
     /// if that is what stands there
     pub fn bytes_before_cursor(&self, text: &str) -> Option<u32> { tail_bytes(&self.raw_text_before_cursor()?, text) }
