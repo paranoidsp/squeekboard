@@ -64,6 +64,7 @@ pub mod c {
     {
         let imservice = check_imservice(imservice, im).unwrap();
         imservice.preedit_string = String::new();
+        imservice.fields.activate(imservice.pending.active);
         imservice.pending = IMProtocolState {
             active: true,
             ..IMProtocolState::default()
@@ -154,9 +155,7 @@ pub mod c {
     {
         let imservice = check_imservice(imservice, im).unwrap();
 
-        if imservice.pending.active && !imservice.current.active {
-            imservice.activations += Wrapping(1u32);
-        }
+        imservice.fields.done();
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
@@ -398,7 +397,41 @@ pub struct IMService {
     preedit_string: String,
     serial: Wrapping<u32>,
     /// Counts activations (a new text field), for the autocorrect tracker
-    activations: Wrapping<u32>,
+    fields: FieldCounter,
+}
+
+/// Counts text fields. A deactivate and an activate can arrive before one
+/// `done`: that is another field too, although `current` never showed an
+/// inactive state. The count changes with `done`, together with the text.
+#[derive(Default)]
+struct FieldCounter { count: Wrapping<u32>, new: bool }
+
+impl FieldCounter {
+    fn activate(&mut self, was_active: bool) { self.new |= !was_active; }
+    fn done(&mut self) {
+        if std::mem::take(&mut self.new) { self.count += Wrapping(1u32); }
+    }
+}
+
+#[cfg(test)]
+mod field_counter_pending_tests {
+    use super::*;
+
+    #[test]
+    fn counts_fields() {
+        let mut f = FieldCounter::default();
+        f.activate(false);
+        assert_eq!(f.count.0, 0, "not before done");
+        f.done();
+        assert_eq!(f.count.0, 1);
+        f.done();
+        f.activate(true);   // the same field enabled again
+        f.done();
+        assert_eq!(f.count.0, 1);
+        f.activate(false);  // deactivate + activate in one done
+        f.done();
+        assert_eq!(f.count.0, 2);
+    }
 }
 
 pub enum SubmitError {
@@ -420,7 +453,7 @@ impl IMService {
             current: IMProtocolState::default(),
             preedit_string: String::new(),
             serial: Wrapping(0u32),
-            activations: Wrapping(0u32),
+            fields: FieldCounter::default(),
         });
         unsafe {
             c::imservice_connect_listeners(
@@ -491,7 +524,7 @@ impl IMService {
     }
 
     pub fn serial(&self) -> u32 { self.serial.0 }
-    pub fn activations(&self) -> u32 { self.activations.0 }
+    pub fn activations(&self) -> u32 { self.fields.count.0 }
     pub fn purpose(&self) -> ContentPurpose { self.current.content_purpose }
     pub fn hint(&self) -> ContentHint { self.current.content_hint }
 

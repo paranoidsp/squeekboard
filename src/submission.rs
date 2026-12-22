@@ -172,6 +172,16 @@ impl AutoCorrect {
         }
     }
 
+    /// Capitalise a standalone "i" in this text field (its own switch, like
+    /// the other capitals: works with autocorrect off)
+    fn i_wanted(&self, imservice: &IMService) -> bool {
+        use imservice::{ContentHint, ContentPurpose};
+        imservice.is_active()
+            && !imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
+            && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha)
+            && self.setting("capitalize-i")
+    }
+
     /// Follows focus changes and cursor moves the app reports
     fn sync(&mut self, imservice: &IMService) {
         if imservice.activations() != self.activations {
@@ -204,13 +214,18 @@ impl AutoCorrect {
         }
     }
 
-    fn update_strip(&mut self, imservice: Option<&IMService>) {
+    fn update_strip(&mut self, imservice: Option<&IMService>, parked: Option<&Parked>) {
         let strip = match imservice {
             Some(im) => {
                 let (ac, sugg) = self.wanted(im);
                 if sugg {
                     let before = im.text_before_cursor();
-                    self.tracker.strip(&self.engine, ac, before.as_deref())
+                    let strip = self.tracker.strip(&self.engine, ac, before.as_deref());
+                    match parked {
+                        Some(p) if strip == [None, None, None] =>
+                            [p.commit.to_str().ok().map(|t| Pick::Rescue(t.to_string())), None, None],
+                        _ => strip,
+                    }
                 } else {
                     [None, None, None]
                 }
@@ -263,6 +278,8 @@ pub struct Submission {
     /// it ("tehthe " -> "teht").
     pending: PendingCommit,
     held_pick: Option<HeldPick>,
+    /// A held commit whose field went away
+    parked: Option<Parked>,
     /// a watch_held() timer is running
     watching: bool,
 }
@@ -287,6 +304,60 @@ struct HeldPick {
     serial: u32,
     /// timer ticks waited so far
     ticks: u32,
+    /// the field it was typed in (imservice activations)
+    field: u32,
+    /// that field's text before the erased word, if the app reports it
+    before: Option<String>,
+}
+
+/// A commit whose field lost the focus after its word was erased and before
+/// the commit went out. Nothing can be written into a field without focus,
+/// and it must not be typed into the next one. It goes out when a field with
+/// exactly the text it was cut from is focused; until then the strip offers it.
+struct Parked {
+    commit: CString,
+    before: Option<String>,
+    since: std::time::Instant,
+    ticks: u32,
+}
+
+const PARKED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the timer looks for the field's return (a focus that flickers);
+/// after that a key press does
+const PARKED_TICKS: u32 = 300;
+
+impl Parked {
+    /// Is this the field it came from? Its text ends where the word was
+    /// erased. An empty field looks like any other empty field: not enough.
+    fn belongs_in(&self, text_before_cursor: Option<&str>) -> bool {
+        match (&self.before, text_before_cursor) {
+            (Some(was), Some(is)) => !was.trim().is_empty() && was == is,
+            _ => false,
+        }
+    }
+}
+
+/// The text before `word`, from a report that ends with it or lags by our
+/// last one-letter commit
+fn text_before_word(report: Option<&str>, last_commit: Option<&str>, word: &str) -> Option<String> {
+    let report = report?;
+    if let Some(b) = report.strip_suffix(word) { return Some(b.to_string()); }
+    let c = last_commit.filter(|c| c.chars().count() == 1)?;
+    format!("{}{}", report, c).strip_suffix(word).map(String::from)
+}
+
+/// A held commit, once `field` (None: no field) has the focus: what to send
+/// now, or what to park because it was typed somewhere else
+#[derive(Debug, PartialEq)]
+enum Flush { Send(CString), Park, Nothing }
+
+fn flush_decision(text: Option<CString>, held_in: Option<u32>, field: Option<u32>) -> Flush {
+    match (text, held_in, field) {
+        (None, _, _) => Flush::Nothing,
+        (Some(t), Some(h), Some(f)) if h == f => Flush::Send(t),
+        (Some(t), None, Some(_)) => Flush::Send(t),
+        _ => Flush::Park,
+    }
 }
 
 /// Should a held commit go out now? Yes once the app has reported new
@@ -313,7 +384,8 @@ fn ends_with_part_of(text: &str, word: &str) -> bool {
 pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     {
         let mut s = match submission.try_borrow_mut() { Ok(s) => s, Err(_) => return };
-        if s.held_pick.is_none() || s.watching { return; }
+        let parked = s.parked.as_ref().map(|p| p.ticks < PARKED_TICKS).unwrap_or(false);
+        if (s.held_pick.is_none() && !parked) || s.watching { return; }
         s.watching = true;
     }
     let submission = submission.clone();
@@ -376,6 +448,7 @@ impl Submission {
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
             pending: PendingCommit::default(),
             held_pick: None,
+            parked: None,
             watching: false,
         }
     }
@@ -391,6 +464,9 @@ impl Submission {
         ac.tracker.set_caps(cap_first, cap_after);
         ac.sync(imservice);
         let (want_ac, _) = ac.wanted(imservice);
+        let want_i = ac.i_wanted(imservice);
+        ac.engine.fix_i = want_i;
+        ac.engine.fix_contractions = ac.setting("contractions");
         let before = imservice.text_before_cursor();
         ac.tracker.note_commit(ac.last_commit.as_deref());
         ac.tracker.on_key_time(time.0, before.is_some());
@@ -400,7 +476,7 @@ impl Submission {
                 Err(_) => { ac.tracker.reset(); None },
             },
             SubmitData::Erase => {
-                if want_ac { ac.tracker.on_erase(&mut ac.engine) } else { ac.tracker.on_erase_plain(); None }
+                if want_ac || want_i { ac.tracker.on_erase(&mut ac.engine) } else { ac.tracker.on_erase_plain(); None }
             },
             SubmitData::Keycodes => { ac.tracker.reset(); None },
         };
@@ -446,7 +522,12 @@ impl Submission {
             // app shows them applied (watch_held), or with the next key
             self.pending.hold(text);
             let serial = self.imservice.as_ref().map(|im| im.serial()).unwrap_or(0);
-            self.held_pick = Some(HeldPick { deleted: edit.deleted.clone(), serial, ticks: 0 });
+            let (field, before) = self.imservice.as_ref()
+                .map(|im| (im.activations(), im.text_before_cursor()))
+                .unwrap_or((0, None));
+            let last = self.autocorrect.as_ref().and_then(|ac| ac.last_commit.as_deref());
+            let before = text_before_word(before.as_deref(), last, &edit.deleted);
+            self.held_pick = Some(HeldPick { deleted: edit.deleted.clone(), serial, ticks: 0, field, before });
             return true;
         }
         let im = match self.imservice.as_mut() {
@@ -467,11 +548,37 @@ impl Submission {
 
     /// Sends the commit a BackSpace-fallback edit held back
     fn flush_pending(&mut self) {
-        self.held_pick = None;
-        let text = match self.pending.take() {
-            Some(t) => t,
-            None => return,
+        let held = self.held_pick.take();
+        let field = self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations());
+        let text = self.pending.take();
+        match flush_decision(text.clone(), held.as_ref().map(|h| h.field), field) {
+            Flush::Send(t) => self.commit_text(t),
+            Flush::Park => self.parked = text.map(|commit| Parked {
+                commit,
+                before: held.and_then(|h| h.before),
+                since: std::time::Instant::now(),
+                ticks: 0,
+            }),
+            Flush::Nothing => {},
+        }
+    }
+
+    /// Sends a parked commit if its field has the focus again
+    fn deliver_parked(&mut self) {
+        if self.parked.as_ref().map(|p| p.since.elapsed() > PARKED_FOR).unwrap_or(false) {
+            self.parked = None;
+        }
+        let here = match (&self.parked, &self.imservice, &self.autocorrect) {
+            (Some(p), Some(im), Some(ac)) =>
+                ac.wanted(im).0 && p.belongs_in(im.text_before_cursor().as_deref()),
+            _ => false,
         };
+        if here {
+            if let Some(p) = self.parked.take() { self.commit_text(p.commit); }
+        }
+    }
+
+    fn commit_text(&mut self, text: CString) {
         let im = match self.imservice.as_mut() {
             Some(im) => im,
             None => return,
@@ -486,7 +593,7 @@ impl Submission {
 
     fn autocorrect_update_strip(&mut self) {
         if let Some(ac) = &mut self.autocorrect {
-            ac.update_strip(self.imservice.as_deref());
+            ac.update_strip(self.imservice.as_deref(), self.parked.as_ref());
         }
     }
 
@@ -494,7 +601,6 @@ impl Submission {
     /// key events: the caller then runs watch_held().
     pub fn pick_suggestion(&mut self, index: usize) -> bool {
         self.flush_pending();
-        self.held_pick = None;
         let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
             _ => return false,
@@ -504,6 +610,7 @@ impl Submission {
             None => return false,
         };
         let _ = imservice;
+        if let Pick::Rescue(_) = pick { self.parked = None; }
         if let Some(edit) = ac.tracker.pick(&pick, &mut ac.engine) {
             let time = self.last_time;
             self.apply_edit(edit, time);
@@ -514,6 +621,7 @@ impl Submission {
 
     /// One look at a held strip pick. False when there is nothing left to watch.
     pub fn poll_held_pick(&mut self) -> bool {
+        if self.held_pick.is_none() { return self.poll_parked(); }
         let hp = match &mut self.held_pick {
             Some(h) => h,
             None => return false,
@@ -525,21 +633,36 @@ impl Submission {
         }
         hp.ticks += 1;
         let (before, serial) = match &self.imservice {
-            Some(im) if im.is_active() => (im.text_before_cursor(), im.serial()),
+            Some(im) if im.is_active() && im.activations() == hp.field =>
+                (im.text_before_cursor(), im.serial()),
             _ => {
-                // the field went away: the commit has nowhere to go
-                self.pending.take();
-                self.held_pick = None;
-                return false;
+                // the field went away: flush_pending parks it
+                self.flush_pending();
+                return self.poll_parked();
             },
         };
         if !held_pick_due(before.as_deref(), &hp.deleted, serial != hp.serial, hp.ticks, HELD_PICK_TICKS) {
             return true;
         }
-        self.held_pick = None;
         self.flush_pending();
         self.autocorrect_update_strip();
         false
+    }
+
+    /// One look for the field of a parked commit. False: stop looking (a
+    /// key press looks again, and the strip still offers it).
+    fn poll_parked(&mut self) -> bool {
+        if let (Some(_), Some(ac), Some(im)) = (&self.parked, &mut self.autocorrect, &self.imservice) {
+            // only for the new field: between keys a lagging report must not
+            // be read as one commit behind
+            if im.is_active() && im.activations() != ac.activations { ac.sync(im); }
+        }
+        self.deliver_parked();
+        self.autocorrect_update_strip();
+        match &mut self.parked {
+            Some(p) => { p.ticks += 1; p.ticks < PARKED_TICKS },
+            None => false,
+        }
     }
 
     /// Sends a submit text event if possible;
@@ -552,6 +675,7 @@ impl Submission {
         time: Timestamp,
     ) {
         self.flush_pending();
+        self.deliver_parked();
         let mods_are_on = !self.modifiers_active.is_empty();
         self.last_time = time;
 
@@ -836,6 +960,38 @@ mod pending_tests {
         assert!(held_pick_due(Some("jumps "), w, true, 1, HELD_PICK_TICKS));
         assert!(held_pick_due(Some(""), w, true, 1, HELD_PICK_TICKS), "word at the field start");
         assert!(held_pick_due(Some("\""), w, true, 1, HELD_PICK_TICKS), "after opening punctuation");
+    }
+
+    fn c(t: &str) -> CString { CString::new(t).unwrap() }
+
+    #[test]
+    fn a_held_commit_never_goes_to_another_field() {
+        assert_eq!(flush_decision(Some(c("the ")), Some(4), Some(4)), Flush::Send(c("the ")));
+        assert_eq!(flush_decision(Some(c("the ")), Some(4), Some(5)), Flush::Park, "another field has the focus");
+        assert_eq!(flush_decision(Some(c("the ")), Some(4), None), Flush::Park, "the field closed");
+        assert_eq!(flush_decision(None, Some(4), Some(5)), Flush::Nothing);
+    }
+
+    #[test]
+    fn a_parked_commit_goes_back_to_its_own_field_only() {
+        let p = |before: Option<&str>| Parked {
+            commit: c("receive "), before: before.map(String::from), since: std::time::Instant::now(), ticks: 0 };
+        assert!(p(Some("so ")).belongs_in(Some("so ")), "the same field again");
+        assert!(!p(Some("so ")).belongs_in(Some("")), "another, empty field");
+        assert!(!p(Some("so ")).belongs_in(Some("so recieve")), "the word was not erased after all");
+        assert!(!p(Some("so ")).belongs_in(Some("and so ")));
+        assert!(!p(Some("so ")).belongs_in(None));
+        assert!(!p(Some("")).belongs_in(Some("")), "any empty field looks like this");
+        assert!(!p(None).belongs_in(Some("so ")));
+    }
+
+    #[test]
+    fn the_text_before_a_held_word() {
+        assert_eq!(text_before_word(Some("so teh"), Some("h"), "teh").as_deref(), Some("so "));
+        assert_eq!(text_before_word(Some("so te"), Some("h"), "teh").as_deref(), Some("so "), "Chromium");
+        assert_eq!(text_before_word(Some("so its "), Some("a"), "its a").as_deref(), Some("so "));
+        assert_eq!(text_before_word(Some("so t"), Some("h"), "teh"), None, "too old to know");
+        assert_eq!(text_before_word(None, Some("h"), "teh"), None);
     }
 
     #[test]

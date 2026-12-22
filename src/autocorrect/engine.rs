@@ -264,6 +264,8 @@ pub enum Pick {
     Word(String),
     /// Revert the last autocorrection to this original
     Undo(String),
+    /// Type text whose field went away before it could be sent
+    Rescue(String),
 }
 
 impl Pick {
@@ -271,6 +273,7 @@ impl Pick {
         match self {
             Pick::Verbatim(w) | Pick::Undo(w) => format!("\u{201c}{}\u{201d}", w),
             Pick::Word(w) => w.clone(),
+            Pick::Rescue(w) => w.trim_end().to_string(),
         }
     }
 }
@@ -309,6 +312,9 @@ pub struct Engine {
     lex: Lexicon,
     speller: Option<Box<dyn Speller>>,
     pub personal: Personal,
+    /// Settings: correct contractions; capitalise a standalone "i"
+    pub fix_contractions: bool,
+    pub fix_i: bool,
     fallback_cache: RefCell<HashMap<String, Vec<String>>>,
     cand_cache: RefCell<HashMap<String, Vec<(String, f32, f32)>>>,
 }
@@ -327,7 +333,7 @@ impl<'a> Context<'a> {
 
 impl Engine {
     pub fn new(lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
-        Engine { lex, speller, personal, fallback_cache: RefCell::new(HashMap::new()),
+        Engine { lex, speller, personal, fix_contractions: true, fix_i: true, fallback_cache: RefCell::new(HashMap::new()),
                  cand_cache: RefCell::new(HashMap::new()) }
     }
 
@@ -413,10 +419,18 @@ impl Engine {
         cache.entry(word.to_string()).or_insert_with(|| sp.suggest(word)).clone()
     }
 
+    /// "i" -> "I", "i'm" -> "I'm". Also used with autocorrect off.
+    pub fn first_person(&self, word: &str, ctx: &Context) -> Option<String> {
+        if !self.fix_i || !contractions::is_first_person(word) || !self.may_correct(word, ctx)
+            || self.personal.contains(word) { return None; }
+        Some(capitalize(word))
+    }
+
     /// What Space should turn `word` into, if anything
     pub fn correction(&self, word: &str, ctx: &Context) -> Option<String> {
         if !self.may_correct(word, ctx) { return None; }
         let lower = word.to_lowercase();
+        if contractions::is_first_person(&lower) { return self.first_person(word, ctx); }
         // known only in another case: "i" -> "I", "monday" -> "Monday"
         if let Some((rank, e)) = self.lex.get_ranked(&lower) {
             if e.display != e.lower && word == lower && rank < CASE_FIX_RANK
@@ -426,7 +440,8 @@ impl Engine {
         }
         if !self.personal.contains(&lower) {
             if let Some(c) = contractions::plain(&lower, ctx.before) {
-                return Some(apply_case(word, c));
+                // switched off: not through the distance search either
+                return if self.fix_contractions { Some(apply_case(word, c)) } else { None };
             }
         }
         if self.is_known(word) { return None; }
@@ -446,7 +461,7 @@ impl Engine {
     /// The strip for the word being typed
     pub fn strip(&self, word: &str, ctx: &Context, autocorrect: bool) -> Strip {
         if word.is_empty() { return [None, None, None]; }
-        let corr = if autocorrect { self.correction(word, ctx) } else { None };
+        let corr = if autocorrect { self.correction(word, ctx) } else { self.first_person(word, ctx) };
         match corr {
             Some(c) => {
                 // the word may be unfinished: offer its best completion first

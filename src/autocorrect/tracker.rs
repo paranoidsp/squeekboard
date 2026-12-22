@@ -110,7 +110,8 @@ pub fn app_changed_text(
 /// correction's stale report must not be glued to its commit.
 pub fn one_behind(before_cursor: &str, last_commit: Option<&str>) -> Option<String> {
     let c = last_commit?;
-    if c.chars().count() != 1 || before_cursor.ends_with(c) { return None; }
+    // (a field that upper-cases what is typed shows "TEH" for our 'h': fresh)
+    if c.chars().count() != 1 || before_cursor.to_lowercase().ends_with(&c.to_lowercase()) { return None; }
     Some(format!("{}{}", before_cursor, c))
 }
 
@@ -168,7 +169,9 @@ impl Tracker {
     /// Space after the word that shows what the ambiguous one before it was
     /// ("its a" -> "it's a"). This edits a word finished earlier, so it needs
     /// the app's own text to end with both words: no text, no change.
-    fn earlier_word_edit(&self, surrounding: Option<&str>) -> Option<(String, String)> {
+    fn earlier_word_edit(&self, engine: &Engine, autocorrect: bool, surrounding: Option<&str>) -> Option<(String, String)> {
+        let wanted = if self.token == "i." { engine.fix_i } else { autocorrect && engine.fix_contractions };
+        if !wanted { return None; }
         let report = surrounding?;
         let text = if self.agrees_with(report) {
             report.to_string()
@@ -253,17 +256,18 @@ impl Tracker {
                 if self.at_start.is_some() { self.at_start = Some(false); }
             }
         }
-        if is_trigger(text) && autocorrect && !self.token.is_empty() {
+        if is_trigger(text) && !self.token.is_empty() {
             let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
             // "i." may become "i.e." (earlier_word_edit decides at the space);
             // "i:" and "i;" are more likely a variable
             let skip = self.word.is_empty() || self.is_declined(&self.word)
                 || (self.word == "i" && matches!(text, "." | ":" | ";"));
             let change = if skip { None } else {
-                engine.correction(&self.word, &ctx).map(|c| (self.word.clone(), c))
+                let c = if autocorrect { engine.correction(&self.word, &ctx) } else { engine.first_person(&self.word, &ctx) };
+                c.map(|c| (self.word.clone(), c))
             };
             let change = match change {
-                None if text == " " => self.earlier_word_edit(surrounding_before),
+                None if text == " " => self.earlier_word_edit(engine, autocorrect, surrounding_before),
                 c => c,
             };
             self.last = change.map(|(original, new)| {
@@ -338,6 +342,12 @@ impl Tracker {
     pub fn pick(&mut self, pick: &Pick, engine: &mut Engine) -> Option<Edit> {
         match pick {
             Pick::Undo(_) => self.on_erase(engine),
+            Pick::Rescue(w) => {
+                self.word.clear();
+                self.token.clear();
+                self.last = None;
+                Some(Edit { delete_bytes: 0, insert: w.clone(), deleted: String::new() })
+            }
             Pick::Verbatim(w) | Pick::Word(w) => {
                 if let Pick::Verbatim(_) = pick { engine.personal.add(w); }
                 if self.word.is_empty() { return None; }
@@ -768,5 +778,49 @@ mod tests {
             let ed = t.pick(&Pick::Word(other.into()), &mut e).unwrap();
             assert_eq!((ed.deleted.as_str(), ed.insert), (typed, format!("{} ", other)));
         }
+    }
+
+    #[test]
+    fn switches() {
+        let e = &mut contraction_engine();
+        e.fix_contractions = false;
+        assert_eq!(app(e, Some(0), "so i dont its a cant "), "so I dont its a cant ");
+        e.fix_i = false;
+        assert_eq!(app(e, Some(0), "so i dont i'm "), "so i dont i'm ");
+        assert_eq!(app(e, Some(0), "so is i. "), "so is i. ");
+        e.fix_contractions = true;
+        assert_eq!(app(e, Some(0), "so i dont its a "), "so i don't it's a ");
+    }
+
+    #[test]
+    fn capital_i_without_autocorrect() {
+        let mut e = contraction_engine();
+        let mut t = Tracker::new();
+        let mut keys = |t: &mut Tracker, s: &str| s.chars()
+            .filter_map(|c| t.on_text(&c.to_string(), &e, false, None)).collect::<Vec<_>>();
+        let ed = keys(&mut t, "so i dont teh ");
+        assert_eq!(ed.iter().map(|x| x.insert.as_str()).collect::<Vec<_>>(), ["I "]);
+        keys(&mut t, "i ");
+        assert_eq!(t.on_erase(&mut e).map(|x| x.insert), Some("i ".into()));
+    }
+
+    #[test]
+    fn a_field_that_upper_cases_is_not_one_behind() {
+        // the report "TEH" already holds our 'h': gluing it gave "TEHh"
+        assert_eq!(one_behind("TEH", Some("h")), None);
+        let e = engine();
+        let mut t = Tracker::new();
+        type_str(&mut t, &e, "teh");
+        assert!(!t.adopt_one_behind("TEH", Some("h")));
+        assert_eq!(t.word(), "teh");
+    }
+
+    #[test]
+    fn rescue_only_inserts() {
+        let mut e = engine();
+        let mut t = Tracker::new();
+        assert_eq!(t.pick(&Pick::Rescue("the ".into()), &mut e),
+            Some(Edit { delete_bytes: 0, insert: "the ".into(), deleted: String::new() }));
+        assert_eq!(Pick::Rescue("the ".into()).label(), "the");
     }
 }
