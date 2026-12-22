@@ -126,6 +126,9 @@ impl Sent {
 #[derive(Default)]
 pub struct Tracker {
     sent: Sent,
+    /// The app's last report held all we had sent (Qt6, GTK3), unlike
+    /// Chromium's; kept from field to field, the next key sets it right
+    prompt: bool,
     /// The word before the cursor, as far as we know
     word: String,
     /// The token (since the last whitespace) holding it
@@ -212,11 +215,17 @@ impl Tracker {
     /// `complete` adds. True if the app's text replaced what we followed.
     pub fn follow(&mut self, report: &str, cause_other: bool) -> bool {
         if cause_other { self.adopt(report); return true; }
-        if let Some(i) = self.sent.late(report) { self.sent.seen = i; return false; }
+        if let Some(i) = self.sent.late(report) {
+            self.sent.seen = i;
+            if self.sent.states.len() > 1 { self.prompt = i + 1 == self.sent.states.len(); }
+            return false;
+        }
         if self.agrees_with(report) { return false; }
         if report.is_empty() {
-            // emptied by the app. What we typed since is on its way: likely the
-            // last key only; the next reports complete it if it was more
+            // emptied by the app. Where reports lag, what we typed since is on
+            // its way: likely the last key only; the next reports complete it
+            // if it was more
+            if self.prompt { self.adopt(report); return true; }
             let last = self.sent.text.chars().last().filter(|c| !c.is_whitespace()).map(String::from).unwrap_or_default();
             self.adopt(&last);
             self.sent.open = true;
@@ -648,6 +657,22 @@ mod tests {
             assert_eq!(states.last().unwrap(), "Some", "{} behind", behind);
             assert_eq!(t.word(), "Some");
         }
+    }
+
+    #[test]
+    fn a_prompt_app_that_empties_its_field_starts_afresh() {
+        // host, Qt6: "ok", the app clears the field and says so at once; the
+        // 'k' was taken to be on its way still and "so" became "Kso"
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        for (report, key) in [("", "o"), ("O", "k"), ("", "s"), ("S", "o")] {
+            t.follow(report, false);
+            let ed = t.on_text(key, &e, true, Some(report));
+            if key == "s" { assert_eq!(ed.map(|e| (e.deleted, e.insert)), Some(("".into(), "S".into()))); }
+        }
+        assert_eq!(t.word(), "So");
     }
 
     /// Reports late by any number of keys, changing as we type, around a
