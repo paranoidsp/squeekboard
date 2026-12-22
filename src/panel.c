@@ -50,6 +50,8 @@ uint32_t squeek_suggestions_strip_height(void);
 void submission_pick_suggestion(struct submission *submission, uint32_t index);
 
 static GtkWidget *suggestion_buttons[3];
+static GtkWidget *suggestion_box;
+static gboolean suggestions_visible = TRUE;
 static struct submission *suggestion_submission;
 
 static const char SUGGESTIONS_CSS[] =
@@ -72,6 +74,17 @@ on_suggestion_clicked (GtkButton *button, gpointer data)
     (void)button;
     if (suggestion_submission) {
         submission_pick_suggestion(suggestion_submission, GPOINTER_TO_UINT(data));
+    }
+}
+
+/// Called from Rust: no strip on a password field, where it stays empty.
+/// The panel's height comes from state.rs.
+void
+squeek_suggestions_show (uint32_t visible)
+{
+    suggestions_visible = visible != 0;
+    if (suggestion_box) {
+        gtk_widget_set_visible (suggestion_box, suggestions_visible);
     }
 }
 
@@ -131,6 +144,9 @@ make_suggestions (struct submission *submission, uint32_t height)
         gtk_box_set_homogeneous (GTK_BOX(box), FALSE);
         suggestion_buttons[i] = b;
     }
+    suggestion_box = box;
+    // cleared by GTK when the panel is destroyed
+    g_object_add_weak_pointer (G_OBJECT(box), (gpointer *)&suggestion_box);
     return box;
 }
 
@@ -150,6 +166,7 @@ make_widget (struct panel_manager *self)
         gtk_box_pack_start (GTK_BOX(vbox), self->widget, TRUE, TRUE, 0);
         gtk_container_add (GTK_CONTAINER(self->window), vbox);
         gtk_widget_show_all (vbox);
+        gtk_widget_set_visible (suggestion_box, suggestions_visible);
     } else {
         gtk_container_add (GTK_CONTAINER(self->window), self->widget);
         gtk_widget_show_all(self->widget);

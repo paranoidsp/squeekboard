@@ -92,6 +92,8 @@ mod c {
         // This should probably only get called from the gtk main loop,
         // given that dbus handler is using glib.
         fn dbus_handler_set_visible(dbus: *const DBusHandler, visible: u8);
+        // squeekboard-omamobile, panel.c
+        fn squeek_suggestions_show(visible: u32);
     }
     
     // INITIALIZATION
@@ -179,6 +181,9 @@ mod c {
         hint_manager: HintManager,
         dbus_handler: *const DBusHandler,
     ) {
+        // before the panel's new height, which counts the strip or doesn't
+        unsafe { squeek_suggestions_show(msg.strip_visible as u32) };
+
         if let Some(visibility) = msg.panel_visibility {
             panel::Manager::update(panel_manager, visibility);
         }
@@ -296,4 +301,6 @@ pub struct Commands {
     pub panel_visibility: Option<panel::Command>,
     pub dbus_visible_set: Option<bool>,
     pub layout_selection: Option<commands::SetLayout>,
+    /// squeekboard-omamobile: show the suggestion strip (panel.c)
+    pub strip_visible: bool,
 }
