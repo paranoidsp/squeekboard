@@ -864,6 +864,14 @@ impl Submission {
         }
     }
 
+    /// The finger has left its key. Chromium does not tell when its page has
+    /// emptied the field; asked now, it answers before the finger lifts, and
+    /// the first word gets its capital.
+    pub fn swipe_begins(&mut self) {
+        if self.waiting.is_some() || self.pending.is_held() { return; }
+        if let Some(im) = self.imservice.as_mut().filter(|im| im.is_active()) { let _ = im.commit(); }
+    }
+
     /// The word a path over the keys means goes into the text
     pub fn submit_swipe(&mut self, keys: &crate::swipe::Keys, path: &[(f32, f32)], shifted: bool, time: Timestamp) {
         self.last_time = time;

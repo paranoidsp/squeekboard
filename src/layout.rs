@@ -389,6 +389,7 @@ pub mod c {
                 swipe.drag((point.x as f32, point.y as f32));
                 if swipe.moving && !was {
                     let button = swipe.button.clone();
+                    submission.swipe_begins();
                     layout.state.active_buttons.remove(&button);
                     drawing::queue_redraw(ui_keyboard);
                 }
