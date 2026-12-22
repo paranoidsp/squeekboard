@@ -73,18 +73,8 @@ pub mod c {
     pub extern "C"
     fn submission_pick_suggestion(submission: Submission, index: u32) {
         let submission = submission.clone_ref();
-        let held = submission.borrow_mut().pick_suggestion(index as usize);
-        if held {
-            // a strip tap is not a key: no key release will flush the
-            // commit held behind the BackSpaces, so watch for it here
-            glib::timeout_add_local(std::time::Duration::from_millis(HELD_PICK_TICK_MS), move || {
-                let keep = match submission.try_borrow_mut() {
-                    Ok(mut s) => s.poll_held_pick(),
-                    Err(_) => true, // busy with a key: try at the next tick
-                };
-                if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
-            });
-        }
+        submission.borrow_mut().pick_suggestion(index as usize);
+        super::watch_held(&submission);
     }
 
     #[cfg(not(test))]
@@ -270,18 +260,23 @@ pub struct Submission {
     /// it ("tehthe " -> "teht").
     pending: PendingCommit,
     held_pick: Option<HeldPick>,
+    /// a watch_held() timer is running
+    watching: bool,
 }
 
 /// A commit that waits for the BackSpaces that precede it to be applied
 #[derive(Default, Debug, PartialEq)]
 pub struct PendingCommit(Option<CString>);
 
-/// How often a held strip pick looks at the app's text, and how many
-/// looks before it is sent anyway (apps that send no surrounding text, foot)
+/// How often a held commit looks at the app's text, and how many looks
+/// before it is sent anyway (apps that send no surrounding text, foot).
+/// Qt6 on the 7T applied a commit sent 46 ms after the BackSpaces before
+/// them (qt6-autocorrect-strays, 2026-12-22), so the cap is generous; the
+/// next key press still sends it at once.
 const HELD_PICK_TICK_MS: u64 = 10;
-const HELD_PICK_TICKS: u32 = 5;
+const HELD_PICK_TICKS: u32 = 25;
 
-/// A strip pick whose commit waits behind BackSpace key events
+/// A commit (a Space correction or a strip pick) that waits behind BackSpace key events
 struct HeldPick {
     /// the word the BackSpaces erase
     deleted: String,
@@ -291,15 +286,54 @@ struct HeldPick {
     ticks: u32,
 }
 
-/// Should a held strip pick go out now? Yes once the app has reported
-/// new text (a done after the hold) that no longer ends with the erased
-/// word, i.e. the BackSpaces landed; or after `max` ticks regardless.
-/// (osk-autocorrect-chromium-delete, 7T 2026-12-22: the pick waited for a
-/// key release that a strip tap never makes, so 'recieve' was erased and
-/// 'receive' never arrived.)
+/// Should a held commit go out now? Yes once the app has reported new
+/// text (a done after the hold) that ends with no part of the erased word,
+/// i.e. every BackSpace landed: a report ending in "ogd" for "ogdr" is
+/// either stale or half-erased; or after `max` ticks regardless.
+/// (osk-autocorrect-chromium-delete: a strip pick waited for a key release
+/// that a tap never makes; qt6-autocorrect-strays: Qt6 applied a Space
+/// correction's commit before its BackSpaces, 'ogdr ' -> 'ogdro'.)
 fn held_pick_due(before: Option<&str>, deleted: &str, new_report: bool, ticks: u32, max: u32) -> bool {
     if ticks >= max { return true; }
-    new_report && before.map(|b| !b.ends_with(deleted)).unwrap_or(false)
+    new_report && before.map(|b| !ends_with_part_of(b, deleted)).unwrap_or(false)
+}
+
+/// `text` ends with a non-empty prefix of `word` ("jumps ogd", "ogdr")
+fn ends_with_part_of(text: &str, word: &str) -> bool {
+    word.char_indices().skip(1).map(|(i, _)| &word[..i])
+        .chain(std::iter::once(word))
+        .any(|p| !p.is_empty() && text.ends_with(p))
+}
+
+/// Polls a held commit from the glib main loop until it goes out.
+/// Call after any entry that may have held one, once the borrow is released.
+pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
+    {
+        let mut s = match submission.try_borrow_mut() { Ok(s) => s, Err(_) => return };
+        if s.held_pick.is_none() || s.watching { return; }
+        s.watching = true;
+    }
+    let submission = submission.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(HELD_PICK_TICK_MS), move || {
+        let keep = match submission.try_borrow_mut() {
+            Ok(mut s) => {
+                let keep = s.poll_held_pick();
+                if !keep { s.watching = false; }
+                keep
+            },
+            Err(_) => true, // busy with a key: look at the next tick
+        };
+        if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
+}
+
+/// Starts watch_held() when dropped, i.e. after the RefMut declared after it
+pub struct WatchHeldOnDrop(pub std::rc::Rc<std::cell::RefCell<Submission>>);
+
+impl Drop for WatchHeldOnDrop {
+    fn drop(&mut self) {
+        watch_held(&self.0);
+    }
 }
 
 impl PendingCommit {
@@ -339,6 +373,7 @@ impl Submission {
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
             pending: PendingCommit::default(),
             held_pick: None,
+            watching: false,
         }
     }
 
@@ -403,8 +438,11 @@ impl Submission {
             }
         }
         if !(fresh || self.erase_keycode.is_none()) {
-            // BackSpaces went out as key events: the commit follows on the key's release
+            // BackSpaces went out as key events: the commit follows once the
+            // app shows them applied (watch_held), or with the next key
             self.pending.hold(text);
+            let serial = self.imservice.as_ref().map(|im| im.serial()).unwrap_or(0);
+            self.held_pick = Some(HeldPick { deleted: edit.deleted.clone(), serial, ticks: 0 });
             return true;
         }
         let im = match self.imservice.as_mut() {
@@ -425,6 +463,7 @@ impl Submission {
 
     /// Sends the commit a BackSpace-fallback edit held back
     fn flush_pending(&mut self) {
+        self.held_pick = None;
         let text = match self.pending.take() {
             Some(t) => t,
             None => return,
@@ -448,7 +487,7 @@ impl Submission {
     }
 
     /// A tap on the strip. True if its commit is held behind BackSpace
-    /// key events: the caller then polls poll_held_pick().
+    /// key events: the caller then runs watch_held().
     pub fn pick_suggestion(&mut self, index: usize) -> bool {
         self.flush_pending();
         self.held_pick = None;
@@ -460,14 +499,10 @@ impl Submission {
             Some(p) => p,
             None => return false,
         };
-        let serial = imservice.serial();
+        let _ = imservice;
         if let Some(edit) = ac.tracker.pick(&pick, &mut ac.engine) {
             let time = self.last_time;
-            let deleted = edit.deleted.clone();
             self.apply_edit(edit, time);
-            if self.pending.is_held() {
-                self.held_pick = Some(HeldPick { deleted, serial, ticks: 0 });
-            }
         }
         self.autocorrect_update_strip();
         self.held_pick.is_some()
@@ -600,7 +635,11 @@ impl Submission {
     }
     
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
-        self.flush_pending();
+        // a held commit with a known word waits for watch_held(), which the
+        // layout's release entry starts; anything else goes out now
+        if self.held_pick.is_none() {
+            self.flush_pending();
+        }
         let index = self.pressed.iter().position(|(id, _)| *id == key_id);
         if let Some(index) = index {
             let (_id, action) = self.pressed.remove(index);
@@ -768,6 +807,7 @@ mod pending_tests {
         assert!(!held_pick_due(Some("Weird recieve"), w, false, 1, HELD_PICK_TICKS), "no new report yet");
         assert!(!held_pick_due(Some("Weird recieve"), w, true, 1, HELD_PICK_TICKS), "the word is still there");
         assert!(!held_pick_due(Some("Weird rec"), w, false, 1, HELD_PICK_TICKS), "old report: wait for a done");
+        assert!(!held_pick_due(Some("Weird rec"), w, true, 1, HELD_PICK_TICKS), "half erased (or stale): wait");
         assert!(held_pick_due(Some("Weird "), w, true, 1, HELD_PICK_TICKS), "BackSpaces landed");
         assert!(held_pick_due(Some(""), w, true, 2, HELD_PICK_TICKS), "field emptied");
     }
@@ -778,7 +818,31 @@ mod pending_tests {
         assert!(!held_pick_due(None, "teh", true, HELD_PICK_TICKS - 1, HELD_PICK_TICKS));
         assert!(held_pick_due(None, "teh", false, HELD_PICK_TICKS, HELD_PICK_TICKS));
         assert!(held_pick_due(Some("x teh"), "teh", false, HELD_PICK_TICKS, HELD_PICK_TICKS));
-        assert_eq!(HELD_PICK_TICK_MS * HELD_PICK_TICKS as u64, 50, "about 50 ms in all");
+        assert_eq!(HELD_PICK_TICK_MS * HELD_PICK_TICKS as u64, 250, "a quarter second at most");
+    }
+
+    #[test]
+    fn held_space_correction_waits_for_every_backspace() {
+        // qt6-autocorrect-strays, 7T xhigh 2026-12-22: 'ogdr' + Space -> 'over ';
+        // Qt6's reports while the BackSpaces travel
+        let w = "ogdr";
+        for stale in ["jumps o", "jumps og", "jumps ogd", "jumps ogdr"] {
+            assert!(!held_pick_due(Some(stale), w, true, 1, HELD_PICK_TICKS), "{:?}", stale);
+        }
+        assert!(held_pick_due(Some("jumps "), w, true, 1, HELD_PICK_TICKS));
+        assert!(held_pick_due(Some(""), w, true, 1, HELD_PICK_TICKS), "word at the field start");
+        assert!(held_pick_due(Some("\""), w, true, 1, HELD_PICK_TICKS), "after opening punctuation");
+    }
+
+    #[test]
+    fn word_parts() {
+        assert!(ends_with_part_of("jumps og", "ogdr"));
+        assert!(ends_with_part_of("ogdr", "ogdr"));
+        assert!(!ends_with_part_of("jumps ", "ogdr"));
+        assert!(!ends_with_part_of("jumps d", "ogdr"), "a later letter alone is not a prefix");
+        assert!(ends_with_part_of("x caf", "café"));
+        assert!(ends_with_part_of("x café", "café"));
+        assert!(!ends_with_part_of("", "a"));
     }
 
     #[test]

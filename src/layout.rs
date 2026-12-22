@@ -225,8 +225,10 @@ pub mod c {
         ) {
             let time = Timestamp(time);
             let layout = unsafe { &mut *layout };
-            let submission = submission.clone_ref();
-            let mut submission = submission.borrow_mut();
+            let submission_rc = submission.clone_ref();
+            // after the borrow ends: watch a commit held behind BackSpaces
+            let _watch = crate::submission::WatchHeldOnDrop(submission_rc.clone());
+            let mut submission = submission_rc.borrow_mut();
             let app_state = app_state.clone_owned();
             let popover_state = popover.clone_owned();
             
@@ -261,8 +263,10 @@ pub mod c {
             time: u32,
         ) {
             let layout = unsafe { &mut *layout };
-            let submission = submission.clone_ref();
-            let mut submission = submission.borrow_mut();
+            let submission_rc = submission.clone_ref();
+            // after the borrow ends: watch a commit held behind BackSpaces
+            let _watch = crate::submission::WatchHeldOnDrop(submission_rc.clone());
+            let mut submission = submission_rc.borrow_mut();
             // The list must be copied,
             // because it will be mutated in the loop
             let pressed_buttons = layout.state.active_buttons.clone();
@@ -289,8 +293,10 @@ pub mod c {
             ui_keyboard: EekGtkKeyboard,
         ) {
             let layout = unsafe { &mut *layout };
-            let submission = submission.clone_ref();
-            let mut submission = submission.borrow_mut();
+            let submission_rc = submission.clone_ref();
+            // after the borrow ends: watch a commit held behind BackSpaces
+            let _watch = crate::submission::WatchHeldOnDrop(submission_rc.clone());
+            let mut submission = submission_rc.borrow_mut();
             let point = widget_to_layout.forward(
                 Point { x: x_widget, y: y_widget }
             );
@@ -334,8 +340,10 @@ pub mod c {
         ) {
             let time = Timestamp(time);
             let layout = unsafe { &mut *layout };
-            let submission = submission.clone_ref();
-            let mut submission = submission.borrow_mut();
+            let submission_rc = submission.clone_ref();
+            // after the borrow ends: watch a commit held behind BackSpaces
+            let _watch = crate::submission::WatchHeldOnDrop(submission_rc.clone());
+            let mut submission = submission_rc.borrow_mut();
             // We only need to query state here, not update.
             // A copy is enough.
             let popover_state = popover.clone_owned();
