@@ -73,8 +73,18 @@ pub mod c {
     pub extern "C"
     fn submission_pick_suggestion(submission: Submission, index: u32) {
         let submission = submission.clone_ref();
-        let mut submission = submission.borrow_mut();
-        submission.pick_suggestion(index as usize);
+        let held = submission.borrow_mut().pick_suggestion(index as usize);
+        if held {
+            // a strip tap is not a key: no key release will flush the
+            // commit held behind the BackSpaces, so watch for it here
+            glib::timeout_add_local(std::time::Duration::from_millis(HELD_PICK_TICK_MS), move || {
+                let keep = match submission.try_borrow_mut() {
+                    Ok(mut s) => s.poll_held_pick(),
+                    Err(_) => true, // busy with a key: try at the next tick
+                };
+                if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            });
+        }
     }
 
     #[cfg(not(test))]
@@ -259,11 +269,38 @@ pub struct Submission {
     /// on separate paths (Qt6) applied the commit first and then deleted
     /// it ("tehthe " -> "teht").
     pending: PendingCommit,
+    held_pick: Option<HeldPick>,
 }
 
 /// A commit that waits for the BackSpaces that precede it to be applied
 #[derive(Default, Debug, PartialEq)]
 pub struct PendingCommit(Option<CString>);
+
+/// How often a held strip pick looks at the app's text, and how many
+/// looks before it is sent anyway (apps that send no surrounding text, foot)
+const HELD_PICK_TICK_MS: u64 = 10;
+const HELD_PICK_TICKS: u32 = 5;
+
+/// A strip pick whose commit waits behind BackSpace key events
+struct HeldPick {
+    /// the word the BackSpaces erase
+    deleted: String,
+    /// the input-method serial when the commit was held
+    serial: u32,
+    /// timer ticks waited so far
+    ticks: u32,
+}
+
+/// Should a held strip pick go out now? Yes once the app has reported
+/// new text (a done after the hold) that no longer ends with the erased
+/// word, i.e. the BackSpaces landed; or after `max` ticks regardless.
+/// (osk-autocorrect-chromium-delete, 7T 2026-12-22: the pick waited for a
+/// key release that a strip tap never makes, so 'recieve' was erased and
+/// 'receive' never arrived.)
+fn held_pick_due(before: Option<&str>, deleted: &str, new_report: bool, ticks: u32, max: u32) -> bool {
+    if ticks >= max { return true; }
+    new_report && before.map(|b| !b.ends_with(deleted)).unwrap_or(false)
+}
 
 impl PendingCommit {
     /// Holds `text`; if one is already held (two edits in one tap) the
@@ -275,6 +312,10 @@ impl PendingCommit {
 
     fn take(&mut self) -> Option<CString> {
         self.0.take()
+    }
+
+    fn is_held(&self) -> bool {
+        self.0.is_some()
     }
 }
 
@@ -297,6 +338,7 @@ impl Submission {
             last_time: Timestamp(0),
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
             pending: PendingCommit::default(),
+            held_pick: None,
         }
     }
 
@@ -405,22 +447,60 @@ impl Submission {
         }
     }
 
-    pub fn pick_suggestion(&mut self, index: usize) {
+    /// A tap on the strip. True if its commit is held behind BackSpace
+    /// key events: the caller then polls poll_held_pick().
+    pub fn pick_suggestion(&mut self, index: usize) -> bool {
         self.flush_pending();
+        self.held_pick = None;
         let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
-            _ => return,
+            _ => return false,
         };
         let pick = match ac.strip.get(index).cloned().flatten() {
             Some(p) => p,
-            None => return,
+            None => return false,
         };
-        let _ = imservice;
+        let serial = imservice.serial();
         if let Some(edit) = ac.tracker.pick(&pick, &mut ac.engine) {
             let time = self.last_time;
+            let deleted = edit.deleted.clone();
             self.apply_edit(edit, time);
+            if self.pending.is_held() {
+                self.held_pick = Some(HeldPick { deleted, serial, ticks: 0 });
+            }
         }
         self.autocorrect_update_strip();
+        self.held_pick.is_some()
+    }
+
+    /// One look at a held strip pick. False when there is nothing left to watch.
+    pub fn poll_held_pick(&mut self) -> bool {
+        let hp = match &mut self.held_pick {
+            Some(h) => h,
+            None => return false,
+        };
+        if !self.pending.is_held() {
+            // a key press or release sent it already
+            self.held_pick = None;
+            return false;
+        }
+        hp.ticks += 1;
+        let (before, serial) = match &self.imservice {
+            Some(im) if im.is_active() => (im.text_before_cursor(), im.serial()),
+            _ => {
+                // the field went away: the commit has nowhere to go
+                self.pending.take();
+                self.held_pick = None;
+                return false;
+            },
+        };
+        if !held_pick_due(before.as_deref(), &hp.deleted, serial != hp.serial, hp.ticks, HELD_PICK_TICKS) {
+            return true;
+        }
+        self.held_pick = None;
+        self.flush_pending();
+        self.autocorrect_update_strip();
+        false
     }
 
     /// Sends a submit text event if possible;
@@ -679,5 +759,35 @@ mod pending_tests {
         // nothing is sent while held: take() is what the key's release calls
         assert_eq!(p.take(), Some(CString::new("the ").unwrap()));
         assert_eq!(p.take(), None, "a held commit goes out once");
+    }
+
+    #[test]
+    fn held_strip_pick_goes_out_once_the_word_is_gone() {
+        // Chromium: 'Weird recieve', strip tap 'receive': 7 BackSpaces as keys, the commit held
+        let w = "recieve";
+        assert!(!held_pick_due(Some("Weird recieve"), w, false, 1, HELD_PICK_TICKS), "no new report yet");
+        assert!(!held_pick_due(Some("Weird recieve"), w, true, 1, HELD_PICK_TICKS), "the word is still there");
+        assert!(!held_pick_due(Some("Weird rec"), w, false, 1, HELD_PICK_TICKS), "old report: wait for a done");
+        assert!(held_pick_due(Some("Weird "), w, true, 1, HELD_PICK_TICKS), "BackSpaces landed");
+        assert!(held_pick_due(Some(""), w, true, 2, HELD_PICK_TICKS), "field emptied");
+    }
+
+    #[test]
+    fn held_strip_pick_goes_out_after_the_timeout() {
+        // foot sends no surrounding text, a slow app may not report in time
+        assert!(!held_pick_due(None, "teh", true, HELD_PICK_TICKS - 1, HELD_PICK_TICKS));
+        assert!(held_pick_due(None, "teh", false, HELD_PICK_TICKS, HELD_PICK_TICKS));
+        assert!(held_pick_due(Some("x teh"), "teh", false, HELD_PICK_TICKS, HELD_PICK_TICKS));
+        assert_eq!(HELD_PICK_TICK_MS * HELD_PICK_TICKS as u64, 50, "about 50 ms in all");
+    }
+
+    #[test]
+    fn pending_reports_whether_it_holds() {
+        let mut p = PendingCommit::default();
+        assert!(!p.is_held());
+        p.hold(CString::new("receive ").unwrap());
+        assert!(p.is_held());
+        p.take();
+        assert!(!p.is_held());
     }
 }
