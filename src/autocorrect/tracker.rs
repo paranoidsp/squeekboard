@@ -652,7 +652,7 @@ mod tests {
         assert_eq!(sentence_start("Hi, ", true, true), Some(false));
         assert_eq!(sentence_start("Hi there", true, true), Some(false));
         assert_eq!(sentence_start("one\n", true, true), Some(true));
-        assert_eq!(sentence_start("e.g. ", true, true), Some(true)); // known limit: abbreviations
+        assert_eq!(sentence_start("e.g. ", true, true), Some(false));
     }
 
     #[test]
