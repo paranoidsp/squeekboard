@@ -289,6 +289,8 @@ pub mod c {
                     button,
                 );
             }
+            // a key held since before the layout changed is not in this list
+            submission.forget_held_keys();
         }
 
         #[no_mangle]

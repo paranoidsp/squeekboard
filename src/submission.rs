@@ -1194,7 +1194,7 @@ impl Submission {
 
     /// The keys that were down are gone with their layout: nobody will tell
     /// when the finger lifts
-    fn forget_held_keys(&mut self) { self.erasing = None; }
+    pub fn forget_held_keys(&mut self) { self.erasing = None; }
 
     fn erases_words(&self) -> bool {
         use imservice::{ContentHint, ContentPurpose::{Alpha, Email, Name, Normal, Url}};
