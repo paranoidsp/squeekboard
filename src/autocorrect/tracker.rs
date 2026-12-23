@@ -31,6 +31,11 @@ struct LastCorrection {
     learn: bool,
 }
 
+fn first_upper(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// Separators that trigger autocorrect
 fn is_trigger(text: &str) -> bool {
     matches!(text, " " | "." | "," | "!" | "?" | ";" | ":")
