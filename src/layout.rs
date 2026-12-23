@@ -342,7 +342,12 @@ pub mod c {
 
             let tap = layout.tap_at(&point);
             let start = (point.x as f32, point.y as f32);
-            let index = layout.find_index_by_position(point);
+            let index = layout.find_index_by_position(point.clone());
+            // between two letters: the one the word goes on with
+            let (index, tap) = match index.and_then(|i| layout.aimed(&point, i, || submission.next_letters())) {
+                Some((i, tap)) => (Some(i), Some(tap)),
+                None => (index, tap),
+            };
 
             if let Some((row, position_in_row)) = index {
                 let button = ButtonPosition {
@@ -1053,6 +1058,26 @@ impl Layout {
             }
         });
         crate::swipe::Keys::new(letters)
+    }
+
+    /// The letter key that a tap on the key `hit` was meant for, and where the
+    /// tap is from its centre. None: the key that was hit.
+    fn aimed(&self, point: &c::Point, hit: (usize, usize), next: impl FnOnce() -> Option<crate::autocorrect::aim::Next>) -> Option<((usize, usize), (f32, f32))> {
+        use crate::autocorrect::aim::{aim, AimWeights, Near};
+        let mut near = Vec::new();
+        self.foreach_visible_button(|offset, button, index| {
+            let dx = ((point.x - offset.x - button.size.width / 2.0) / button.size.width) as f32;
+            let dy = ((point.y - offset.y - button.size.height / 2.0) / button.size.height) as f32;
+            if dx.abs() < 1.0 && dy.abs() < 1.0 {
+                if let Some(letter) = key_letter(button) { near.push((index, Near { letter, dx, dy })); }
+            }
+        });
+        let at = near.iter().find(|n| n.0 == hit)?.1;
+        let w = AimWeights::default();
+        if at.dx.abs() <= w.core && at.dy.abs() <= w.core { return None; }
+        let others: Vec<Near> = near.iter().filter(|n| n.0 != hit).map(|n| n.1).collect();
+        let to = aim(at, &others, &next()?, &w);
+        near.iter().find(|n| n.1 == to && n.0 != hit).map(|n| (n.0, (to.dx, to.dy)))
     }
 
     fn find_index_by_position(&self, point: c::Point) -> Option<(usize, usize)> {

@@ -15,9 +15,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use super::aim;
 use super::contractions;
 use super::habits::Habits;
-use super::pairs::{After, Pairs, START};
+use super::pairs::{After, Pairs, PRIOR, START};
 
 /// Spell checker interface, so tests can run without hunspell.
 pub trait Speller {
@@ -96,6 +97,16 @@ impl Lexicon {
         self.by_lower.get(lower).map(|i| &self.entries[*i])
     }
 
+    /// How often each letter follows `prefix` (lowercase), as counts
+    fn letters_after(&self, prefix: &str) -> aim::Next {
+        let mut n = [0.0; 26];
+        let start = self.sorted.partition_point(|i| self.entries[*i].lower.as_str() < prefix);
+        for e in self.sorted[start..].iter().map(|i| &self.entries[*i]).take_while(|e| e.lower.starts_with(prefix)) {
+            if let Some(i) = letter_index(&e.lower, prefix) { n[i] += e.freq as f32; }
+        }
+        n
+    }
+
     fn freq_bonus(&self, freq: u32) -> f32 {
         (freq as f32).ln().max(0.0) / self.log_max
     }
@@ -113,6 +124,12 @@ impl Lexicon {
         found.truncate(limit);
         found.into_iter().map(|f| f.1).collect()
     }
+}
+
+/// The letter of `word` after `prefix`, 0 for a. "don't" goes on with a "t"
+/// after "don": the apostrophe is on no letter key.
+fn letter_index(word: &str, prefix: &str) -> Option<usize> {
+    word.strip_prefix(prefix)?.bytes().find(|b| *b != b'\'').filter(u8::is_ascii_lowercase).map(|b| (b - b'a') as usize)
 }
 
 // ---- keyboard geometry ----
@@ -329,6 +346,9 @@ impl Default for ContextWeights {
     fn default() -> ContextWeights { ContextWeights { rank: 0.12, sure: 0.02 } }
 }
 
+/// One of the owner's own words, next to all others that begin the same
+const OWN_SHARE: f32 = 0.3;
+
 const GAIN_MIN: f32 = -3.0;
 const GAIN_MAX: f32 = 6.0;
 
@@ -478,6 +498,8 @@ pub struct Engine {
     /// ... in what the owner writes
     pub habits: Habits,
     after_cache: RefCell<Option<(String, Option<Rc<After>>)>>,
+    /// How often words begin with each letter
+    first_letters: std::cell::OnceCell<aim::Next>,
     pub weights: ContextWeights,
     /// The last word looked up with its taps
     last_search: RefCell<Option<(String, Vec<Option<Tap>>, Vec<(String, f32, f32)>)>>,
@@ -506,7 +528,7 @@ impl Engine {
         lex.add_british();
         Engine { lex, speller, personal, fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
-                 pairs: Pairs::default(), habits: Habits::default(), after_cache: RefCell::new(None), weights: ContextWeights::default() }
+                 pairs: Pairs::default(), habits: Habits::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: ContextWeights::default() }
     }
 
     /// The word is fine as typed
@@ -699,6 +721,27 @@ impl Engine {
         }
     }
 
+    /// How likely each letter is to go on with `word` ("" at its start),
+    /// after the word `prev`. None if no word goes on like this.
+    pub fn next_letters(&self, word: &str, prev: Option<&str>) -> Option<aim::Next> {
+        let prefix = word.to_lowercase();
+        let mut n = if prefix.is_empty() { *self.first_letters.get_or_init(|| self.lex.letters_after("")) } else { self.lex.letters_after(&prefix) };
+        for c in n.iter_mut() { *c *= PRIOR / self.lex.sum; }
+        if let Some(a) = prev.and_then(|p| self.after_word(p)) {
+            for (w, c) in &a.words {
+                if let Some(i) = letter_index(w, &prefix) { n[i] += *c as f32; }
+            }
+        }
+        // the owner's own words count as much as a common way to go on
+        if !prefix.is_empty() {
+            let own = n.iter().sum::<f32>().max(1e-3) * OWN_SHARE;
+            for w in &self.personal.words {
+                if let Some(i) = letter_index(w, &prefix) { n[i] += own; }
+            }
+        }
+        aim::shares(n)
+    }
+
     fn completions(&self, word: &str, ctx: &Context, limit: usize) -> Vec<String> {
         let lower = word.to_lowercase();
         self.lex.completions(&lower, self.after(ctx).as_deref(), limit + 1).into_iter()
@@ -781,6 +824,22 @@ pub mod tests {
         }
         // a real typo next to them is still corrected
         assert_eq!(e.correction("okau", &Context::bare("okau")), Some("okay".to_string()));
+    }
+
+    #[test]
+    fn letters_that_come_next() {
+        let mut e = Engine::new(Lexicon::parse("the 900\nthey 80\nthree 15\ndon't 50\nword 5\n"), None, Personal::load(None));
+        let at = |n: &aim::Next, c: char| n[c as usize - 'a' as usize];
+        let n = e.next_letters("Th", None).unwrap();
+        assert!(at(&n, 'e') > 0.85 && at(&n, 'r') < 0.05 && at(&n, 'q') > 0.0, "{:?}", n);
+        assert!((n.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+        assert!(at(&e.next_letters("don", None).unwrap(), 't') > 0.85, "past the apostrophe");
+        assert!(at(&e.next_letters("", None).unwrap(), 't') > 0.5);
+        assert!(e.next_letters("xq", None).is_none());
+        e.pairs = Pairs::parse("my 400 word 390\n".into());
+        assert!(at(&e.next_letters("", Some("my")).unwrap(), 'w') > 0.5, "what follows the word before");
+        e.personal.words.insert("thranduil".into());
+        assert!(at(&e.next_letters("th", None).unwrap(), 'r') > 0.15, "the owner's own word");
     }
 
     #[test]

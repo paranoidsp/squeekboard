@@ -241,6 +241,8 @@ pub struct Tracker {
     pub two_spaces_stop: bool,
     /// When the last space was typed, if nothing came after it
     space_ms: Option<u32>,
+    /// A letter of this word was taken back
+    retyped: bool,
 }
 
 /// Two spaces further apart than this are two spaces
@@ -416,6 +418,7 @@ impl Tracker {
 
     /// Another field: forget what was declined in the last one too
     pub fn new_field(&mut self) {
+        self.retyped = false;
         self.reset();
         self.corrected = None;
         self.declined.clear();
@@ -564,8 +567,17 @@ impl Tracker {
         super::pairs::previous(&self.sent.text)
     }
 
+    /// The word a letter would go on with, and the one before it, to tell which
+    /// key a tap was meant for. None in an address or the like, and in a word
+    /// with a letter taken back: there the owner means what the taps say.
+    pub fn going_on(&self) -> Option<(&str, Option<String>)> {
+        if self.retyped || self.token != self.word { return None; }
+        Some((&self.word, self.previous()))
+    }
+
     /// The app is about to get `text`. Returns an edit to send instead.
     pub fn on_text(&mut self, text: &str, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Option<Edit> {
+        if !text.chars().all(is_word_char) { self.retyped = false; }
         let ends = !text.chars().all(is_word_char) && !self.word.is_empty() && self.token == self.word;
         let (typed, prev) = if ends { (self.word.clone(), self.previous()) } else { Default::default() };
         let edit = match self.full_stop(text) {
@@ -752,6 +764,7 @@ impl Tracker {
     /// Backspace. Right after a correction it reverts it (and the engine
     /// learns the original); otherwise None and the key goes out as usual.
     pub fn on_erase(&mut self, engine: &mut Engine) -> Option<Edit> {
+        self.retyped = true;
         self.space_ms = None;
         self.last_word = None;
         self.auto_space = None;
@@ -801,6 +814,7 @@ impl Tracker {
 
     /// Backspace with autocorrect off: just follow it
     pub fn on_erase_plain(&mut self) {
+        self.retyped = true;
         self.space_ms = None;
         self.last_word = None;
         self.note_erase();
@@ -1798,6 +1812,19 @@ mod tests {
         for c in "hunter".chars() { t.private_key(); let _ = t.on_text(&c.to_string(), &engine(), false, None); }
         key(&mut t, "x hello you ");
         assert!(t.take_written().iter().all(|(p, w)| !w.contains("hunter") && p.as_deref() != Some("hunterx")));
+    }
+
+    #[test]
+    fn where_a_letter_would_go_on() {
+        let (mut t, mut e) = (Tracker::new(), engine());
+        type_str(&mut t, &e, "the he");
+        assert_eq!(t.going_on().map(|g| (g.0.to_string(), g.1)), Some(("he".into(), Some("the".into()))));
+        t.on_erase(&mut e);
+        assert!(t.going_on().is_none(), "taken back: the taps are meant");
+        type_str(&mut t, &e, "e ");
+        assert!(t.going_on().is_some(), "the next word is a new one");
+        type_str(&mut t, &e, "x.he");
+        assert!(t.going_on().is_none(), "an address");
     }
 
     #[test]

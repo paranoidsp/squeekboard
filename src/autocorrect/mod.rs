@@ -4,6 +4,7 @@
  * decisions into input-method requests; the strip is drawn in panel.c.
  */
 
+pub mod aim;
 pub mod contractions;
 pub mod engine;
 pub mod habits;

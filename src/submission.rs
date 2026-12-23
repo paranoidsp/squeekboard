@@ -722,6 +722,15 @@ impl Submission {
         }
     }
 
+    /// How likely each letter is to come next, where a tap between two keys
+    /// may go to the likelier one: in ordinary text with autocorrect on
+    pub fn next_letters(&self) -> Option<autocorrect::aim::Next> {
+        let (ac, im) = match (&self.autocorrect, &self.imservice) { (Some(ac), Some(im)) => (ac, im), _ => return None };
+        if !self.modifiers_active.is_empty() || !ac.setting("likely-keys") || !ac.wanted(im).0 { return None; }
+        let (word, prev) = ac.tracker.going_on()?;
+        ac.engine.next_letters(word, prev.as_deref())
+    }
+
     /// The next press landed here on its key, from the centre, in key widths
     /// and row heights
     pub fn note_tap(&mut self, tap: Option<autocorrect::engine::Tap>) { self.tap = tap; }

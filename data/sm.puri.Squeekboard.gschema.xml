@@ -99,6 +99,15 @@
         or symbol in its corner. Not while swipe typing is on.
       </description>
     </key>
+    <key name='likely-keys' type='b'>
+      <default>true</default>
+      <summary>Likely letters are easier to hit</summary>
+      <description>
+        squeekboard-omamobile: a tap between two letters types the one the
+        word goes on with. The middle of a key is always that key. Only where
+        autocorrect is on.
+      </description>
+    </key>
     <key name='next-word' type='b'>
       <default>true</default>
       <summary>Suggest the next word</summary>
