@@ -108,6 +108,14 @@
         autocorrect is on.
       </description>
     </key>
+    <key name='number-row' type='b'>
+      <default>false</default>
+      <summary>Row of digits above the letters</summary>
+      <description>
+        squeekboard-omamobile: with the phone upright. The keyboard gets
+        taller by the row. Applies when the keyboard opens next.
+      </description>
+    </key>
     <key name='next-word' type='b'>
       <default>true</default>
       <summary>Suggest the next word</summary>

@@ -858,6 +858,11 @@ fn is_space(button: &Button) -> bool {
     matches!(&button.action, Action::Submit { text: Some(t), .. } if t.as_bytes() == b" ")
 }
 
+/// How tall the row of digits is, of a letter row
+pub const NUMBER_ROW_HEIGHT: f64 = 0.65;
+/// ... and what it adds to a keyboard of four rows
+pub const NUMBER_ROW_GROWTH: f64 = 1.0 + NUMBER_ROW_HEIGHT / 4.0;
+
 /// The letter a key types, if it types one
 fn key_letter(button: &Button) -> Option<char> {
     match &button.action {
