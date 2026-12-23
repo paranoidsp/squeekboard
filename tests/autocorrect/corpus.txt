@@ -160,7 +160,7 @@ foo.i -> =
 x-i -> =
 I -> =
 
-# left alone unless sure (KV 2026-12-22: "Keyboard mistakes with auto-correct were a problem still")
+# left alone unless sure
 behaviour -> =
 travelling -> =
 organise -> =

@@ -6,7 +6,9 @@
 
 pub mod contractions;
 pub mod engine;
+pub mod habits;
 pub mod hunspell;
+pub mod pairs;
 pub mod tracker;
 
 use std::path::PathBuf;
@@ -16,11 +18,13 @@ use self::engine::{Engine, Lexicon, Personal, Speller};
 /// Data directory for the word lists
 const WORDS_DIRS: &[&str] = &["/usr/share/squeekboard/words"];
 
-pub fn personal_path() -> Option<PathBuf> {
+pub fn personal_path() -> Option<PathBuf> { data_file("personal-words.txt") }
+
+fn data_file(name: &str) -> Option<PathBuf> {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .map(|d| d.join("squeekboard/personal-words.txt"))
+        .map(|d| d.join("squeekboard").join(name))
 }
 
 fn read_lexicon(lang: &str) -> Option<String> {
@@ -72,7 +76,15 @@ pub fn load_engine() -> Option<Engine> {
     if speller.is_none() {
         eprintln!("squeekboard: autocorrect: no hunspell en_US dictionary, using the word list only");
     }
-    Some(Engine::new(lex, speller, Personal::load(personal_path())))
+    let mut e = Engine::new(lex, speller, Personal::load(personal_path()));
+    e.pairs = load_pairs();
+    e.habits = habits::Habits::load(data_file("habits.txt"));
+    Some(e)
+}
+
+/// Which words follow which; empty if the file is missing
+fn load_pairs() -> pairs::Pairs {
+    pairs::Pairs::parse(read_lexicon("pairs").unwrap_or_default())
 }
 
 /// The word right before the cursor, and the token (since whitespace) holding it.
@@ -118,7 +130,9 @@ mod tests {
         }
         let lex = Lexicon::parse(&read_lexicon("en")?);
         let sp = hunspell::Hunspell::find("en_US")?;
-        Some(Engine::new(lex, Some(Box::new(sp)), Personal::load(None)))
+        let mut e = Engine::new(lex, Some(Box::new(sp)), Personal::load(None));
+        e.pairs = load_pairs();
+        Some(e)
     }
 
     fn fix(e: &Engine, text: &str) -> Option<String> {
@@ -127,7 +141,7 @@ mod tests {
             None => ("", text),
         };
         let (word, token) = split_tail(tail);
-        e.correction(word, &Context { token, before: Some(before), taps: &[], own_capital: false })
+        e.correction(word, &Context { token, before: Some(before), taps: &[], own_capital: false, prev: pairs::previous(before) })
     }
 
     #[test]

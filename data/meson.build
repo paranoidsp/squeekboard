@@ -35,6 +35,7 @@ install_data(
 # squeekboard-omamobile: the autocorrect word list (tools/gen-lexicon.py)
 install_data(
   'words/en.txt',
+  'words/pairs.txt',
   install_dir: get_option('datadir') / 'squeekboard' / 'words'
 )
 

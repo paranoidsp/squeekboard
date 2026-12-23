@@ -187,12 +187,14 @@ impl AutoCorrect {
 
     /// Capitalise a standalone "i" in this text field (its own switch, like
     /// the other capitals: works with autocorrect off)
-    fn i_wanted(&self, imservice: &IMService) -> bool {
+    fn i_wanted(&self, imservice: &IMService) -> bool { self.prose_field(imservice) && self.setting("capitalize-i") }
+
+    /// A field for sentences
+    fn prose_field(&self, imservice: &IMService) -> bool {
         use imservice::{ContentHint, ContentPurpose};
         imservice.is_active()
             && !imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
             && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha)
-            && self.setting("capitalize-i")
     }
 
     /// A text of ours went out
@@ -212,6 +214,12 @@ impl AutoCorrect {
     fn sync(&mut self, imservice: &IMService, now: Option<Timestamp>) {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
+            self.engine.habits.save();
+            // a switch in Settings that acts as a button
+            if let Some(s) = self.settings.as_ref().filter(|s| gio::prelude::SettingsExt::boolean(*s, "forget-learned")) {
+                self.engine.forget();
+                let _ = gio::prelude::SettingsExt::set_boolean(s, "forget-learned", false);
+            }
             self.tracker.new_field();
             self.our_serial = None;
             self.unreported = 0;
@@ -240,10 +248,11 @@ impl AutoCorrect {
             Some(im) => {
                 let (ac, sugg) = self.wanted(im);
                 if sugg {
+                    self.tracker.next_words = self.prose_field(im) && self.setting("next-word");
                     let before = im.text_before_cursor();
                     let strip = self.tracker.strip(&self.engine, ac, before.as_deref());
                     match parked {
-                        Some(p) if strip == [None, None, None] =>
+                        Some(p) if strip.iter().flatten().all(|p| matches!(p, Pick::Next(_))) =>
                             [p.commit.to_str().ok().map(|t| Pick::Rescue(t.to_string())), None, None],
                         _ => strip,
                     }
@@ -284,6 +293,8 @@ pub struct Submission {
     imservice: Option<Box<IMService>>,
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
+    /// A BackSpace that is held down
+    erasing: Option<Erasing>,
     pressed: Vec<(KeyStateId, SubmittedAction)>,
     keymap_fds: Vec<vkeyboard::c::KeyMap>,
     keymap_idx: Option<usize>,
@@ -531,12 +542,56 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     });
 }
 
+/// A held BackSpace takes letters first (the app repeats the key), then words
+struct Erasing {
+    key: KeyStateId,
+    since: std::time::Instant,
+    /// When the last word went, once words go
+    word: Option<std::time::Instant>,
+    watched: bool,
+}
+
+const ERASE_WORDS_AFTER_MS: u128 = 1600;
+const ERASE_WORD_EVERY_MS: u128 = 220;
+
+#[derive(Debug, PartialEq)]
+enum EraseStep { Wait, Word, Stop }
+
+/// `before`: the app's text before the cursor. Words go only while it tells.
+fn erase_step(held_ms: u128, since_word_ms: Option<u128>, before: Option<&str>) -> EraseStep {
+    match (since_word_ms, before) {
+        (None, _) if held_ms < ERASE_WORDS_AFTER_MS => EraseStep::Wait,
+        // a terminal or a silent app: it goes on taking letters
+        (None, None) => EraseStep::Stop,
+        (Some(ms), _) if ms < ERASE_WORD_EVERY_MS => EraseStep::Wait,
+        (_, Some(t)) if !t.is_empty() => EraseStep::Word,
+        // nothing before the cursor, or not told yet
+        _ => EraseStep::Wait,
+    }
+}
+
+fn watch_erase(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
+    match submission.try_borrow_mut() {
+        Ok(mut s) => match s.erasing.as_mut() {
+            Some(e) if !e.watched => e.watched = true,
+            _ => return,
+        },
+        Err(_) => return,
+    }
+    let submission = submission.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+        let keep = submission.try_borrow_mut().map(|mut s| s.poll_erase()).unwrap_or(true);
+        if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
+}
+
 /// Starts watch_held() when dropped, i.e. after the RefMut declared after it
 pub struct WatchHeldOnDrop(pub std::rc::Rc<std::cell::RefCell<Submission>>);
 
 impl Drop for WatchHeldOnDrop {
     fn drop(&mut self) {
         watch_held(&self.0);
+        watch_erase(&self.0);
     }
 }
 
@@ -568,6 +623,7 @@ impl Submission {
         Submission {
             imservice,
             modifiers_active: Vec::new(),
+            erasing: None,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
             keymap_fds: Vec::new(),
@@ -599,9 +655,10 @@ impl Submission {
         };
         let (cap_first, cap_after) = ac.caps_wanted(imservice);
         ac.tracker.set_caps(cap_first, cap_after);
+        ac.tracker.two_spaces_stop = ac.prose_field(imservice) && ac.setting("double-space-stop");
         ac.sync(imservice, Some(time));
         let (want_ac, want_strip) = ac.wanted(imservice);
-        if !want_ac && !want_strip { ac.tracker.forget_space(); }      // a private field: every key is meant
+        if !want_ac && !want_strip { ac.tracker.private_key(); }      // a private field: every key is meant
         let want_i = ac.i_wanted(imservice);
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
@@ -621,6 +678,8 @@ impl Submission {
             SubmitData::Keycodes => { ac.tracker.reset(); None },
         };
         for w in ac.tracker.take_learned() { ac.engine.personal.add(&w); }
+        let learn = want_ac && ac.setting("learn-words");
+        for (prev, w) in ac.tracker.take_written() { if learn { ac.engine.learn(prev.as_deref(), &w); } }
         match edit {
             Some(edit) => {
                 let (erase, typed) = match data { SubmitData::Text(t) => (false, t.to_str().unwrap_or("").to_string()), SubmitData::Erase => (true, String::new()), _ => (false, String::new()) };
@@ -883,6 +942,32 @@ impl Submission {
         }
     }
 
+    /// Does sliding on the space bar move the cursor? In every field: only
+    /// arrow keys go out. Never with a modifier held.
+    pub fn space_slides(&self) -> bool {
+        self.modifiers_active.is_empty() && self.autocorrect.as_ref().map(|ac| ac.setting("space-moves-cursor")).unwrap_or(false)
+    }
+
+    /// `steps` letters to the right, or to the left
+    pub fn move_cursor(&mut self, steps: i32, time: Timestamp) {
+        if steps == 0 { return; }
+        self.last_time = time;
+        self.last_key = std::time::Instant::now();
+        // whatever was still on its way belongs where the cursor was
+        self.flush_waiting();
+        self.flush_pending();
+        self.deliver_parked();
+        self.note_sent();
+        if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+        let key = crate::keyboard::arrow(steps > 0);
+        self.select_keymap(key.keymap_idx, time);
+        for _ in 0..steps.abs() {
+            self.virtual_keyboard.switch(key.code, PressType::Pressed, time);
+            self.virtual_keyboard.switch(key.code, PressType::Released, time);
+        }
+        self.autocorrect_update_strip();
+    }
+
     /// A tap on the strip. True if its commit is held behind BackSpace
     /// key events: the caller then runs watch_held().
     pub fn pick_suggestion(&mut self, index: usize) -> bool {
@@ -990,6 +1075,9 @@ impl Submission {
         time: Timestamp,
     ) {
         let mods_are_on = !self.modifiers_active.is_empty();
+        let erase = matches!(data, SubmitData::Erase);
+        // another key while BackSpace is down ends the erasing
+        self.erasing = None;
         self.last_time = time;
         self.last_key = std::time::Instant::now();
         if !mods_are_on && self.join_key(&data, time) {
@@ -1080,11 +1168,60 @@ impl Submission {
             },
         };
         
+        let letters = matches!(submit_action, SubmittedAction::VirtualKeyboard(_));
+        self.erasing = if erase && letters && !mods_are_on && self.erases_words() {
+            Some(Erasing { key: key_id.clone(), since: std::time::Instant::now(), word: None, watched: false })
+        } else { None };
         self.pressed.push((key_id, submit_action));
         self.autocorrect_update_strip();
     }
+
+    fn erases_words(&self) -> bool {
+        use imservice::{ContentHint, ContentPurpose::{Alpha, Email, Name, Normal, Url}};
+        match (&self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => im.is_active() && ac.setting("backspace-words")
+                && !im.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
+                && matches!(im.purpose(), Normal | Alpha | Email | Name | Url),
+            _ => false,
+        }
+    }
+
+    /// False once there is nothing more to watch
+    fn poll_erase(&mut self) -> bool {
+        let time = self.now();
+        let (key, held, since_word) = match &self.erasing {
+            Some(e) => (e.key.clone(), e.since.elapsed().as_millis(), e.word.map(|w| w.elapsed().as_millis())),
+            None => return false,
+        };
+        let before = self.imservice.as_ref().filter(|im| im.is_active()).and_then(|im| im.text_before_cursor());
+        match erase_step(held, since_word, before.as_deref()) {
+            EraseStep::Wait => true,
+            EraseStep::Stop => { self.erasing = None; false },
+            EraseStep::Word => {
+                // let go of the letter key: the app must not repeat it as well
+                if since_word.is_none() {
+                    self.handle_release(key.clone(), time);
+                    self.pressed.push((key.clone(), SubmittedAction::IMService));
+                }
+                if let Some(kc) = self.erase_keycode.clone() {
+                    self.select_keymap(kc.keymap_idx, time);
+                    self.virtual_keyboard.set_modifiers_state(Modifiers::CONTROL);
+                    self.virtual_keyboard.switch(kc.code, PressType::Pressed, time);
+                    self.virtual_keyboard.switch(kc.code, PressType::Released, time);
+                    self.update_modifiers();
+                }
+                self.note_sent();
+                if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+                let now = std::time::Instant::now();
+                self.erasing = Some(Erasing { key, since: now, word: Some(now), watched: true });
+                self.autocorrect_update_strip();
+                true
+            },
+        }
+    }
     
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
+        if self.erasing.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.erasing = None; }
         // a held commit with a known word waits for watch_held(), which the
         // layout's release entry starts; anything else goes out now
         if self.held_pick.is_none() {
@@ -1238,6 +1375,16 @@ impl Submission {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+
+    #[test]
+    fn a_held_backspace_takes_words() {
+        assert_eq!(erase_step(1000, None, Some("some text")), EraseStep::Wait);
+        assert_eq!(erase_step(1700, None, Some("some text")), EraseStep::Word);
+        assert_eq!(erase_step(50, Some(50), Some("some ")), EraseStep::Wait);
+        assert_eq!(erase_step(300, Some(300), Some("some ")), EraseStep::Word);
+        assert_eq!(erase_step(300, Some(300), Some("")), EraseStep::Wait);
+        assert_eq!(erase_step(1700, None, None), EraseStep::Stop, "a terminal: letters");
+    }
 
     /// The BackSpace-fallback commit is held until flushed, once
     #[test]

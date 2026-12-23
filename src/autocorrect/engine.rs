@@ -13,8 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use super::contractions;
+use super::habits::Habits;
+use super::pairs::{After, Pairs, START};
 
 /// Spell checker interface, so tests can run without hunspell.
 pub trait Speller {
@@ -40,6 +43,8 @@ pub struct Lexicon {
     sorted: Vec<usize>,
     by_lower: HashMap<String, usize>,
     log_max: f32,
+    /// All counts together
+    sum: f32,
 }
 
 impl Lexicon {
@@ -63,7 +68,8 @@ impl Lexicon {
         let mut sorted: Vec<usize> = (0..entries.len()).collect();
         sorted.sort_by(|a, b| entries[*a].lower.cmp(&entries[*b].lower));
         let max = entries.iter().map(|e| e.freq).max().unwrap_or(1).max(2);
-        Lexicon { entries, sorted, by_lower, log_max: (max as f32).ln() }
+        let sum = entries.iter().map(|e| e.freq as f32).sum::<f32>().max(1.0);
+        Lexicon { entries, sorted, by_lower, log_max: (max as f32).ln(), sum }
     }
 
     pub fn len(&self) -> usize { self.entries.len() }
@@ -94,16 +100,18 @@ impl Lexicon {
         (freq as f32).ln().max(0.0) / self.log_max
     }
 
-    /// Entries starting with `prefix` (lowercase), most frequent first.
-    fn completions(&self, prefix: &str, limit: usize) -> Vec<&Entry> {
+    /// Entries starting with `prefix` (lowercase), the likeliest first:
+    /// how common the word is, and how well it follows the one before.
+    fn completions(&self, prefix: &str, after: Option<&After>, limit: usize) -> Vec<&Entry> {
         let start = self.sorted.partition_point(|i| self.entries[*i].lower.as_str() < prefix);
-        let mut found: Vec<&Entry> = self.sorted[start..].iter()
+        let mut found: Vec<(f32, &Entry)> = self.sorted[start..].iter()
             .map(|i| &self.entries[*i])
             .take_while(|e| e.lower.starts_with(prefix))
+            .map(|e| ((e.freq as f32).ln() + after.map(|a| a.gain(&e.lower, e.freq as f32 / self.sum)).unwrap_or(0.0), e))
             .collect();
-        found.sort_by(|a, b| b.freq.cmp(&a.freq));
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
         found.truncate(limit);
-        found
+        found.into_iter().map(|f| f.1).collect()
     }
 }
 
@@ -308,6 +316,22 @@ fn sure_enough(len: usize, d: f32, seen: bool) -> Option<f32> {
     Some(bonus + 0.1 * (d / max))
 }
 
+/// How much the word before counts, for each unit of After::gain
+#[derive(Clone, Copy, Debug)]
+pub struct ContextWeights {
+    /// ... for which candidate is best
+    pub rank: f32,
+    /// ... for being sure enough of it
+    pub sure: f32,
+}
+
+impl Default for ContextWeights {
+    fn default() -> ContextWeights { ContextWeights { rank: 0.12, sure: 0.02 } }
+}
+
+const GAIN_MIN: f32 = -3.0;
+const GAIN_MAX: f32 = 6.0;
+
 /// The runner-up must be this much worse
 const MARGIN: f32 = 0.08;
 
@@ -366,13 +390,15 @@ pub enum Pick {
     Undo(String),
     /// Type text whose field went away before it could be sent
     Rescue(String),
+    /// The next word, nothing of it typed yet
+    Next(String),
 }
 
 impl Pick {
     pub fn label(&self) -> String {
         match self {
             Pick::Verbatim(w) | Pick::Undo(w) => format!("\u{201c}{}\u{201d}", w),
-            Pick::Word(w) => w.clone(),
+            Pick::Word(w) | Pick::Next(w) => w.clone(),
             Pick::Rescue(w) => w.trim_end().to_string(),
         }
     }
@@ -411,6 +437,12 @@ impl Personal {
         }
     }
 
+    pub fn forget(&mut self) {
+        if let Some(p) = &self.path { let _ = fs::remove_file(p); }
+        self.words.clear();
+        self.newest = None;
+    }
+
     /// From here on `forget_newest` is about what comes next
     pub fn newest_is_old(&mut self) { self.newest = None; }
 
@@ -441,6 +473,12 @@ pub struct Engine {
     /// Common misspellings, always corrected
     misspelt: HashMap<&'static str, &'static str>,
     cand_cache: RefCell<HashMap<String, Vec<(String, f32, f32)>>>,
+    /// Which words follow which
+    pub pairs: Pairs,
+    /// ... in what the owner writes
+    pub habits: Habits,
+    after_cache: RefCell<Option<(String, Option<Rc<After>>)>>,
+    pub weights: ContextWeights,
     /// The last word looked up with its taps
     last_search: RefCell<Option<(String, Vec<Option<Tap>>, Vec<(String, f32, f32)>)>>,
 }
@@ -455,17 +493,20 @@ pub struct Context<'a> {
     pub taps: &'a [Option<Tap>],
     /// The word starts with a capital that shift made, not us
     pub own_capital: bool,
+    /// The word before this one in lower case, or pairs::START, if known
+    pub prev: Option<String>,
 }
 
 impl<'a> Context<'a> {
-    pub fn bare(word: &'a str) -> Context<'a> { Context { token: word, before: None, taps: &[], own_capital: false } }
+    pub fn bare(word: &'a str) -> Context<'a> { Context { token: word, before: None, taps: &[], own_capital: false, prev: None } }
 }
 
 impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
         Engine { lex, speller, personal, fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
-                 misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None) }
+                 misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
+                 pairs: Pairs::default(), habits: Habits::default(), after_cache: RefCell::new(None), weights: ContextWeights::default() }
     }
 
     /// The word is fine as typed
@@ -545,7 +586,7 @@ impl Engine {
         // (No hunspell suggestions: they took 100-170 ms a key on a laptop for
         // every unknown prefix, 2026-12-22, and Space never applies them.)
         out.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
-        out.truncate(8);
+        out.truncate(16);
         if !taps.is_empty() {
             *self.last_search.borrow_mut() = Some((lower, taps.to_vec(), out.clone()));
             return out;
@@ -554,6 +595,54 @@ impl Engine {
         if cache.len() > 512 { cache.clear(); }
         cache.insert(lower, out.clone());
         out
+    }
+
+    /// What tends to follow the word before
+    fn after(&self, ctx: &Context) -> Option<Rc<After>> {
+        let prev = ctx.prev.as_deref()?;
+        if let Some((p, a)) = &*self.after_cache.borrow() { if p == prev { return a.clone(); } }
+        let a = self.habits.merge(prev, self.pairs.after(prev)).map(Rc::new);
+        *self.after_cache.borrow_mut() = Some((prev.to_string(), a.clone()));
+        a
+    }
+
+    /// The owner wrote `word` after `prev`, and has gone on since
+    pub fn learn(&mut self, prev: Option<&str>, word: &str) {
+        let known = self.is_known(word);
+        // a typo we would have mended, had the app answered in time
+        if !known && self.correction(word, &Context { prev: prev.map(String::from), ..Context::bare(word) }).is_some() { return; }
+        let prev_known = prev.map(|p| p == START || self.is_known(p) || self.is_known(&capitalize(p))).unwrap_or(false);
+        if self.habits.note(prev, word, known, prev_known) { self.personal.add(word); }
+        *self.after_cache.borrow_mut() = None;
+    }
+
+    /// Forget all that was learned
+    pub fn forget(&mut self) {
+        self.habits.forget();
+        self.personal.forget();
+        *self.after_cache.borrow_mut() = None;
+        self.cand_cache.borrow_mut().clear();
+        *self.last_search.borrow_mut() = None;
+    }
+
+    /// How much better `word` fits after the word before than elsewhere
+    fn gain(&self, after: Option<&After>, word: &str) -> f32 {
+        let lower = word.to_lowercase();
+        match (after, self.lex.get(&lower)) {
+            (Some(a), Some(e)) => a.gain(&lower, e.freq as f32 / self.lex.sum).clamp(GAIN_MIN, GAIN_MAX),
+            _ => 0.0,
+        }
+    }
+
+    /// Candidates in the order the word before gives them
+    fn fitting(&self, word: &str, ctx: &Context) -> Vec<(String, f32, f32, f32)> {
+        let after = self.after(ctx);
+        let mut c: Vec<_> = self.candidates_at(word, ctx.taps).into_iter().map(|(w, d, s)| {
+            let g = self.gain(after.as_deref(), &w);
+            (w, d, s - self.weights.rank * g, g)
+        }).collect();
+        c.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+        c
     }
 
     /// "i" -> "I", "i'm" -> "I'm". Also used with autocorrect off.
@@ -590,17 +679,26 @@ impl Engine {
         // a capital the owner typed inside a sentence is a name
         if ctx.own_capital { return None; }
         let n = word.chars().count();
-        let found = self.candidates_at(word, ctx.taps);
-        let (c, d, score) = found.first()?;
-        let bonus = self.lex.get(&c.to_lowercase()).map(|e| self.lex.freq_bonus(e.freq)).unwrap_or(0.0);
+        let found = self.fitting(word, ctx);
+        let (c, d, score, gain) = found.first()?;
+        let bonus = self.lex.get(&c.to_lowercase()).map(|e| self.lex.freq_bonus(e.freq)).unwrap_or(0.0) + self.weights.sure * gain;
         if bonus < sure_enough(n, *d, ctx.taps.iter().any(Option::is_some))? { return None; }
         if found.get(1).map(|s| s.2 - score < MARGIN).unwrap_or(false) { return None; }
         Some(apply_case(word, c))
     }
 
-    fn completions(&self, word: &str, limit: usize) -> Vec<String> {
+    /// Up to three words that often come next, best first
+    pub fn next_words(&self, prev: &str) -> Vec<String> {
+        let ctx = Context { prev: Some(prev.to_string()), ..Context::bare("") };
+        match self.after(&ctx) {
+            Some(a) => a.order.iter().filter_map(|w| self.lex.get(w)).map(|e| e.display.clone()).take(3).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn completions(&self, word: &str, ctx: &Context, limit: usize) -> Vec<String> {
         let lower = word.to_lowercase();
-        self.lex.completions(&lower, limit + 1).into_iter()
+        self.lex.completions(&lower, self.after(ctx).as_deref(), limit + 1).into_iter()
             .filter(|e| e.lower != lower)
             .map(|e| apply_case(word, &e.display))
             .take(limit)
@@ -614,7 +712,7 @@ impl Engine {
         match corr {
             Some(c) => {
                 // the word may be unfinished: offer its best completion first
-                let mut right = self.completions(word, 2).into_iter().find(|w| *w != c);
+                let mut right = self.completions(word, ctx, 2).into_iter().find(|w| *w != c);
                 if right.is_none() {
                     right = self.candidates(word).into_iter()
                         .map(|(w, _, _)| apply_case(word, &w))
@@ -623,7 +721,7 @@ impl Engine {
                 [Some(Pick::Verbatim(word.to_string())), Some(Pick::Word(c)), right.map(Pick::Word)]
             }
             None => {
-                let mut comps = self.completions(word, 2).into_iter();
+                let mut comps = self.completions(word, ctx, 2).into_iter();
                 let middle = if self.is_known(word) || !autocorrect {
                     Pick::Word(word.to_string())
                 } else {
@@ -631,7 +729,7 @@ impl Engine {
                 };
                 // not sure enough to change it: offer the word we would have picked
                 let guess = if self.is_known(word) || !autocorrect { None } else {
-                    self.candidates_at(word, ctx.taps).into_iter().next().map(|(w, _, _)| apply_case(word, &w))
+                    self.fitting(word, ctx).into_iter().next().map(|(w, ..)| apply_case(word, &w))
                 };
                 let left = guess.or_else(|| comps.next());
                 // "its": offer "it's", and the other way round

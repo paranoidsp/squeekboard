@@ -237,6 +237,12 @@ pub mod c {
                 keyboard: ui_keyboard,
             };
 
+            if let Some(space) = layout.state.space.take() {
+                layout.state.active_buttons.remove(&space.button);
+                // a tap: pressed now, released below
+                if !space.sliding { seat::handle_press_key(layout, &mut submission, time, &space.button); }
+            }
+
             // The list must be copied,
             // because it will be mutated in the loop
             let pressed_buttons
@@ -267,6 +273,9 @@ pub mod c {
             // after the borrow ends: watch a commit held behind BackSpaces
             let _watch = crate::submission::WatchHeldOnDrop(submission_rc.clone());
             let mut submission = submission_rc.borrow_mut();
+            if let Some(space) = layout.state.space.take() {
+                layout.state.active_buttons.remove(&space.button);
+            }
             // The list must be copied,
             // because it will be mutated in the loop
             let pressed_buttons = layout.state.active_buttons.clone();
@@ -310,13 +319,15 @@ pub mod c {
                     row,
                     position_in_row,
                 };
+                if submission.space_slides() && layout.shape.get_button(&button).map(is_space).unwrap_or(false) {
+                    layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
+                    layout.state.space = Some(SpaceSlide { button, x: start.0 as f64, sliding: false });
+                    drawing::queue_redraw(ui_keyboard);
+                    unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
+                    return;
+                }
                 submission.note_tap(tap);
-                seat::handle_press_key(
-                    layout,
-                    &mut submission,
-                    Timestamp(time),
-                    &button,
-                );
+                seat::handle_press_key(layout, &mut submission, Timestamp(time), &button);
                 // maybe TODO: draw on the display buffer here
                 drawing::queue_redraw(ui_keyboard);
                 unsafe {
@@ -357,6 +368,12 @@ pub mod c {
             let point = ui_backend.widget_to_layout.forward(
                 Point { x: x_widget, y: y_widget }
             );
+
+            if let Some(space) = &mut layout.state.space {
+                let steps = space.drag(point.x);
+                submission.move_cursor(steps, time);
+                return;
+            }
 
             let pressed_buttons = layout.state.active_buttons.clone();
             let pressed_buttons = pressed_buttons.iter_pressed();
@@ -709,6 +726,42 @@ pub struct LayoutState {
     /// Latched/locked appearance is derived from current view
     /// and button metadata.
     pub active_buttons: ActiveButtons,
+    /// A finger on the space bar, while sliding moves the cursor
+    space: Option<SpaceSlide>,
+}
+
+/// A touch on the space bar: a space when the finger lifts, unless it slid
+struct SpaceSlide {
+    button: ButtonPosition,
+    x: f64,
+    sliding: bool,
+}
+
+/// How far a finger slides, in layout units (a letter key is 36 wide), before
+/// it moves the cursor, and how far for each letter after that. A thumb that
+/// hits the space bar rolls less than half a key.
+const SLIDE_STARTS: f64 = 22.0;
+const SLIDE_STEP: f64 = 9.0;
+
+impl SpaceSlide {
+    /// Letters to move for a finger that is now at `x`
+    fn drag(&mut self, x: f64) -> i32 {
+        let far = x - self.x;
+        if !self.sliding {
+            if far.abs() < SLIDE_STARTS { return 0; }
+            // the way to here counts as one letter
+            self.sliding = true;
+            self.x = x;
+            return far.signum() as i32;
+        }
+        let steps = (far / SLIDE_STEP).trunc();
+        self.x += steps * SLIDE_STEP;
+        steps as i32
+    }
+}
+
+fn is_space(button: &Button) -> bool {
+    matches!(&button.action, Action::Submit { text: Some(t), .. } if t.as_bytes() == b" ")
 }
 
 /// A builder structure for picking up layout data from storage
@@ -846,6 +899,7 @@ impl Layout {
                 current_view: "base".to_owned(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                space: None,
             },
         }
     }
@@ -1345,6 +1399,7 @@ mod test {
                 current_view: "base".into(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                space: None,
             },
             shape: LayoutData {
                 keymaps: Vec::new(),
@@ -1425,6 +1480,7 @@ mod test {
                 current_view: "base".into(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                space: None,
             },
             shape: LayoutData {
                 keymaps: Vec::new(),
@@ -1496,6 +1552,7 @@ mod test {
                 current_view: "base".into(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                space: None,
             },
             shape: LayoutData {
                 keymaps: Vec::new(),
@@ -1586,10 +1643,21 @@ mod test {
     }
 
     #[test]
+    fn a_rolling_thumb_on_the_space_bar_does_not_slide() {
+        let mut s = SpaceSlide { button: ButtonPosition { view: "base".into(), row: 3, position_in_row: 2 }, x: 100.0, sliding: false };
+        assert_eq!(s.drag(100.0 + SLIDE_STARTS - 1.0), 0);
+        assert_eq!(s.drag(90.0), 0);
+        assert!(!s.sliding);
+        assert_eq!(s.drag(100.0 - SLIDE_STARTS), -1);
+        assert_eq!(s.drag(100.0 - SLIDE_STARTS - 2.0 * SLIDE_STEP), -2);
+        assert_eq!(s.drag(100.0 - SLIDE_STARTS + 1.0), 2, "and back, wherever the finger is");
+    }
+
+    #[test]
     fn a_rolling_finger_stays_on_its_key() {
         let key = |n: &str| Button { size: Size { width: 36.0, height: 52.0 }, ..make_button(n.into()) };
         let view = View::new(vec![(0.0, Row::new(vec![(0.0, key("i")), (40.0, key("o")), (80.0, key("p"))]))]);
-        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
+        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, space: None, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
             keymaps: Vec::new(),
             kind: ArrangementKind::Base,
             margins: Margins { top: 0.0, left: 0.0, right: 0.0, bottom: 0.0 },
