@@ -13,7 +13,7 @@
 //! focus away from every field, so an old "false" doesn't outlive it.
 //!
 //! While the screen is recorded (`omamobile-screenrecord/filming`) the button
-//! has no digits.
+//! has no digits, and the keys of a password field don't light up.
 //!
 //! The code goes to no log, no word list and no text memory.
 
@@ -80,7 +80,7 @@ fn offer_path() -> Option<PathBuf> { runtime("omamobile-sms-code/offer") }
 
 /// The screen is being recorded: the file is there from before the recorder
 /// starts until it has ended
-fn filmed() -> bool { runtime("omamobile-screenrecord/filming").map(|p| p.exists()).unwrap_or(false) }
+pub fn filmed() -> bool { runtime("omamobile-screenrecord/filming").map(|p| p.exists()).unwrap_or(false) }
 
 /// What is offered, and whether the field in focus may show it
 #[derive(Default)]
