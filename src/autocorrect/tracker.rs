@@ -809,6 +809,27 @@ impl Tracker {
         self.resync();
     }
 
+    /// The letter just typed was held: `symbol` goes in its place
+    pub fn hold_symbol(&mut self, letter: &str, symbol: &str) -> Option<Edit> {
+        // (as it stands in the text: a capital was put there for us)
+        let was = self.sent.text.chars().last()?.to_string();
+        if was.to_lowercase() != letter.to_lowercase() { return None; }
+        self.space_ms = None;
+        self.last_word = None;
+        self.last = None;
+        self.auto_space = None;
+        self.run = None;
+        self.token.pop();
+        self.token.push_str(symbol);
+        self.word.clear();
+        self.taps.clear();
+        self.sent.replace(&was, symbol);
+        self.at_start = Some(false);
+        self.pending_end = matches!(symbol, "!" | "?");
+        self.resync();
+        Some(Edit { delete_bytes: was.len() as u32, insert: symbol.to_string(), deleted: was })
+    }
+
     /// A tap on the strip
     pub fn pick(&mut self, pick: &Pick, engine: &mut Engine) -> Option<Edit> {
         match pick {
@@ -1737,6 +1758,22 @@ mod tests {
         let mut t = Tracker::new();
         type_str(&mut t, &e, "teh");
         assert_eq!(t.on_text(" ", &e, true, Some("I said teh and teh")), None);
+    }
+
+    #[test]
+    fn a_held_letter_becomes_its_symbol() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.adopt("ok ");
+        let _ = t.on_text("q", &e, true, None);
+        assert_eq!(t.hold_symbol("q", "1"), Some(Edit { delete_bytes: 1, insert: "1".into(), deleted: "q".into() }));
+        assert_eq!(t.sent.text, "ok 1");
+        assert!(t.expected().unwrap().shown_in("ok q"), "the report the edit is made for");
+        assert!(t.on_text(" ", &e, true, None).is_none());
+        // a capital put there for the owner goes too; another letter is not touched
+        t.adopt("Q");
+        assert_eq!(t.hold_symbol("q", "1").unwrap().deleted, "Q");
+        assert!(t.hold_symbol("q", "1").is_none());
     }
 
     #[test]

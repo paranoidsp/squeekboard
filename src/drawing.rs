@@ -52,6 +52,14 @@ mod c {
         );
 
         #[allow(improper_ctypes)]
+        pub fn eek_render_hint_in_context(
+            cr: *mut cairo_sys::cairo_t,
+            ctx: GtkStyleContext,
+            bounds: Bounds,
+            hint: *const c_char,
+        );
+
+        #[allow(improper_ctypes)]
         pub fn eek_get_style_context_for_button(
             renderer: EekRenderer,
             name: *const c_char,
@@ -168,6 +176,17 @@ impl LockedStyle {
     }
 }
 
+fn hints_wanted() -> bool {
+    thread_local! {
+        static SETTINGS: Option<gio::Settings> = gio::SettingsSchemaSource::default()
+            .and_then(|s| s.lookup("sm.puri.Squeekboard", true))
+            .filter(|s| s.has_key("hold-symbols"))
+            .map(|_| gio::Settings::new("sm.puri.Squeekboard"));
+    }
+    use gio::prelude::SettingsExt;
+    SETTINGS.with(|s| s.as_ref().map(|s| s.boolean("hold-symbols")).unwrap_or(false))
+}
+
 /// Renders a button at a position (button's own bounds ignored)
 fn render_button_at_position(
     renderer: c::EekRenderer,
@@ -201,6 +220,13 @@ fn render_button_at_position(
         },
     };
 
+    let hint = match &button.action {
+        Action::Submit { text: Some(t), .. } if hints_wanted() => t.to_str().ok()
+            .and_then(crate::submission::symbol_when_held)
+            .and_then(|h| std::ffi::CString::new(h).ok()),
+        _ => None,
+    };
+
     with_button_context(
         renderer,
         button,
@@ -216,7 +242,10 @@ fn render_button_at_position(
                 bounds,
                 icon_name_c,
                 label_c,
-            )
+            );
+            if let Some(hint) = &hint {
+                c::eek_render_hint_in_context(cairo::Context::to_raw_none(&cr), *ctx, button.get_bounds(), hint.as_ptr());
+            }
         }
     );
 

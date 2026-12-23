@@ -91,6 +91,14 @@
         on word by word. Letters only in terminals and password fields.
       </description>
     </key>
+    <key name='hold-symbols' type='b'>
+      <default>true</default>
+      <summary>Hold a letter for a number or symbol</summary>
+      <description>
+        squeekboard-omamobile: a letter key held for a moment gives the number
+        or symbol in its corner. Not while swipe typing is on.
+      </description>
+    </key>
     <key name='next-word' type='b'>
       <default>true</default>
       <summary>Suggest the next word</summary>

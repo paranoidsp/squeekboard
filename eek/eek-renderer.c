@@ -127,6 +127,35 @@ void eek_render_button_in_context(uint32_t scale_factor,
     }
 }
 
+/// What a letter gives when held, small in its upper right corner.
+/// Rust interface
+void eek_render_hint_in_context(cairo_t *cr,
+                                GtkStyleContext *ctx,
+                                EekBounds bounds,
+                                const gchar *hint) {
+    PangoFontDescription *font;
+    gtk_style_context_get(ctx, gtk_style_context_get_state(ctx), "font", &font, NULL);
+    pango_font_description_set_size (font, pango_font_description_get_size (font) / 2);
+    PangoLayout *layout = pango_cairo_create_layout (cr);
+    pango_layout_set_font_description (layout, font);
+    pango_font_description_free (font);
+    pango_layout_set_text (layout, hint, -1);
+    PangoRectangle extents = { 0, };
+    pango_layout_get_extents (layout, NULL, &extents);
+
+    double unstretch = get_scale_height (cr) / get_scale_width (cr);
+    cairo_save (cr);
+    cairo_move_to (cr, bounds.width - 5.0 - unstretch * extents.width / PANGO_SCALE, 2.0);
+    GdkRGBA color = {0};
+    gtk_style_context_get_color (ctx, GTK_STATE_FLAG_NORMAL, &color);
+    cairo_scale (cr, unstretch, 1.0);
+    pango_cairo_update_layout (cr, layout);
+    cairo_set_source_rgba (cr, color.red, color.green, color.blue, color.alpha * 0.6);
+    pango_cairo_show_layout (cr, layout);
+    cairo_restore (cr);
+    g_object_unref (layout);
+}
+
 /// Prepare context for drawing the button.
 /// The context MUST be released using the corresponing "put" procedure
 /// before drawing the next button.

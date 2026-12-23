@@ -307,6 +307,7 @@ pub struct Submission {
     imservice: Option<Box<IMService>>,
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
+    held_letter: Option<HeldLetter>,
     /// A BackSpace that is held down
     erasing: Option<Erasing>,
     pressed: Vec<(KeyStateId, SubmittedAction)>,
@@ -599,6 +600,42 @@ fn watch_erase(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     });
 }
 
+/// What a letter key gives when it is held
+pub fn symbol_when_held(letter: &str) -> Option<&'static str> {
+    Some(match letter.to_ascii_lowercase().as_str() {
+        "q" => "1", "w" => "2", "e" => "3", "r" => "4", "t" => "5", "y" => "6", "u" => "7", "i" => "8", "o" => "9", "p" => "0",
+        "a" => "@", "s" => "#", "d" => "&", "f" => "*", "g" => "-", "h" => "+", "j" => "=", "k" => "(", "l" => ")",
+        "z" => "_", "x" => "$", "c" => "\"", "v" => "'", "b" => ":", "n" => ";", "m" => "/",
+        _ => return None,
+    })
+}
+
+/// A letter key that is down
+struct HeldLetter {
+    key: KeyStateId,
+    letter: String,
+    since: std::time::Instant,
+    watched: bool,
+}
+
+const HOLD_MS: u128 = 420;
+
+fn watch_letter(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
+    match submission.try_borrow_mut() {
+        Ok(mut s) => match s.held_letter.as_mut() {
+            Some(e) if !e.watched => e.watched = true,
+            _ => return,
+        },
+        Err(_) => return,
+    }
+    let submission = submission.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(HOLD_MS as u64 + 5), move || {
+        if let Ok(mut s) = submission.try_borrow_mut() { s.letter_held(); }
+        // the edit may have to wait for the app's report
+        watch_held(&submission);
+    });
+}
+
 /// Starts watch_held() when dropped, i.e. after the RefMut declared after it
 pub struct WatchHeldOnDrop(pub std::rc::Rc<std::cell::RefCell<Submission>>);
 
@@ -606,6 +643,7 @@ impl Drop for WatchHeldOnDrop {
     fn drop(&mut self) {
         watch_held(&self.0);
         watch_erase(&self.0);
+        watch_letter(&self.0);
     }
 }
 
@@ -638,6 +676,7 @@ impl Submission {
             imservice,
             modifiers_active: Vec::new(),
             erasing: None,
+            held_letter: None,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
             keymap_fds: Vec::new(),
@@ -1131,8 +1170,14 @@ impl Submission {
     ) {
         let mods_are_on = !self.modifiers_active.is_empty();
         let erase = matches!(data, SubmitData::Erase);
-        // another key while BackSpace is down ends the erasing
+        // another key while BackSpace or a letter is down: that one is not held
         self.erasing = None;
+        self.held_letter = match &data {
+            SubmitData::Text(t) if !mods_are_on => t.to_str().ok()
+                .filter(|t| symbol_when_held(t).is_some() && self.holds_symbols())
+                .map(|t| HeldLetter { key: key_id.clone(), letter: t.to_string(), since: std::time::Instant::now(), watched: false }),
+            _ => None,
+        };
         self.last_time = time;
         self.last_key = std::time::Instant::now();
         if !mods_are_on && self.join_key(&data, time) {
@@ -1231,6 +1276,30 @@ impl Submission {
         self.autocorrect_update_strip();
     }
 
+    /// Not where the text is hidden: a slow finger would change a password unseen
+    fn holds_symbols(&self) -> bool {
+        matches!((&self.autocorrect, &self.imservice), (Some(ac), Some(im)) if im.is_active() && ac.setting("hold-symbols")
+            && !im.hint().intersects(imservice::ContentHint::HIDDEN_TEXT | imservice::ContentHint::SENSITIVE_DATA)
+            && !matches!(im.purpose(), imservice::ContentPurpose::Password | imservice::ContentPurpose::Pin))
+    }
+
+    /// The timer of a letter key ran out: is it still down?
+    fn letter_held(&mut self) {
+        match &self.held_letter { Some(h) if h.since.elapsed().as_millis() >= HOLD_MS => {}, _ => return };
+        let letter = match self.held_letter.take() { Some(h) => h.letter, None => return };
+        // an edit on its way has the letter in it: leave that alone
+        if self.waiting.is_some() || self.pending.is_held() { return; }
+        let symbol = match symbol_when_held(&letter) { Some(s) => s, None => return };
+        let edit = match &mut self.autocorrect { Some(ac) => ac.tracker.hold_symbol(&letter, symbol), None => None };
+        if let Some(edit) = edit {
+            let time = self.now();
+            self.paused = false;
+            // (no answer from the app: the letter stays, nothing is added)
+            self.apply_edit(edit, false, String::new(), time);
+            self.autocorrect_update_strip();
+        }
+    }
+
     fn erases_words(&self) -> bool {
         use imservice::{ContentHint, ContentPurpose::{Alpha, Email, Name, Normal, Url}};
         match (&self.autocorrect, &self.imservice) {
@@ -1277,6 +1346,7 @@ impl Submission {
     
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
         if self.erasing.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.erasing = None; }
+        if self.held_letter.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.held_letter = None; }
         // a held commit with a known word waits for watch_held(), which the
         // layout's release entry starts; anything else goes out now
         if self.held_pick.is_none() {
