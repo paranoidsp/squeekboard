@@ -157,7 +157,9 @@ pub mod c {
     {
         let imservice = check_imservice(imservice, im).unwrap();
 
-        if imservice.fields.done() { imservice.answers = Answers::default(); }
+        let other_field = imservice.fields.done();
+        if other_field { imservice.answers = Answers::default(); }
+        let focus_moved = other_field || imservice.pending.active != imservice.current.active;
         if std::mem::take(&mut imservice.reported) {
             let p = &imservice.pending;
             let cursor = (p.surrounding_cursor as usize).min(p.surrounding_text.as_bytes().len());
@@ -167,6 +169,7 @@ pub mod c {
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
+        if focus_moved { crate::sms_code::field_changed(); }
         if tapped {
             imservice.sender.send(Event::Visibility(state::visibility::Event::FieldTapped))
                 .or_warn(&mut logging::Print, logging::Problem::Warning, "Can't send to state manager");

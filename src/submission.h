@@ -10,5 +10,6 @@ struct submission;
 
 // Defined in Rust
 uint8_t submission_hint_available(struct submission *self);
+void submission_watch_codes(struct submission *self);
 void submission_use_layout(struct submission *self, struct squeek_layout *layout, uint32_t time);
 #endif

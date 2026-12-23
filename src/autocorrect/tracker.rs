@@ -750,6 +750,7 @@ impl Tracker {
     pub fn pick(&mut self, pick: &Pick, engine: &mut Engine) -> Option<Edit> {
         match pick {
             Pick::Undo(_) => self.on_erase(engine),
+            Pick::Code(_) => None,
             Pick::Rescue(w) => {
                 self.word.clear();
                 self.token.clear();

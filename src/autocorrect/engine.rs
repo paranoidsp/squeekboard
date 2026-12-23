@@ -392,6 +392,8 @@ pub enum Pick {
     Rescue(String),
     /// The next word, nothing of it typed yet
     Next(String),
+    /// A sign-in code from an SMS; typed by submission.rs, never seen by the tracker
+    Code(crate::sms_code::Code),
 }
 
 impl Pick {
@@ -400,6 +402,7 @@ impl Pick {
             Pick::Verbatim(w) | Pick::Undo(w) => format!("\u{201c}{}\u{201d}", w),
             Pick::Word(w) | Pick::Next(w) => w.clone(),
             Pick::Rescue(w) => w.trim_end().to_string(),
+            Pick::Code(c) => c.label(),
         }
     }
 }
