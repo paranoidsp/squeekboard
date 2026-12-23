@@ -308,6 +308,8 @@ pub struct Submission {
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
     held_letter: Option<HeldLetter>,
+    /// The edit being made puts a symbol in a held letter's place
+    swaps_letter: bool,
     /// A BackSpace that is held down
     erasing: Option<Erasing>,
     pressed: Vec<(KeyStateId, SubmittedAction)>,
@@ -388,7 +390,8 @@ impl Waiting {
 
 fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
     // (nothing to delete: a capital letter, it goes out at once)
-    deleted.is_empty() || (whole_word_before(report, deleted) && expected.map(|e| e.shown_in(report)).unwrap_or(true))
+    let there = whole_word_before(report, deleted) || (expected.map(|e| e.letter).unwrap_or(false) && report.ends_with(deleted));
+    deleted.is_empty() || (there && expected.map(|e| e.shown_in(report)).unwrap_or(true))
 }
 
 /// A report that comes later than this says that the app hung. Whatever the
@@ -677,6 +680,7 @@ impl Submission {
             modifiers_active: Vec::new(),
             erasing: None,
             held_letter: None,
+            swaps_letter: false,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
             keymap_fds: Vec::new(),
@@ -761,7 +765,8 @@ impl Submission {
             Ok(t) => t,
             Err(_) => return false,
         };
-        let expected = self.autocorrect.as_ref().and_then(|ac| ac.tracker.expected());
+        let mut expected = self.autocorrect.as_ref().and_then(|ac| ac.tracker.expected());
+        if let (true, Some(e)) = (self.swaps_letter, &mut expected) { e.letter = true; }
         let fresh = match &self.imservice {
             Some(im) if im.is_active() => im.text_before_cursor()
                 .map(|b| in_place(&b, &edit.deleted, expected.as_ref()))
@@ -1295,7 +1300,9 @@ impl Submission {
             let time = self.now();
             self.paused = false;
             // (no answer from the app: the letter stays, nothing is added)
+            self.swaps_letter = true;
             self.apply_edit(edit, false, String::new(), time);
+            self.swaps_letter = false;
             self.autocorrect_update_strip();
         }
     }
@@ -1611,6 +1618,14 @@ mod pending_tests {
     fn a_capital_does_not_wait_for_a_report() {
         assert!(in_place("ok so.", "", None));
         assert!(!in_place("ok so", "wierd", None));
+        // a held letter within a word: only with the whole text there
+        let mut t = autocorrect::tracker::Tracker::new();
+        t.adopt("ok hellom");
+        t.hold_symbol("m", "/").unwrap();
+        let mut e = t.expected().unwrap();
+        assert!(!in_place("ok hellom", "m", Some(&e)));
+        e.letter = true;
+        assert!(in_place("ok hellom", "m", Some(&e)) && !in_place("ok m", "m", Some(&e)));
     }
 
     #[test]

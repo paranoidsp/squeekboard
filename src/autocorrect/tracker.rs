@@ -147,7 +147,12 @@ fn shows(partly: bool, report: &str, state: &str) -> bool {
 /// "ok i think i" became "ok i think iI" in Chromium, which deletes from the
 /// text it last reported (2026-12-23).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Expected { text: String, partly: bool }
+pub struct Expected {
+    text: String,
+    partly: bool,
+    /// The edit replaces the end of a word, not all of it
+    pub letter: bool,
+}
 
 impl Expected {
     pub fn shown_in(&self, report: &str) -> bool { shows(self.partly, report, &self.text) }
@@ -374,7 +379,7 @@ impl Tracker {
     /// The text before the edit just made, as we know it
     pub fn expected(&self) -> Option<Expected> {
         let n = self.sent.states.len();
-        if n < 2 { None } else { Some(Expected { text: self.sent.states[n - 2].clone(), partly: self.sent.open || self.sent.cut }) }
+        if n < 2 { None } else { Some(Expected { text: self.sent.states[n - 2].clone(), partly: self.sent.open || self.sent.cut, letter: false }) }
     }
 
     /// Is there a correction to take back?
