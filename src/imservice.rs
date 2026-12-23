@@ -65,6 +65,7 @@ pub mod c {
         let imservice = check_imservice(imservice, im).unwrap();
         imservice.preedit_string = String::new();
         imservice.fields.activate(imservice.pending.active);
+        imservice.enabled_again = true;
         imservice.pending = IMProtocolState {
             active: true,
             ..IMProtocolState::default()
@@ -162,9 +163,14 @@ pub mod c {
             let cursor = (p.surrounding_cursor as usize).min(p.surrounding_text.as_bytes().len());
             imservice.answers.report(&String::from_utf8_lossy(&p.surrounding_text.as_bytes()[..cursor]));
         }
+        let tapped = imservice.pending.tapped_since(&imservice.current, std::mem::take(&mut imservice.enabled_again));
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
+        if tapped {
+            imservice.sender.send(Event::Visibility(state::visibility::Event::FieldTapped))
+                .or_warn(&mut logging::Print, logging::Problem::Warning, "Can't send to state manager");
+        }
     }
     
     // TODO: this is really untested
@@ -332,6 +338,17 @@ impl Default for IMProtocolState {
 }
 
 impl IMProtocolState {
+    /// Was the field that already had the focus tapped? No app says so. GTK3
+    /// enables its field once more; Qt 6 reports the cursor in another place
+    /// of the same text (wire logs, 2026-12-23). A changed text is no tap:
+    /// dictation or a real keyboard writes while ours is hidden.
+    fn tapped_since(&self, old: &Self, enabled_again: bool) -> bool {
+        self.active && old.active && (enabled_again
+            || (self.surrounding_known && old.surrounding_known
+                && self.surrounding_text == old.surrounding_text
+                && self.surrounding_cursor != old.surrounding_cursor))
+    }
+
     /// The field's content type as `activate` leaves it.
     ///
     /// The protocol resets the content type on every activation and the
@@ -407,6 +424,8 @@ pub struct IMService {
     answers: Answers,
     /// A surrounding text came since the last `done`
     reported: bool,
+    /// An activate came since the last `done`
+    enabled_again: bool,
 }
 
 /// Counts text fields. A deactivate and an activate can arrive before one
@@ -530,6 +549,26 @@ mod field_counter_pending_tests {
     }
 }
 
+#[cfg(test)]
+mod tapped_pending_tests {
+    use super::*;
+
+    #[test]
+    fn a_tap_on_the_field_in_focus() {
+        let s = |text: &str, cursor: u32| IMProtocolState { surrounding_text: CString::new(text).unwrap(), surrounding_cursor: cursor, surrounding_known: true, active: true, ..IMProtocolState::default() };
+        assert!(s("hello", 2).tapped_since(&s("hello", 5), false), "the cursor moved");
+        assert!(s("hello", 5).tapped_since(&s("hello", 5), true), "enabled once more");
+        assert!(!s("hello", 5).tapped_since(&s("hello", 5), false), "nothing new");
+        assert!(!s("hello ", 6).tapped_since(&s("hello", 5), false), "typed or dictated");
+        assert!(!s("", 0).tapped_since(&s("hello", 5), false), "sent and emptied");
+        let off = IMProtocolState { active: false, ..s("hello", 5) };
+        assert!(!s("hello", 2).tapped_since(&off, true), "another field: shown anyway");
+        assert!(!off.tapped_since(&s("hello", 2), false));
+        let unknown = IMProtocolState { surrounding_known: false, ..s("", 0) };
+        assert!(!s("hello", 5).tapped_since(&unknown, false), "the first report is no move");
+    }
+}
+
 /// The byte length of `tail` at the end of `text`, a non-breaking space
 /// counting as a space
 fn tail_bytes(text: &str, tail: &str) -> Option<u32> {
@@ -578,6 +617,7 @@ impl IMService {
             fields: FieldCounter::default(),
             answers: Answers::default(),
             reported: false,
+            enabled_again: false,
         });
         unsafe {
             c::imservice_connect_listeners(
