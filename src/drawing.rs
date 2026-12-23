@@ -277,7 +277,8 @@ fn render_button_at_position(
 
     let hint = match &button.action {
         Action::Submit { text: Some(t), .. } if corner && hints_wanted() => t.to_str().ok()
-            .and_then(crate::submission::symbol_when_held)
+            // (held, the comma opens a menu)
+            .and_then(|t| if t == "," { Some("\u{2699}") } else { crate::submission::symbol_when_held(t) })
             .and_then(|h| std::ffi::CString::new(h).ok()),
         _ => None,
     };

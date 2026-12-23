@@ -316,6 +316,9 @@ pub struct Submission {
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
     held_letter: Option<HeldLetter>,
+    /// The comma key is down: a tap, or a hold that opens the menu
+    pub comma: Option<crate::comma_menu::HeldComma>,
+    comma_presses: u32,
     /// For the letter above the finger
     symbol_shown: Option<&'static str>,
     /// The edit being made puts a symbol in a held letter's place
@@ -744,6 +747,7 @@ impl Drop for WatchHeldOnDrop {
         watch_held(&self.0);
         watch_erase(&self.0);
         watch_letter(&self.0);
+        crate::comma_menu::watch(&self.0);
     }
 }
 
@@ -777,6 +781,8 @@ impl Submission {
             modifiers_active: Vec::new(),
             erasing: None,
             held_letter: None,
+            comma: None,
+            comma_presses: 0,
             symbol_shown: None,
             swaps_letter: false,
             virtual_keyboard: VirtualKeyboard(vk),
@@ -1369,6 +1375,35 @@ impl Submission {
         keycodes: &Vec<KeyCode>,
         time: Timestamp,
     ) {
+        crate::comma_menu::hide();
+        // its turn was before this key
+        self.type_comma(time);
+        if let SubmitData::Text(t) = &data {
+            if t.as_bytes() == b"," && self.modifiers_active.is_empty() && !self.is_secret_field() {
+                self.comma_presses = self.comma_presses.wrapping_add(1);
+                self.comma = Some(crate::comma_menu::HeldComma { key: key_id, text: (*t).clone(), keycodes: keycodes.clone(), field: self.field(), press: self.comma_presses, watched: false, held: false });
+                return;
+            }
+        }
+        self.press(key_id, data, keycodes, time)
+    }
+
+    /// The comma of a key that was not held long enough for the menu
+    fn type_comma(&mut self, time: Timestamp) {
+        // (not into a field that came up under the finger)
+        let field = self.field();
+        if let Some(k) = self.comma.take().filter(|k| !k.held && k.field == field) {
+            self.press(k.key, SubmitData::Text(&k.text), &k.keycodes, time);
+        }
+    }
+
+    fn press(
+        &mut self,
+        key_id: KeyStateId,
+        data: SubmitData,
+        keycodes: &Vec<KeyCode>,
+        time: Timestamp,
+    ) {
         let mods_are_on = !self.modifiers_active.is_empty();
         let erase = matches!(data, SubmitData::Erase);
         // another key while BackSpace or a letter is down: that one is not held
@@ -1572,6 +1607,7 @@ impl Submission {
     }
 
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
+        if self.comma.as_ref().map(|k| k.key == key_id).unwrap_or(false) { self.type_comma(time); }
         if self.erasing.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.erasing = None; }
         if self.held_letter.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.held_letter = None; }
         // a held commit with a known word waits for watch_held(), which the

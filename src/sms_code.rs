@@ -161,7 +161,7 @@ fn keyboard() -> Option<Rc<RefCell<Submission>>> { KEYBOARD.with(|k| k.borrow().
 /// Another field has the focus, or none: look once the events are handled
 pub fn field_changed() {
     if keyboard().is_some() {
-        glib::source::idle_add_local_full(glib::Priority::HIGH, || { look(); glib::ControlFlow::Break });
+        glib::source::idle_add_local_full(glib::Priority::HIGH, || { crate::comma_menu::hide(); look(); glib::ControlFlow::Break });
     }
 }
 
@@ -183,15 +183,26 @@ fn look() {
     if let (true, Some(f)) = (ask, field) { ask_lock(f); }
 }
 
-fn ask_lock(asked_for: u32) {
+/// Runs `then` if the lock answers that it is open. No answer, or another
+/// one: nothing.
+pub(crate) fn if_unlocked(then: impl FnOnce() + 'static) {
+    ask(move |unlocked| if unlocked { then() });
+}
+
+fn ask(then: impl FnOnce(bool) + 'static) {
     let argv: [&std::ffi::OsStr; 5] = ["timeout".as_ref(), "2".as_ref(), "omarchy-shell".as_ref(), "lock".as_ref(), "isLocked".as_ref()];
     let p = match gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE) {
         Ok(p) => p,
-        Err(_) => return,
+        Err(_) => return then(false),
     };
     let q = p.clone();
     p.communicate_utf8_async(None, gio::Cancellable::NONE, move |r| {
-        let unlocked = matches!(&r, Ok((Some(out), _)) if says_unlocked(q.is_successful(), out));
+        then(matches!(&r, Ok((Some(out), _)) if says_unlocked(q.is_successful(), out)));
+    });
+}
+
+fn ask_lock(asked_for: u32) {
+    ask(move |unlocked| {
         let keyboard = match keyboard() { Some(k) => k, None => return };
         let again = match keyboard.try_borrow_mut() {
             Ok(mut s) => {

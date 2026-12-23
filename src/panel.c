@@ -2,12 +2,16 @@
 #include "wayland.h"
 #include "panel.h"
 
+void squeek_menu_show(void);
+void squeek_menu_hide(void);
+
 
 // Called from rust
 /// Destroys the widget
 void
 panel_manager_hide(struct panel_manager *self)
 {
+    squeek_menu_hide ();
     if (self->window) {
         gtk_widget_hide (GTK_WIDGET (self->window));
     }
@@ -134,6 +138,145 @@ make_suggestions (struct submission *submission, uint32_t height)
     return box;
 }
 
+/* squeekboard-omamobile: the menu of a held comma key (src/comma_menu.rs says
+ * when). It lies over the upper part of the keyboard, so that the keys below
+ * show each change at once. Every button reads and writes the setting itself. */
+
+/// Defined in Rust
+void squeek_menu_open_settings(void);
+
+static GtkWidget *menu_box;
+static GSettings *menu_settings;
+
+static const struct menu_button { int row; const char *label, *key, *value; } MENU[] = {
+    { 0, "Short", "key-height", "short" },
+    { 0, "Normal", "key-height", "normal" },
+    { 0, "Tall", "key-height", "tall" },
+    { 0, "Extra tall", "key-height", "extra-tall" },
+    { 1, "\342\207\244 Left", "one-handed", "left" },
+    { 1, "Full width", "one-handed", "off" },
+    { 1, "Right \342\207\245", "one-handed", "right" },
+    // (no value: a switch)
+    { 2, "1 2 3 row", "number-row", NULL },
+    { 2, "Swipe", "swipe-typing", NULL },
+    { 2, "Settings", NULL, NULL },
+    { 2, "Done", NULL, "done" },
+};
+static GtkWidget *menu_buttons[G_N_ELEMENTS(MENU)];
+
+static const char MENU_CSS[] =
+    "#squeek-menu { background-color: @theme_base_color; padding: 4px; }"
+    "#squeek-menu button {"
+    "  background: alpha(@theme_fg_color, 0.09); border: none; box-shadow: none; text-shadow: none;"
+    "  color: @theme_fg_color; padding: 0 4px; margin: 3px; min-height: 40px; min-width: 0; border-radius: 6px;"
+    "}"
+    "#squeek-menu button:active { background: alpha(@theme_fg_color, 0.25); }"
+    "#squeek-menu button.chosen { background: @theme_selected_bg_color; color: @theme_selected_fg_color; }";
+
+/// Called from Rust, too
+void
+squeek_menu_hide (void)
+{
+    if (menu_box) {
+        gtk_widget_hide (menu_box);
+    }
+}
+
+static void
+menu_show_chosen (void)
+{
+    for (guint i = 0; i < G_N_ELEMENTS(MENU); i++) {
+        gboolean on = FALSE;
+        if (MENU[i].key && MENU[i].value) {
+            g_autofree char *now = g_settings_get_string (menu_settings, MENU[i].key);
+            on = !g_strcmp0 (now, MENU[i].value);
+        } else if (MENU[i].key) {
+            on = g_settings_get_boolean (menu_settings, MENU[i].key);
+        }
+        GtkStyleContext *ctx = gtk_widget_get_style_context (menu_buttons[i]);
+        if (on) {
+            gtk_style_context_add_class (ctx, "chosen");
+        } else {
+            gtk_style_context_remove_class (ctx, "chosen");
+        }
+    }
+}
+
+/// Called from Rust
+void
+squeek_menu_show (void)
+{
+    if (menu_box) {
+        menu_show_chosen ();
+        gtk_widget_show (menu_box);
+    }
+}
+
+static void
+on_menu_clicked (GtkButton *button, gpointer data)
+{
+    (void)button;
+    const struct menu_button *b = &MENU[GPOINTER_TO_UINT(data)];
+    if (b->key && b->value) {
+        g_settings_set_string (menu_settings, b->key, b->value);
+    } else if (b->key) {
+        g_settings_set_boolean (menu_settings, b->key, !g_settings_get_boolean (menu_settings, b->key));
+    } else {
+        squeek_menu_hide ();
+        if (!b->value) {
+            squeek_menu_open_settings ();
+        }
+        return;
+    }
+    menu_show_chosen ();
+}
+
+/// NULL with an older schema
+static GtkWidget *
+make_menu (void)
+{
+    GSettingsSchemaSource *schemas = g_settings_schema_source_get_default ();
+    g_autoptr (GSettingsSchema) schema = schemas ? g_settings_schema_source_lookup (schemas, "sm.puri.Squeekboard", TRUE) : NULL;
+    if (!schema) {
+        return NULL;
+    }
+    for (guint i = 0; i < G_N_ELEMENTS(MENU); i++) {
+        if (MENU[i].key && !g_settings_schema_has_key (schema, MENU[i].key)) {
+            return NULL;
+        }
+    }
+    if (!menu_settings) {
+        menu_settings = g_settings_new ("sm.puri.Squeekboard");
+        GtkCssProvider *css = gtk_css_provider_new ();
+        gtk_css_provider_load_from_data (css, MENU_CSS, -1, NULL);
+        gtk_style_context_add_provider_for_screen (gdk_screen_get_default (),
+            GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_object_unref (css);
+    }
+    GtkWidget *rows[3];
+    GtkWidget *column = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+    for (int i = 0; i < 3; i++) {
+        rows[i] = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_box_set_homogeneous (GTK_BOX(rows[i]), TRUE);
+        gtk_box_pack_start (GTK_BOX(column), rows[i], FALSE, FALSE, 0);
+    }
+    for (guint i = 0; i < G_N_ELEMENTS(MENU); i++) {
+        GtkWidget *b = gtk_button_new_with_label (MENU[i].label);
+        gtk_widget_set_can_focus (b, FALSE);
+        g_signal_connect (b, "clicked", G_CALLBACK(on_menu_clicked), GUINT_TO_POINTER(i));
+        gtk_box_pack_start (GTK_BOX(rows[MENU[i].row]), b, TRUE, TRUE, 0);
+        menu_buttons[i] = b;
+    }
+    // (with a window of its own: a tap between two buttons is no key)
+    GtkWidget *box = gtk_event_box_new ();
+    gtk_widget_set_name (box, "squeek-menu");
+    gtk_container_add (GTK_CONTAINER(box), column);
+    gtk_widget_set_valign (box, GTK_ALIGN_START);
+    gtk_widget_show_all (column);
+    gtk_widget_set_no_show_all (box, TRUE);
+    return box;
+}
+
 /// The letter being pressed goes over the keys and the strip, so it is drawn
 /// after both
 static gboolean
@@ -165,8 +308,14 @@ make_widget (struct panel_manager *self)
     }
     gtk_box_pack_start (GTK_BOX(vbox), self->widget, TRUE, TRUE, 0);
     g_signal_connect_after (vbox, "draw", G_CALLBACK(draw_popup), self->widget);
-    gtk_container_add (GTK_CONTAINER(self->window), vbox);
-    gtk_widget_show_all (vbox);
+    GtkWidget *overlay = gtk_overlay_new ();
+    gtk_container_add (GTK_CONTAINER(overlay), vbox);
+    menu_box = make_menu ();
+    if (menu_box) {
+        gtk_overlay_add_overlay (GTK_OVERLAY(overlay), menu_box);
+    }
+    gtk_container_add (GTK_CONTAINER(self->window), overlay);
+    gtk_widget_show_all (overlay);
 }
 
 

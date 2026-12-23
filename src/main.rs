@@ -108,6 +108,7 @@ mod c {
         let state_manager = driver::Threaded::new(sender, state::Application::new(now));
 
         debug::init(state_manager.clone());
+        crate::comma_menu::watch_settings(state_manager.clone());
 
         let outputs = Outputs::new(state_manager.clone());
         let mut wayland = Box::new(Wayland::new(outputs));

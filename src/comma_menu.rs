@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+//! squeekboard-omamobile: the menu of a held comma key (drawn by panel.c).
+//!
+//! A tap still types the comma. It is typed when the finger lifts, or when the
+//! next key goes down, so that nothing has to be taken back when it was held.
+//!
+//! Never in a password field, where the comma is an ordinary key, and never on
+//! the lock screen: the menu opens only after the lock was asked and said no.
+//!
+//! The switches are the ones of Settings > Keyboard. The menu writes to the same
+//! place and keeps nothing of its own.
+
+use std::cell::RefCell;
+use std::ffi::CString;
+use std::rc::Rc;
+use std::time::Duration;
+
+use crate::keyboard::{KeyCode, KeyStateId};
+use crate::submission::Submission;
+
+const HOLD_MS: u64 = 420;
+
+/// The comma key while it is down
+pub struct HeldComma {
+    pub key: KeyStateId,
+    pub text: CString,
+    pub keycodes: Vec<KeyCode>,
+    /// The text field it went down in
+    pub field: Option<u32>,
+    /// Which press this is: a timer of an older one does nothing
+    pub press: u32,
+    pub watched: bool,
+    /// It was held: no comma any more
+    pub held: bool,
+}
+
+mod c {
+    #[cfg(not(test))]
+    extern "C" {
+        pub fn squeek_menu_show();
+        pub fn squeek_menu_hide();
+    }
+    #[cfg(test)]
+    pub unsafe fn squeek_menu_show() {}
+    #[cfg(test)]
+    pub unsafe fn squeek_menu_hide() {}
+
+    /// panel.c: the button "Settings"
+    #[no_mangle]
+    pub extern "C"
+    fn squeek_menu_open_settings() {
+        let argv: [&std::ffi::OsStr; 5] = ["setsid".as_ref(), "-f".as_ref(), "omamobile-settings".as_ref(), "--page".as_ref(), "keyboard".as_ref()];
+        if let Err(e) = gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE) {
+            eprintln!("can't open the settings: {}", e);
+        }
+    }
+}
+
+pub fn hide() { unsafe { c::squeek_menu_hide() } }
+
+/// Starts the clock of a comma key that just went down
+pub fn watch(submission: &Rc<RefCell<Submission>>) {
+    let press = match submission.try_borrow_mut() {
+        Ok(mut s) => match s.comma.as_mut() {
+            Some(k) if !k.watched => { k.watched = true; k.press },
+            _ => return,
+        },
+        Err(_) => return,
+    };
+    let submission = submission.clone();
+    glib::timeout_add_local_once(Duration::from_millis(HOLD_MS), move || {
+        let field = match submission.try_borrow_mut() {
+            Ok(mut s) => match s.comma.as_mut() {
+                Some(k) if k.press == press => { k.held = true; s.field() },
+                _ => return,
+            },
+            Err(_) => return,
+        };
+        crate::sms_code::if_unlocked(move || {
+            // (the answer took a moment: still the same field, and no password)
+            let same = submission.try_borrow().map(|s| s.field() == field && !s.is_secret_field()).unwrap_or(false);
+            if same { unsafe { c::squeek_menu_show() } }
+        });
+    });
+}
+
+/// The keyboard's size and its row of digits follow their settings at once,
+/// whoever changes them
+pub fn watch_settings(state: crate::main::EventLoop) {
+    use gio::prelude::SettingsExt;
+    let schema = match gio::SettingsSchemaSource::default().and_then(|s| s.lookup("sm.puri.Squeekboard", true)) { Some(s) => s, None => return };
+    let settings = gio::Settings::new("sm.puri.Squeekboard");
+    for key in ["key-height", "number-row"] {
+        if !schema.has_key(key) { continue; }
+        let state = state.clone();
+        settings.connect_changed(Some(key), move |s, k| {
+            // (it tells of the next change only once this one was read)
+            let _ = s.value(k);
+            let _ = state.send(crate::state::Event::SettingsChanged);
+        });
+        let _ = settings.value(key);
+    }
+    std::mem::forget(settings);     // for as long as the keyboard runs
+}
