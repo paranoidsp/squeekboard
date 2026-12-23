@@ -127,14 +127,14 @@ mod tests {
         let p = std::env::temp_dir().join(format!("habits-{}.txt", std::process::id()));
         let mut h = Habits::load(Some(p.clone()));
         assert!(h.merge("on", None).is_none());
-        h.note(Some("on"), "Daresso", true, true);
+        h.note(Some("on"), "Keyboard", true, true);
         assert!(h.merge("on", None).unwrap().order.is_empty(), "once is chance");
-        h.note(Some("on"), "daresso", true, true);
-        assert_eq!(h.merge("on", None).unwrap().order, ["daresso"]);
+        h.note(Some("on"), "keyboard", true, true);
+        assert_eq!(h.merge("on", None).unwrap().order, ["keyboard"]);
         // an unknown word: nothing on the disk before the third time
         assert!(!h.note(Some("on"), "hunter", false, true) && !h.note(Some("on"), "hunter", false, true));
         h.save();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "on daresso 2\n");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "on keyboard 2\n");
         assert!(h.note(Some("on"), "hunter", false, true));
         h.save();
         let h2 = Habits::load(Some(p.clone()));

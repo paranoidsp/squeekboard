@@ -546,29 +546,43 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
 struct Erasing {
     key: KeyStateId,
     since: std::time::Instant,
-    /// When the last word went, once words go
-    word: Option<std::time::Instant>,
+    /// The text field it was pressed in
+    field: u32,
+    words: u32,
+    /// When the last word went, once words go, and the app's last report then
+    word: Option<(std::time::Instant, u32)>,
     watched: bool,
 }
 
 const ERASE_WORDS_AFTER_MS: u128 = 1600;
 const ERASE_WORD_EVERY_MS: u128 = 220;
+/// An app that does not answer gets the next word only after this
+const ERASE_SILENT_MS: u128 = 1000;
+/// For one press; more is a finger that was never seen lifting
+const ERASE_MOST_WORDS: u32 = 60;
 
 #[derive(Debug, PartialEq)]
 enum EraseStep { Wait, Word, Stop }
 
-/// `before`: the app's text before the cursor. Words go only while it tells.
-fn erase_step(held_ms: u128, since_word_ms: Option<u128>, before: Option<&str>) -> EraseStep {
-    match (since_word_ms, before) {
+/// `since_word`: how long ago the last word went, and whether the app has
+/// reported since. `before`: its text before the cursor. Words go only while
+/// it tells, and only as fast as it follows: what a hanging app has not done
+/// yet it would still do after the finger is up.
+fn erase_step(held_ms: u128, since_word: Option<(u128, bool)>, words: u32, before: Option<&str>) -> EraseStep {
+    if words >= ERASE_MOST_WORDS { return EraseStep::Stop; }
+    match (since_word, before) {
         (None, _) if held_ms < ERASE_WORDS_AFTER_MS => EraseStep::Wait,
         // a terminal or a silent app: it goes on taking letters
         (None, None) => EraseStep::Stop,
-        (Some(ms), _) if ms < ERASE_WORD_EVERY_MS => EraseStep::Wait,
+        (Some((ms, reported)), _) if ms < if reported { ERASE_WORD_EVERY_MS } else { ERASE_SILENT_MS } => EraseStep::Wait,
         (_, Some(t)) if !t.is_empty() => EraseStep::Word,
         // nothing before the cursor, or not told yet
         _ => EraseStep::Wait,
     }
 }
+
+/// A held key goes on only in the text field it was pressed in
+fn same_field(pressed_in: u32, now: Option<u32>) -> bool { now == Some(pressed_in) }
 
 fn watch_erase(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     match submission.try_borrow_mut() {
@@ -1170,11 +1184,17 @@ impl Submission {
         
         let letters = matches!(submit_action, SubmittedAction::VirtualKeyboard(_));
         self.erasing = if erase && letters && !mods_are_on && self.erases_words() {
-            Some(Erasing { key: key_id.clone(), since: std::time::Instant::now(), word: None, watched: false })
+            self.imservice.as_ref().map(|im| Erasing {
+                key: key_id.clone(), since: std::time::Instant::now(), field: im.activations(), words: 0, word: None, watched: false,
+            })
         } else { None };
         self.pressed.push((key_id, submit_action));
         self.autocorrect_update_strip();
     }
+
+    /// The keys that were down are gone with their layout: nobody will tell
+    /// when the finger lifts
+    fn forget_held_keys(&mut self) { self.erasing = None; }
 
     fn erases_words(&self) -> bool {
         use imservice::{ContentHint, ContentPurpose::{Alpha, Email, Name, Normal, Url}};
@@ -1189,12 +1209,17 @@ impl Submission {
     /// False once there is nothing more to watch
     fn poll_erase(&mut self) -> bool {
         let time = self.now();
-        let (key, held, since_word) = match &self.erasing {
-            Some(e) => (e.key.clone(), e.since.elapsed().as_millis(), e.word.map(|w| w.elapsed().as_millis())),
+        // (the focus moved: the finger that was down is not meant for this field)
+        let (serial, before) = match (&self.erasing, self.imservice.as_ref().filter(|im| im.is_active())) {
+            (Some(e), Some(im)) if same_field(e.field, Some(im.activations())) => (im.serial(), im.text_before_cursor()),
+            _ => { self.erasing = None; return false; },
+        };
+        let (key, field, words, held, since_word) = match &self.erasing {
+            Some(e) => (e.key.clone(), e.field, e.words, e.since.elapsed().as_millis(),
+                e.word.map(|(at, was)| (at.elapsed().as_millis(), was != serial))),
             None => return false,
         };
-        let before = self.imservice.as_ref().filter(|im| im.is_active()).and_then(|im| im.text_before_cursor());
-        match erase_step(held, since_word, before.as_deref()) {
+        match erase_step(held, since_word, words, before.as_deref()) {
             EraseStep::Wait => true,
             EraseStep::Stop => { self.erasing = None; false },
             EraseStep::Word => {
@@ -1213,13 +1238,13 @@ impl Submission {
                 self.note_sent();
                 if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
                 let now = std::time::Instant::now();
-                self.erasing = Some(Erasing { key, since: now, word: Some(now), watched: true });
+                self.erasing = Some(Erasing { key, since: now, field, words: words + 1, word: Some((now, serial)), watched: true });
                 self.autocorrect_update_strip();
                 true
             },
         }
     }
-    
+
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
         if self.erasing.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.erasing = None; }
         // a held commit with a known word waits for watch_held(), which the
@@ -1348,6 +1373,7 @@ impl Submission {
     }
     
     pub fn use_layout(&mut self, layout: &layout::LayoutData, time: Timestamp) {
+        self.forget_held_keys();
         self.keymap_fds = layout.keymaps.iter()
             .map(|keymap_str| vkeyboard::c::KeyMap::from_cstr(
                 keymap_str.as_c_str()
@@ -1378,12 +1404,29 @@ mod pending_tests {
 
     #[test]
     fn a_held_backspace_takes_words() {
-        assert_eq!(erase_step(1000, None, Some("some text")), EraseStep::Wait);
-        assert_eq!(erase_step(1700, None, Some("some text")), EraseStep::Word);
-        assert_eq!(erase_step(50, Some(50), Some("some ")), EraseStep::Wait);
-        assert_eq!(erase_step(300, Some(300), Some("some ")), EraseStep::Word);
-        assert_eq!(erase_step(300, Some(300), Some("")), EraseStep::Wait);
-        assert_eq!(erase_step(1700, None, None), EraseStep::Stop, "a terminal: letters");
+        assert_eq!(erase_step(1000, None, 0, Some("some text")), EraseStep::Wait);
+        assert_eq!(erase_step(1700, None, 0, Some("some text")), EraseStep::Word);
+        assert_eq!(erase_step(50, Some((50, true)), 1, Some("some ")), EraseStep::Wait);
+        assert_eq!(erase_step(300, Some((300, true)), 1, Some("some ")), EraseStep::Word);
+        assert_eq!(erase_step(300, Some((300, true)), 1, Some("")), EraseStep::Wait);
+        assert_eq!(erase_step(1700, None, 0, None), EraseStep::Stop, "a terminal: letters");
+        assert_eq!(erase_step(300, Some((300, true)), ERASE_MOST_WORDS, Some("some ")), EraseStep::Stop);
+    }
+
+    #[test]
+    fn a_held_key_ends_with_its_field() {
+        assert!(same_field(3, Some(3)));
+        assert!(!same_field(3, Some(4)) && !same_field(3, None));
+    }
+
+    #[test]
+    fn a_hanging_app_is_not_sent_word_after_word() {
+        // 2 s without a report: two words at most, not nine
+        let (mut words, mut last) = (1, 0);
+        for ms in (0..2000u128).step_by(40) {
+            if erase_step(ms - last, Some((ms - last, false)), words, Some("a long text")) == EraseStep::Word { words += 1; last = ms; }
+        }
+        assert_eq!(words, 2);
     }
 
     /// The BackSpace-fallback commit is held until flushed, once
