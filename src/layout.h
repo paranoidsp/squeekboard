@@ -61,5 +61,6 @@ void squeek_layout_drag(struct squeek_layout *layout,
                         struct squeek_state_manager *state,
                         EekGtkKeyboard *ui_keyboard);
 void squeek_layout_draw_all_changed(struct squeek_layout *layout, EekRenderer* renderer, cairo_t     *cr, struct submission *submission);
+void squeek_layout_draw_popup(struct squeek_layout *layout, EekRenderer* renderer, cairo_t *cr, struct submission *submission, double top);
 void squeek_draw_layout_base_view(struct squeek_layout *layout, EekRenderer* renderer, cairo_t     *cr);
 #endif

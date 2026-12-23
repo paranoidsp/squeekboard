@@ -99,6 +99,13 @@
         or symbol in its corner. Not while swipe typing is on.
       </description>
     </key>
+    <key name='key-popups' type='b'>
+      <default>true</default>
+      <summary>Show the pressed letter above the finger</summary>
+      <description>
+        squeekboard-omamobile: never in password fields.
+      </description>
+    </key>
     <key name='likely-keys' type='b'>
       <default>true</default>
       <summary>Likely letters are easier to hit</summary>

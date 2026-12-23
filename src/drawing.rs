@@ -5,9 +5,11 @@ use cairo;
 use crate::action::{ Action, Modifier };
 use crate::keyboard;
 use crate::layout::{ Button, ButtonPosition, Label, LatchedState, Layout };
+use crate::layout::Size;
 use crate::layout::c::{ Bounds, EekGtkKeyboard, Point };
 use crate::submission::c::Submission as CSubmission;
 
+use glib::object::ObjectExt;
 use glib::translate::FromGlibPtrNone;
 use gtk::prelude::WidgetExt;
 
@@ -117,12 +119,45 @@ mod c {
                     renderer, &cr,
                     offset,
                     button,
-                    pressed, locked,
+                    pressed, locked, true,
                 );
             }
         })
     }
     
+    /// Draws the pressed letters large above their keys. `top`: how far up
+    /// there is room, in the layout's measure
+    #[no_mangle]
+    pub extern "C"
+    fn squeek_layout_draw_popup(
+        layout: *mut Layout,
+        renderer: EekRenderer,
+        cr: *mut cairo_sys::cairo_t,
+        submission: CSubmission,
+        top: f64,
+    ) {
+        let layout = unsafe { &*layout };
+        // (called from GTK's drawing, never from inside a key's handling)
+        if layout.state.active_buttons.iter_pressed().next().is_none() || layout.is_swiping() || !wanted("key-popups", false) { return; }
+        let submission = submission.clone_ref();
+        let submission = submission.borrow();
+        if submission.is_secret_field() { return; }
+        let cr = unsafe { cairo::Context::from_raw_none(cr) };
+        let width = layout.shape.calculate_size().width;
+        layout.foreach_visible_button(|offset, button, (row, position_in_row)| {
+            let at = ButtonPosition { view: layout.state.current_view.clone(), row, position_in_row };
+            if layout.state.active_buttons.get(&at).pressed != keyboard::PressType::Pressed { return; }
+            let label = match (&button.action, &button.label) {
+                (Action::Submit { text: Some(t), .. }, Label::Text(l)) if has_popup(t.to_str().unwrap_or("")) => l.clone(),
+                _ => return,
+            };
+            let label = submission.symbol_shown().and_then(|s| std::ffi::CString::new(s).ok()).unwrap_or(label);
+            let (at, size) = popup_place(offset, &button.size, width, top);
+            let popup = Button { size, label: Label::Text(label), outline_name: std::ffi::CString::new("popup").unwrap(), ..button.clone() };
+            render_button_at_position(renderer, &cr, at, &popup, keyboard::PressType::Pressed, LockedStyle::Free, false);
+        });
+    }
+
     #[no_mangle]
     pub extern "C"
     fn squeek_draw_layout_base_view(
@@ -140,6 +175,7 @@ mod c {
                 button,
                 keyboard::PressType::Released,
                 LockedStyle::Free,
+                true,
             );
         })
     }
@@ -179,15 +215,31 @@ impl LockedStyle {
     }
 }
 
-fn hints_wanted() -> bool {
+fn wanted(key: &str, without_schema: bool) -> bool {
     thread_local! {
         static SETTINGS: Option<gio::Settings> = gio::SettingsSchemaSource::default()
             .and_then(|s| s.lookup("sm.puri.Squeekboard", true))
-            .filter(|s| s.has_key("hold-symbols"))
+            .filter(|s| s.has_key("hold-symbols") && s.has_key("key-popups"))
             .map(|_| gio::Settings::new("sm.puri.Squeekboard"));
     }
     use gio::prelude::SettingsExt;
-    SETTINGS.with(|s| s.as_ref().map(|s| s.boolean("hold-symbols")).unwrap_or(false))
+    SETTINGS.with(|s| s.as_ref().map(|s| s.boolean(key)).unwrap_or(without_schema))
+}
+
+fn hints_wanted() -> bool { wanted("hold-symbols", false) }
+
+/// One sign, and one that can be seen
+fn has_popup(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().filter(|c| !c.is_control()).count() <= 2
+}
+
+/// Where the letter shows: above its key, a little larger, inside the
+/// keyboard's width and below `top`
+fn popup_place(key: Point, size: &Size, width: f64, top: f64) -> (Point, Size) {
+    let popup = Size { width: size.width * 1.4, height: size.height * 1.1 };
+    let x = (key.x + (size.width - popup.width) / 2.0).min(width - popup.width).max(0.0);
+    let y = (key.y - popup.height).max(top);
+    (Point { x, y }, popup)
 }
 
 /// Renders a button at a position (button's own bounds ignored)
@@ -198,6 +250,7 @@ fn render_button_at_position(
     button: &Button,
     pressed: keyboard::PressType,
     locked: LockedStyle,
+    corner: bool,
 ) {
     cr.save().unwrap();
     cr.translate(position.x, position.y);
@@ -224,7 +277,7 @@ fn render_button_at_position(
     };
 
     let hint = match &button.action {
-        Action::Submit { text: Some(t), .. } if hints_wanted() => t.to_str().ok()
+        Action::Submit { text: Some(t), .. } if corner && hints_wanted() => t.to_str().ok()
             .and_then(crate::submission::symbol_when_held)
             .and_then(|h| std::ffi::CString::new(h).ok()),
         _ => None,
@@ -298,12 +351,41 @@ fn with_button_context<R, F: FnOnce(&c::GtkStyleContext) -> R>(
 
 pub fn queue_redraw(keyboard: EekGtkKeyboard) {
     let widget = unsafe { gtk::Widget::from_glib_none(keyboard.0) };
-    widget.queue_draw();
+    // the letter above the finger reaches over the strip
+    widget.parent().unwrap_or(widget.clone()).queue_draw();
+    LAST.with(|l| *l.borrow_mut() = Some(widget.downgrade()));
+}
+
+thread_local! {
+    static LAST: std::cell::RefCell<Option<glib::object::WeakRef<gtk::Widget>>> = std::cell::RefCell::new(None);
+}
+
+/// The keyboard on the screen, when a timer changed what a pressed key shows
+pub fn redraw_last() {
+    if let Some(w) = LAST.with(|l| l.borrow().as_ref().and_then(|w| w.upgrade())) {
+        w.parent().unwrap_or(w).queue_draw();
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn popup_stays_on_the_keyboard() {
+        let key = Size { width: 36.0, height: 52.0 };
+        let (at, size) = popup_place(Point { x: 0.0, y: 0.0 }, &key, 360.0, -40.0);
+        assert_eq!((at.x, at.y), (0.0, -40.0));
+        let (at, _) = popup_place(Point { x: 324.0, y: 104.0 }, &key, 360.0, -40.0);
+        assert!((at.x + size.width - 360.0).abs() < 0.01);
+        assert!((at.y + size.height - 104.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn popup_only_for_signs() {
+        assert!(has_popup("q") && has_popup("é") && has_popup("?"));
+        assert!(!has_popup(" ") && !has_popup("") && !has_popup("\n") && !has_popup(".com"));
+    }
 
     #[test]
     fn test_exit_only() {

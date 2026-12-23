@@ -760,7 +760,7 @@ impl ActiveButtons {
             None => Presence::Missing,
         }
     }
-    fn iter_pressed(&self) -> impl Iterator<Item=(&ButtonPosition, &KeyState)> {
+    pub fn iter_pressed(&self) -> impl Iterator<Item=(&ButtonPosition, &KeyState)> {
         self.0.iter().filter(|(_p, s)| s.pressed == PressType::Pressed)
     }
 }
@@ -932,7 +932,7 @@ impl LayoutData {
     }
 
     /// Size including margins
-    fn calculate_size(&self) -> Size {
+    pub fn calculate_size(&self) -> Size {
         let inner_size = self.calculate_inner_size();
         Size {
             width: self.margins.left + inner_size.width + self.margins.right,
@@ -1107,6 +1107,9 @@ impl Layout {
         });
         near
     }
+
+    /// Is a finger drawing a word?
+    pub fn is_swiping(&self) -> bool { self.state.swipe.as_ref().map(|s| s.moving).unwrap_or(false) }
 
     /// Returns index within current view too.
     pub fn foreach_visible_button<F>(&self, mut f: F)

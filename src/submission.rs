@@ -309,6 +309,8 @@ pub struct Submission {
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
     held_letter: Option<HeldLetter>,
+    /// For the letter above the finger
+    symbol_shown: Option<&'static str>,
     /// The edit being made puts a symbol in a held letter's place
     swaps_letter: bool,
     /// A BackSpace that is held down
@@ -757,6 +759,7 @@ impl Submission {
             modifiers_active: Vec::new(),
             erasing: None,
             held_letter: None,
+            symbol_shown: None,
             swaps_letter: false,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
@@ -784,6 +787,9 @@ impl Submission {
         let (word, prev) = ac.tracker.going_on()?;
         Some((ac.engine.next_letters(word, prev.as_deref()).unwrap_or(autocorrect::aim::ANY), ac.engine.thumb.lean()))
     }
+
+    /// The symbol the held letter became, until the next key
+    pub fn symbol_shown(&self) -> Option<&'static str> { self.symbol_shown }
 
     /// Is what is typed here not for others to see?
     pub fn is_secret_field(&self) -> bool {
@@ -1303,6 +1309,7 @@ impl Submission {
         let erase = matches!(data, SubmitData::Erase);
         // another key while BackSpace or a letter is down: that one is not held
         self.erasing = None;
+        self.symbol_shown = None;
         self.held_letter = match &data {
             SubmitData::Text(t) if !mods_are_on => t.to_str().ok()
                 .filter(|t| symbol_when_held(t).is_some() && self.holds_symbols())
@@ -1434,6 +1441,8 @@ impl Submission {
             self.swaps_letter = true;
             self.apply_edit(edit, false, String::new(), time);
             self.swaps_letter = false;
+            self.symbol_shown = Some(symbol);
+            crate::drawing::redraw_last();
             self.autocorrect_update_strip();
         }
     }

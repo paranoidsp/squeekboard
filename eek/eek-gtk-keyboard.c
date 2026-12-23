@@ -120,6 +120,23 @@ eek_gtk_keyboard_real_draw (GtkWidget *self,
     return FALSE;
 }
 
+void
+eek_gtk_keyboard_draw_popup (EekGtkKeyboard *keyboard, cairo_t *cr, double above)
+{
+    EekGtkKeyboardPrivate *priv =
+        eek_gtk_keyboard_get_instance_private (keyboard);
+    if (!priv->keyboard || !priv->renderer) {
+        return;
+    }
+    struct transformation t = priv->render_geometry.widget_to_layout;
+    cairo_save (cr);
+    cairo_translate (cr, t.origin_x, t.origin_y);
+    cairo_scale (cr, t.scale_x, t.scale_y);
+    squeek_layout_draw_popup (priv->keyboard->layout, priv->renderer, cr, priv->submission,
+        -(above + t.origin_y) / t.scale_y);
+    cairo_restore (cr);
+}
+
 static void
 eek_gtk_keyboard_real_size_allocate (GtkWidget     *self,
                                      GtkAllocation *allocation)
