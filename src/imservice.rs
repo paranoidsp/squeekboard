@@ -166,6 +166,7 @@ pub mod c {
             imservice.answers.report(&String::from_utf8_lossy(&p.surrounding_text.as_bytes()[..cursor]));
         }
         let tapped = imservice.pending.tapped_since(&imservice.current, std::mem::take(&mut imservice.enabled_again));
+        let left = !other_field && imservice.pending.cursor_left(&imservice.current);
         // the first a field tells of its text: the tap that gave it the focus
         // may have been on a word
         let first_text = imservice.pending.surrounding_known && (other_field || !imservice.current.surrounding_known);
@@ -174,7 +175,7 @@ pub mod c {
         imservice.send_event();
         if focus_moved { crate::sms_code::field_changed(); }
         if focus_moved && imservice.current.active { crate::submission::field_focused(); }
-        if first_text { crate::submission::text_tapped(); }
+        if first_text || left { crate::submission::text_tapped(); }
         if tapped {
             crate::submission::text_tapped();
             imservice.sender.send(Event::Visibility(state::visibility::Event::FieldTapped))
@@ -347,6 +348,17 @@ impl Default for IMProtocolState {
 }
 
 impl IMProtocolState {
+    /// The cursor went elsewhere, whatever was typed just before: our typing
+    /// leaves the text after the cursor as it is. (An app that is asked now and
+    /// then tells of the last letter and of the tap in one report.)
+    fn cursor_left(&self, before: &IMProtocolState) -> bool {
+        fn after(s: &IMProtocolState) -> &[u8] {
+            let text = s.surrounding_text.as_bytes();
+            &text[(s.surrounding_cursor as usize).min(text.len())..]
+        }
+        self.active && before.active && self.surrounding_known && before.surrounding_known && after(self) != after(before)
+    }
+
     /// Was the field that already had the focus tapped? No app says so. GTK3
     /// enables its field once more; Qt 6 reports the cursor in another place
     /// of the same text (wire logs, 2026-12-23). A changed text is no tap:
@@ -575,6 +587,11 @@ mod tapped_pending_tests {
         assert!(!off.tapped_since(&s("hello", 2), false));
         let unknown = IMProtocolState { surrounding_known: false, ..s("", 0) };
         assert!(!s("hello", 5).tapped_since(&unknown, false), "the first report is no move");
+        assert!(s("so wierd one", 3).cursor_left(&s("so wierd on", 11)), "the last letter and the tap in one report");
+        assert!(!s("so wierd one", 12).cursor_left(&s("so wierd on", 11)), "typed at the end");
+        assert!(!s("so wieerd", 6).cursor_left(&s("so wierd", 5)), "typed inside a word");
+        assert!(!s("so wird", 5).cursor_left(&s("so wierd", 6)), "Backspace inside a word");
+        assert!(!s("hello", 2).cursor_left(&unknown));
     }
 }
 
