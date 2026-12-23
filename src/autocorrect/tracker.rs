@@ -1244,6 +1244,17 @@ mod tests {
     }
 
     #[test]
+    fn gal_a_letter_after_a_swipe_in_a_field_turned_private() {
+        let mut e = engine();
+        let mut t = Tracker::new();
+        t.adopt("ok ");
+        t.swipe(&["hello".to_string()], false).unwrap();
+        t.forget_space();       // what autocorrect_press does in a private field
+        assert_eq!(t.on_text("s", &e, false, None).map(|e| e.insert), None, "a space goes into a password");
+        let _ = &mut e;
+    }
+
+    #[test]
     fn swiped_words() {
         let mut e = engine();
         let w = |l: &[&str]| -> Vec<String> { l.iter().map(|s| s.to_string()).collect() };

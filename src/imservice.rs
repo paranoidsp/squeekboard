@@ -708,3 +708,16 @@ impl IMService {
             .or_warn(&mut logging::Print, logging::Problem::Warning, "Can't send to state manager");
     }
 }
+
+#[cfg(test)]
+mod gal_answers_pending_tests {
+    use super::*;
+
+    #[test]
+    fn chromium_and_the_same_letter_again() {
+        // Chromium: each first report is the text from before ours. "aa" is there, the owner types "aaa" more
+        let mut a = Answers::default();
+        for b in ["aa", "aaa", "aaaa"] { a.sent("a"); a.report(b); }
+        assert!(!a.prompt(), "one behind all the time, but trusted");
+    }
+}
