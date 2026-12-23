@@ -98,6 +98,7 @@ pub mod c {
             surrounding_known: true,
             ..imservice.pending.clone()
         };
+        imservice.reported = true;
     }
     
     #[no_mangle]
@@ -155,7 +156,12 @@ pub mod c {
     {
         let imservice = check_imservice(imservice, im).unwrap();
 
-        imservice.fields.done();
+        if imservice.fields.done() { imservice.answers = Answers::default(); }
+        if std::mem::take(&mut imservice.reported) {
+            let p = &imservice.pending;
+            let cursor = (p.surrounding_cursor as usize).min(p.surrounding_text.as_bytes().len());
+            imservice.answers.report(&String::from_utf8_lossy(&p.surrounding_text.as_bytes()[..cursor]));
+        }
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
@@ -398,6 +404,9 @@ pub struct IMService {
     serial: Wrapping<u32>,
     /// Counts activations (a new text field), for the autocorrect tracker
     fields: FieldCounter,
+    answers: Answers,
+    /// A surrounding text came since the last `done`
+    reported: bool,
 }
 
 /// Counts text fields. A deactivate and an activate can arrive before one
@@ -408,8 +417,95 @@ struct FieldCounter { count: Wrapping<u32>, new: bool }
 
 impl FieldCounter {
     fn activate(&mut self, was_active: bool) { self.new |= !was_active; }
-    fn done(&mut self) {
-        if std::mem::take(&mut self.new) { self.count += Wrapping(1u32); }
+    /// True: another field from here on
+    fn done(&mut self) -> bool {
+        let new = std::mem::take(&mut self.new);
+        if new { self.count += Wrapping(1u32); }
+        new
+    }
+}
+
+/// How this field answers a text of ours. Chromium's first report after it is
+/// the text from before it, and it deletes from the text it last reported: a
+/// deletion sent while it hangs deletes nothing ("wierdweird", galadriel
+/// 2026-12-23). GTK3 and Qt 6 report the new text at once and delete from the
+/// text they have. Only a field seen to do that may be edited unseen.
+#[derive(Default)]
+struct Answers {
+    /// Our texts the app has not reported yet, in order
+    sent: std::cell::RefCell<String>,
+    /// The next text follows a deletion: an app may report between the two
+    edit: std::cell::Cell<bool>,
+    /// The text of the last report
+    last: String,
+    right: u32,
+    behind: bool,
+}
+
+/// Right answers a field gives before it is trusted
+const TRUSTED_AFTER: u32 = 3;
+
+impl Answers {
+    fn sent(&self, text: &str) {
+        if self.edit.take() { self.sent.take(); return; }
+        self.sent.borrow_mut().push_str(&text.replace('\u{a0}', " "));
+    }
+    fn deleted(&self) { self.edit.set(true); }
+    /// Two keys can go out before one report: it then ends with the first.
+    /// The text as it was before is a late answer, whatever it ends with; and
+    /// a letter that only repeats the one before it proves nothing.
+    fn report(&mut self, before: &str) {
+        let before = before.replace('\u{a0}', " ");
+        let last = std::mem::replace(&mut self.last, before.clone());
+        let sent = self.sent.take();
+        if sent.is_empty() { return; }
+        if before == last { self.behind = true; return; }
+        let shown = sent.char_indices().map(|(i, c)| i + c.len_utf8()).filter(|n| before.ends_with(&sent[..*n])).last();
+        match shown {
+            Some(n) => {
+                if !last.ends_with(&sent[..n]) { self.right += 1; }
+                *self.sent.borrow_mut() = sent[n..].to_string();
+            },
+            None => self.behind = true,
+        }
+    }
+    fn prompt(&self) -> bool { !self.behind && self.right >= TRUSTED_AFTER }
+}
+
+#[cfg(test)]
+mod answers_pending_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_app_that_answers_at_once_is_trusted() {
+        let mut a = Answers::default();
+        for (t, b) in [("o", "o"), ("k", "ok")] { a.sent(t); a.report(b); }
+        assert!(!a.prompt(), "too few");
+        a.report("ok");
+        assert!(!a.prompt(), "nothing of ours since: says nothing");
+        a.sent(" "); a.report("ok ");
+        assert!(a.prompt());
+        a.sent(""); a.report("ok ");
+        assert!(a.prompt(), "only asked");
+        a.sent("w"); a.sent("i"); a.report("ok w"); a.report("ok wi");
+        assert!(a.prompt(), "two keys at once, reported one by one");
+        a.deleted(); a.sent("weird "); a.report("ok "); a.report("ok weird ");
+        assert!(a.prompt(), "a correction, reported in two steps");
+        a.sent("w"); a.report("ok weird ");
+        assert!(!a.prompt(), "one behind");
+        for (t, b) in [("i", "ok wi"), ("e", "ok wie"), ("r", "ok wier")] { a.sent(t); a.report(b); }
+        assert!(!a.prompt(), "and stays so in this field");
+        // Chromium, the same letter again and again: each report ends with it
+        for with_first in [true, false] {
+            let mut a = Answers::default();
+            if with_first { a.report("aa"); }
+            for b in ["aa", "aaa", "aaaa", "aaaaa"] { a.sent("a"); a.report(b); }
+            assert!(!a.prompt(), "one behind all the time");
+        }
+        // an app that is right, the same letters
+        let mut a = Answers::default();
+        for (t, b) in [("h", "h"), ("e", "he"), ("l", "hel"), ("l", "hell"), ("o", "hello")] { a.sent(t); a.report(b); }
+        assert!(a.prompt());
     }
 }
 
@@ -422,9 +518,9 @@ mod field_counter_pending_tests {
         let mut f = FieldCounter::default();
         f.activate(false);
         assert_eq!(f.count.0, 0, "not before done");
-        f.done();
+        assert!(f.done());
         assert_eq!(f.count.0, 1);
-        f.done();
+        assert!(!f.done());
         f.activate(true);   // the same field enabled again
         f.done();
         assert_eq!(f.count.0, 1);
@@ -480,6 +576,8 @@ impl IMService {
             preedit_string: String::new(),
             serial: Wrapping(0u32),
             fields: FieldCounter::default(),
+            answers: Answers::default(),
+            reported: false,
         });
         unsafe {
             c::imservice_connect_listeners(
@@ -496,6 +594,7 @@ impl IMService {
                 unsafe {
                     c::eek_input_method_commit_string(self.im, text.as_ptr())
                 }
+                self.answers.sent(&text.to_string_lossy());
                 Ok(())
             },
             false => Err(SubmitError::NotActive),
@@ -514,6 +613,7 @@ impl IMService {
                         before, after,
                     )
                 }
+                self.answers.deleted();
                 Ok(())
             },
             false => Err(SubmitError::NotActive),
@@ -565,6 +665,8 @@ impl IMService {
     }
 
     pub fn serial(&self) -> u32 { self.serial.0 }
+    /// This field has shown that it reports our texts at once
+    pub fn answers_at_once(&self) -> bool { self.answers.prompt() }
     pub fn activations(&self) -> u32 { self.fields.count.0 }
     pub fn purpose(&self) -> ContentPurpose { self.current.content_purpose }
     pub fn hint(&self) -> ContentHint { self.current.content_hint }

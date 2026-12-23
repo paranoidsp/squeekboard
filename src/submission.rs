@@ -105,8 +105,13 @@ struct AutoCorrect {
     /// imservice serial when we last committed; surrounding text from the
     /// same serial does not include our commit yet
     our_serial: Option<u32>,
-    /// When the first text went out that the app has not reported
+    /// How many texts of ours went out since the app's last report
+    unreported: u32,
+    /// Since when: the first of them
     unreported_since: std::time::Instant,
+    /// The last one took a word's place, or was picked: Qt 6 does not report
+    /// that, as its cursor is back where it was
+    replaced: bool,
     /// The text of our last commit, to recognise the app's report of it
     last_commit: Option<String>,
     /// This field answers a commit with the text from before it (Chromium 159)
@@ -131,7 +136,9 @@ impl AutoCorrect {
             tracker: Tracker::new(),
             activations: 0,
             our_serial: None,
+            unreported: 0,
             unreported_since: std::time::Instant::now(),
+            replaced: false,
             last_commit: None,
             late_reports: false,
             strip: [None, None, None],
@@ -189,10 +196,17 @@ impl AutoCorrect {
     }
 
     /// A text of ours went out
-    fn note_serial(&mut self, serial: u32) {
-        if self.our_serial != Some(serial) { self.unreported_since = std::time::Instant::now(); }
+    fn note_text(&mut self, serial: u32, text: Option<&str>) {
+        if self.our_serial == Some(serial) { self.unreported += 1; } else { self.unreported = 1; self.unreported_since = std::time::Instant::now(); }
+        self.replaced = false;
         self.our_serial = Some(serial);
+        self.last_commit = text.map(String::from);
     }
+
+    /// The app has stopped reporting: Qt 6.12 does in a single-line box that
+    /// is full, because its cursor stays in place there (wire log,
+    /// 2026-12-23). What we sent is then all there is to know.
+    fn app_is_silent(&self, serial: u32) -> bool { silent(self.our_serial, serial, self.unreported, self.unreported_since.elapsed()) }
 
     /// Follows focus changes and cursor moves the app reports
     fn sync(&mut self, imservice: &IMService, now: Option<Timestamp>) {
@@ -200,6 +214,7 @@ impl AutoCorrect {
             self.activations = imservice.activations();
             self.tracker.new_field();
             self.our_serial = None;
+            self.unreported = 0;
             self.last_commit = None;
             self.late_reports = false;
             // a newly focused field: where its text leaves the cursor
@@ -351,9 +366,9 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
 }
 
 /// A report that comes later than this says that the app hung. Whatever the
-/// owner tapped meanwhile is still waiting in it, and moves the cursor right
-/// after the report: the correction would take another word's place ("hello"
-/// became "weird" in GTK3, 2026-12-23). The word stays as typed.
+/// owner tapped meanwhile is still waiting in it, and it moves the cursor
+/// right after the report: the correction would take another word's place
+/// ("hello" became "weird" in GTK3, 2026-12-23). The word stays as typed.
 const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(400);
 
 fn too_late(waited: std::time::Duration, new_report: bool) -> bool { new_report && waited > TOO_LATE }
@@ -374,6 +389,19 @@ fn cut_out(was: &str, now: &str) -> bool {
     let tail = was.chars().rev().zip(now.chars().rev()).take_while(|(a, b)| a == b).count();
     let n = now.chars().count();
     n < was.chars().count() && head + tail >= n
+}
+
+/// Texts of ours without a report after which an app counts as silent. The
+/// slowest that do report (Chromium at 10 keys a second) were two behind.
+const SILENT_TEXTS: u32 = 4;
+
+/// ... and for how long. An app that hangs for a moment is silent as well, and
+/// the owner may have tapped elsewhere in the text meanwhile: a deletion would
+/// then take other letters (galadriel, 2026-12-23).
+const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn silent(our_serial: Option<u32>, serial: u32, unreported: u32, since: std::time::Duration) -> bool {
+    our_serial == Some(serial) && unreported >= SILENT_TEXTS && since >= SILENT_FOR
 }
 
 /// `ours`: `deleted` is what we last put in, and the app has not reported
@@ -572,7 +600,8 @@ impl Submission {
         let (cap_first, cap_after) = ac.caps_wanted(imservice);
         ac.tracker.set_caps(cap_first, cap_after);
         ac.sync(imservice, Some(time));
-        let (want_ac, _) = ac.wanted(imservice);
+        let (want_ac, want_strip) = ac.wanted(imservice);
+        if !want_ac && !want_strip { ac.tracker.forget_space(); }      // a private field: every key is meant
         let want_i = ac.i_wanted(imservice);
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
@@ -600,8 +629,7 @@ impl Submission {
             None => {
                 if let SubmitData::Text(t) = data {
                     // the text goes out as usual; mark it ours for sync()
-                    ac.note_serial(imservice.serial());
-                    ac.last_commit = t.to_str().ok().map(String::from);
+                    ac.note_text(imservice.serial(), t.to_str().ok());
                 }
                 false
             },
@@ -685,8 +713,8 @@ impl Submission {
             .is_ok();
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.note_serial(serial);
-            ac.last_commit = Some(edit.insert.clone());
+            ac.note_text(serial, Some(&edit.insert));
+            ac.replaced = !edit.deleted.is_empty();
         }
         ok
     }
@@ -713,6 +741,11 @@ impl Submission {
                 return;
             },
         };
+        let whole = whole || match (&self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => im.answers_at_once() && im.serial() == w.serial && ac.app_is_silent(w.serial),
+            _ => false,
+        };
+        // (a report since then: only an app without one may be edited unseen)
         let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true));
         if !late && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
@@ -840,8 +873,7 @@ impl Submission {
         let _ = im.commit_string(&text).and_then(|()| im.commit());
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.note_serial(serial);
-            ac.last_commit = text.to_str().ok().map(String::from);
+            ac.note_text(serial, text.to_str().ok());
         }
     }
 
@@ -890,8 +922,10 @@ impl Submission {
             let step = match &self.imservice {
                 Some(im) if im.is_active() && im.activations() == w.field => {
                     // (Qt6 is silent after a deletion with an insertion: the text is what we made it)
-                    let ours = self.autocorrect.as_ref().map(|ac| !ac.late_reports && ac.our_serial == Some(im.serial())
+                    let ours = self.autocorrect.as_ref().map(|ac| ac.replaced && !ac.late_reports && ac.our_serial == Some(im.serial())
                         && ac.last_commit.as_deref().map(|c| whole_word_before(c, &w.edit.deleted)).unwrap_or(false)).unwrap_or(false);
+                    let ours = ours || (w.ticks >= ASKED_TICKS && self.autocorrect.as_ref().map(|ac| ac.app_is_silent(im.serial())).unwrap_or(false));
+                    let ours = ours && im.answers_at_once();      // never blind in Chromium: it would delete nothing, or the wrong text
                     let ours = if w.asked { w.ticks >= ASKED_TICKS && im.serial() == w.serial } else { ours };
                     waiting_step(im.text_before_cursor().filter(|b| w.shown_in(b)).as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
                 },
@@ -1280,6 +1314,16 @@ mod pending_tests {
         assert_eq!(text_before_word(Some("so its "), Some("a"), "its a").as_deref(), Some("so "));
         assert_eq!(text_before_word(Some("so t"), Some("h"), "teh"), None, "too old to know");
         assert_eq!(text_before_word(None, Some("h"), "teh"), None);
+    }
+
+    #[test]
+    fn an_app_that_stopped_reporting() {
+        let short = SILENT_FOR - std::time::Duration::from_millis(1);
+        assert!(silent(Some(7), 7, SILENT_TEXTS, SILENT_FOR));
+        assert!(!silent(Some(7), 7, SILENT_TEXTS - 1, SILENT_FOR), "only late");
+        assert!(!silent(Some(7), 7, 9, short), "perhaps it only hangs");
+        assert!(!silent(Some(7), 8, 9, SILENT_FOR), "it reported since");
+        assert!(!silent(None, 7, 0, SILENT_FOR));
     }
 
     #[test]
