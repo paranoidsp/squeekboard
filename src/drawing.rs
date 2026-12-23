@@ -82,6 +82,7 @@ mod c {
         let submission = submission.borrow();
         let cr = unsafe { cairo::Context::from_raw_none(cr) };
         let active_modifiers = submission.get_active_modifiers();
+        let hides_presses = submission.hides_presses();
 
         layout.foreach_visible_button(|offset, button, (row, position_in_row)| {
             // TODO: this iterator copies string indices way too much.
@@ -99,14 +100,15 @@ mod c {
                 layout.get_view_latched(),
                 &layout.state.current_view,
             );
-            if state.pressed == keyboard::PressType::Pressed
+            let pressed = if hides_presses { keyboard::PressType::Released } else { state.pressed };
+            if pressed == keyboard::PressType::Pressed
                 || locked != LockedStyle::Free
             {
                 render_button_at_position(
                     renderer, &cr,
                     offset,
                     button,
-                    state.pressed, locked,
+                    pressed, locked,
                 );
             }
         })
