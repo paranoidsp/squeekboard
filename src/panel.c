@@ -165,7 +165,7 @@ static const struct menu_button { int row; const char *label, *key, *value; } ME
 static GtkWidget *menu_buttons[G_N_ELEMENTS(MENU)];
 
 static const char MENU_CSS[] =
-    "#squeek-menu { background-color: @theme_base_color; padding: 4px; }"
+    "#squeek-menu { background-color: @theme_bg_color; padding: 4px; }"
     "#squeek-menu button {"
     "  background: alpha(@theme_fg_color, 0.09); border: none; box-shadow: none; text-shadow: none;"
     "  color: @theme_fg_color; padding: 0 4px; margin: 3px; min-height: 40px; min-width: 0; border-radius: 6px;"
