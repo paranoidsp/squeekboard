@@ -606,6 +606,17 @@ fn erase_step(held_ms: u128, since_word: Option<(u128, bool)>, words: u32, befor
     }
 }
 
+fn is_secret(hint: imservice::ContentHint, purpose: imservice::ContentPurpose) -> bool {
+    use imservice::{ContentHint, ContentPurpose};
+    hint.intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) || matches!(purpose, ContentPurpose::Password | ContentPurpose::Pin)
+}
+
+/// Does omamobile-screenrecord run? Its file is there from before the first
+/// picture until after the last.
+pub fn is_screen_filmed() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::Path::new(&d).join("omamobile-screenrecord/filming").exists()).unwrap_or(false)
+}
+
 /// A held key goes on only in the text field it was pressed in
 fn same_field(pressed_in: u32, now: Option<u32>) -> bool { now == Some(pressed_in) }
 
@@ -720,6 +731,11 @@ impl Submission {
             parked: None,
             watching: false,
         }
+    }
+
+    /// Is what is typed here not for others to see?
+    pub fn is_secret_field(&self) -> bool {
+        self.imservice.as_ref().map(|im| im.is_active() && is_secret(im.hint(), im.purpose())).unwrap_or(false)
     }
 
     /// The next press landed here on its key, from the centre, in key widths
@@ -1665,6 +1681,14 @@ mod pending_tests {
         assert!(!silent(Some(7), 7, 9, short), "perhaps it only hangs");
         assert!(!silent(Some(7), 8, 9, SILENT_FOR), "it reported since");
         assert!(!silent(None, 7, 0, SILENT_FOR));
+    }
+
+    #[test]
+    fn what_a_recording_must_not_show() {
+        use imservice::{ContentHint, ContentPurpose};
+        assert!(is_secret(ContentHint::NONE, ContentPurpose::Password) && is_secret(ContentHint::NONE, ContentPurpose::Pin));
+        assert!(is_secret(ContentHint::HIDDEN_TEXT, ContentPurpose::Normal) && is_secret(ContentHint::SENSITIVE_DATA, ContentPurpose::Terminal));
+        assert!(!is_secret(ContentHint::NONE, ContentPurpose::Normal));
     }
 
     #[test]
