@@ -6,6 +6,7 @@
 
 pub mod aim;
 pub mod contractions;
+pub mod emoji;
 pub mod engine;
 pub mod habits;
 pub mod hunspell;

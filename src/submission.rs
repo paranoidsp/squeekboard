@@ -264,6 +264,7 @@ impl AutoCorrect {
                 let (ac, sugg) = self.wanted(im);
                 if sugg {
                     self.tracker.next_words = self.prose_field(im) && self.setting("next-word");
+                    self.tracker.emoji = self.prose_field(im) && self.setting("emoji-suggestions");
                     let before = im.text_before_cursor();
                     let strip = self.tracker.strip(&self.engine, ac, before.as_deref());
                     match parked {

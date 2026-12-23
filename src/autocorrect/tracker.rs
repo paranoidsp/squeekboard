@@ -240,6 +240,8 @@ pub struct Tracker {
     after_private: bool,
     /// Setting: offer the next word
     pub next_words: bool,
+    /// Offer the picture for a word that has one
+    pub emoji: bool,
     /// Setting: two spaces after a word make a full stop
     pub two_spaces_stop: bool,
     /// When the last space was typed, if nothing came after it
@@ -889,6 +891,19 @@ impl Tracker {
                 self.sent.replace("", &insert);
                 Some(Edit { delete_bytes: 0, insert, deleted: String::new() })
             }
+            Pick::Emoji(e) => {
+                if self.word.is_empty() { return None; }
+                let e = Edit { delete_bytes: self.word.len() as u32, insert: format!("{} ", e), deleted: self.word.clone() };
+                // (a picture is no word to learn, nor is the one it takes the place of)
+                self.finished(None, String::new());
+                self.word.clear();
+                self.token.clear();
+                self.swiped = None;
+                self.last = None;
+                self.auto_space = e.insert.strip_suffix(' ').map(String::from);
+                self.sent.replace(&e.deleted, &e.insert);
+                Some(e)
+            }
             Pick::Verbatim(w) | Pick::Word(w) => {
                 if let Pick::Verbatim(_) = pick { engine.personal.add(w); }
                 if self.word.is_empty() { return None; }
@@ -935,7 +950,10 @@ impl Tracker {
         }
         if self.token.is_empty() { return self.next_strip(engine); }
         let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital, prev: self.previous() };
-        engine.strip(&self.word, &ctx, autocorrect && !self.is_declined(&self.word))
+        let mut strip = engine.strip(&self.word, &ctx, autocorrect && !self.is_declined(&self.word));
+        // (not in an address or the like, where the word is only a part)
+        if let (true, Some(e)) = (self.emoji && self.token == self.word, super::emoji::for_word(&self.word)) { strip[2] = Some(Pick::Emoji(e)); }
+        strip
     }
 }
 
@@ -949,6 +967,24 @@ mod tests {
         s.restart(Some(""));
         for c in text.chars() { s.replace("", &c.to_string()); }
         s
+    }
+
+    #[test]
+    fn a_word_gives_way_to_its_picture() {
+        let mut e = engine();
+        let mut t = Tracker::new();
+        t.adopt("");
+        t.emoji = true;
+        for c in "ok pizza".chars() { let _ = t.on_text(&c.to_string(), &e, true, None); }
+        let s = t.strip(&e, true, None);
+        assert_eq!(s[2], Some(Pick::Emoji("🍕")));
+        let ed = t.pick(&Pick::Emoji("🍕"), &mut e).unwrap();
+        assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), ("pizza", "🍕 "));
+        assert_eq!(t.word(), "");
+        assert!(t.take_written().iter().all(|(_, w)| w != "pizza" && w != "🍕"));
+        t.emoji = false;
+        for c in "pizza".chars() { let _ = t.on_text(&c.to_string(), &e, true, None); }
+        assert!(!t.strip(&e, true, None).iter().flatten().any(|p| matches!(p, Pick::Emoji(_))));
     }
 
     #[test]

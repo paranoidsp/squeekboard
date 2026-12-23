@@ -111,6 +111,14 @@
       <summary>Keys on one side, for one thumb</summary>
       <description>squeekboard-omamobile: on an upright phone.</description>
     </key>
+    <key name='emoji-suggestions' type='b'>
+      <default>true</default>
+      <summary>Suggest an emoji for a word</summary>
+      <description>
+        squeekboard-omamobile: the row above the keys offers the picture for
+        a word that has one. Needs suggestions.
+      </description>
+    </key>
     <key name='key-popups' type='b'>
       <default>true</default>
       <summary>Show the pressed letter above the finger</summary>

@@ -423,6 +423,8 @@ pub enum Pick {
     Rescue(String),
     /// The next word, nothing of it typed yet
     Next(String),
+    /// Replace the current word with its picture
+    Emoji(&'static str),
 }
 
 impl Pick {
@@ -431,6 +433,7 @@ impl Pick {
             Pick::Verbatim(w) | Pick::Undo(w) => format!("\u{201c}{}\u{201d}", w),
             Pick::Word(w) | Pick::Next(w) => w.clone(),
             Pick::Rescue(w) => w.trim_end().to_string(),
+            Pick::Emoji(e) => e.to_string(),
         }
     }
 }
