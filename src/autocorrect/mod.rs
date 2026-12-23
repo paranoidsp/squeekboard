@@ -4,11 +4,14 @@
  * decisions into input-method requests; the strip is drawn in panel.c.
  */
 
+pub mod aim;
 pub mod contractions;
+pub mod emoji;
 pub mod engine;
 pub mod habits;
 pub mod hunspell;
 pub mod pairs;
+pub mod thumb;
 pub mod tracker;
 
 use std::path::PathBuf;
@@ -79,6 +82,7 @@ pub fn load_engine() -> Option<Engine> {
     let mut e = Engine::new(lex, speller, Personal::load(personal_path()));
     e.pairs = load_pairs();
     e.habits = habits::Habits::load(data_file("habits.txt"));
+    e.thumb = thumb::Thumb::load(data_file("thumb.txt"));
     Some(e)
 }
 

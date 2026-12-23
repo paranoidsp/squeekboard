@@ -342,7 +342,12 @@ pub mod c {
 
             let tap = layout.tap_at(&point);
             let start = (point.x as f32, point.y as f32);
-            let index = layout.find_index_by_position(point);
+            let index = layout.find_index_by_position(point.clone());
+            // between two letters: the one the word goes on with
+            let (index, tap) = match index.and_then(|i| layout.aimed(&point, i, || submission.next_letters())) {
+                Some((i, tap)) => (Some(i), Some(tap)),
+                None => (index, tap),
+            };
 
             if let Some((row, position_in_row)) = index {
                 let button = ButtonPosition {
@@ -755,7 +760,7 @@ impl ActiveButtons {
             None => Presence::Missing,
         }
     }
-    fn iter_pressed(&self) -> impl Iterator<Item=(&ButtonPosition, &KeyState)> {
+    pub fn iter_pressed(&self) -> impl Iterator<Item=(&ButtonPosition, &KeyState)> {
         self.0.iter().filter(|(_p, s)| s.pressed == PressType::Pressed)
     }
 }
@@ -853,6 +858,11 @@ fn is_space(button: &Button) -> bool {
     matches!(&button.action, Action::Submit { text: Some(t), .. } if t.as_bytes() == b" ")
 }
 
+/// How tall the row of digits is, of a letter row
+pub const NUMBER_ROW_HEIGHT: f64 = 0.65;
+/// ... and what it adds to a keyboard of four rows
+pub const NUMBER_ROW_GROWTH: f64 = 1.0 + NUMBER_ROW_HEIGHT / 4.0;
+
 /// The letter a key types, if it types one
 fn key_letter(button: &Button) -> Option<char> {
     match &button.action {
@@ -861,6 +871,16 @@ fn key_letter(button: &Button) -> Option<char> {
             c.next().filter(|l| c.next().is_none() && l.is_ascii_alphabetic())
         },
         _ => None,
+    }
+}
+
+/// Where the keys begin, and how wide they are together
+fn one_side(hand: &str, width: f64) -> (f64, f64) {
+    const SHARE: f64 = 0.82;
+    match hand {
+        "left" => (0.0, width * SHARE),
+        "right" => (width * (1.0 - SHARE), width * SHARE),
+        _ => (0.0, width),
     }
 }
 
@@ -922,7 +942,7 @@ impl LayoutData {
     }
 
     /// Size including margins
-    fn calculate_size(&self) -> Size {
+    pub fn calculate_size(&self) -> Size {
         let inner_size = self.calculate_inner_size();
         Size {
             width: self.margins.left + inner_size.width + self.margins.right,
@@ -938,6 +958,15 @@ impl LayoutData {
         &self,
         available: Size,
     ) -> c::Transformation {
+        // for one thumb: the keys keep to one side of an upright phone
+        let hand = if self.kind == ArrangementKind::Base { crate::state::choice("one-handed") } else { String::new() };
+        let (left, wide) = one_side(&hand, available.width);
+        let mut place = self.calculate_transformation_in(Size { width: wide, height: available.height });
+        place.origin_x += left;
+        place
+    }
+
+    fn calculate_transformation_in(&self, available: Size) -> c::Transformation {
         let gsettings = Settings::new("sm.puri.Squeekboard");
         let stretch_layout_to_fit_panel = gsettings.boolean ("layout-shape-changes-to-fit-panel");
 
@@ -1055,6 +1084,27 @@ impl Layout {
         crate::swipe::Keys::new(letters)
     }
 
+    /// The letter key that a tap on the key `hit` was meant for, and where the
+    /// tap is from its centre. None: the key that was hit.
+    fn aimed(&self, point: &c::Point, hit: (usize, usize), next: impl FnOnce() -> Option<(crate::autocorrect::aim::Next, crate::autocorrect::thumb::Lean)>) -> Option<((usize, usize), (f32, f32))> {
+        use crate::autocorrect::aim::{aim, AimWeights, Near};
+        let mut near = Vec::new();
+        self.foreach_visible_button(|offset, button, index| {
+            let dx = ((point.x - offset.x - button.size.width / 2.0) / button.size.width) as f32;
+            let dy = ((point.y - offset.y - button.size.height / 2.0) / button.size.height) as f32;
+            if dx.abs() < 1.0 && dy.abs() < 1.0 {
+                if let Some(letter) = key_letter(button) { near.push((index, Near { letter, dx, dy })); }
+            }
+        });
+        let at = near.iter().find(|n| n.0 == hit)?.1;
+        let w = AimWeights::default();
+        if at.dx.abs() <= w.core && at.dy.abs() <= w.core { return None; }
+        let others: Vec<Near> = near.iter().filter(|n| n.0 != hit).map(|n| n.1).collect();
+        let (next, lean) = next()?;
+        let to = aim(at, &others, &next, &lean, &w);
+        near.iter().find(|n| n.1 == to && n.0 != hit).map(|n| (n.0, (to.dx, to.dy)))
+    }
+
     fn find_index_by_position(&self, point: c::Point) -> Option<(usize, usize)> {
         let (offset, view) = self.get_current_view_position();
         view.find_button_by_position(point - offset)
@@ -1076,6 +1126,9 @@ impl Layout {
         });
         near
     }
+
+    /// Is a finger drawing a word?
+    pub fn is_swiping(&self) -> bool { self.state.swipe.as_ref().map(|s| s.moving).unwrap_or(false) }
 
     /// Returns index within current view too.
     pub fn foreach_visible_button<F>(&self, mut f: F)
@@ -1855,6 +1908,15 @@ mod test {
         assert_eq!(transformation.scale_y, 1.0, "transformation.scale_y changed.");
         assert_eq!(transformation.origin_x, origin_x_comparison, "transformation.origin_x changed.");
         assert_eq!(transformation.origin_y, 0.0, "transformation.origin_y changed.");
+    }
+
+    #[test]
+    fn one_hand_keeps_the_keys_on_its_side() {
+        assert_eq!(one_side("off", 1000.0), (0.0, 1000.0));
+        assert_eq!(one_side("", 1000.0), (0.0, 1000.0));
+        let (at, wide) = one_side("right", 1000.0);
+        assert!((at + wide - 1000.0).abs() < 0.001 && wide < 900.0);
+        assert_eq!(one_side("left", 1000.0).0, 0.0);
     }
 
     #[test]

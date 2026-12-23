@@ -234,6 +234,7 @@ impl AutoCorrect {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
             self.engine.habits.save();
+            self.engine.thumb.save();
             // a switch in Settings that acts as a button
             if let Some(s) = self.settings.as_ref().filter(|s| gio::prelude::SettingsExt::boolean(*s, "forget-learned")) {
                 self.engine.forget();
@@ -268,6 +269,7 @@ impl AutoCorrect {
                 let (ac, sugg) = self.wanted(im);
                 if sugg {
                     self.tracker.next_words = self.prose_field(im) && self.setting("next-word");
+                    self.tracker.emoji = self.prose_field(im) && self.setting("emoji-suggestions");
                     let before = im.text_before_cursor();
                     let strip = self.tracker.strip(&self.engine, ac, before.as_deref());
                     match parked {
@@ -314,6 +316,8 @@ pub struct Submission {
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
     held_letter: Option<HeldLetter>,
+    /// For the letter above the finger
+    symbol_shown: Option<&'static str>,
     /// The edit being made puts a symbol in a held letter's place
     swaps_letter: bool,
     /// A BackSpace that is held down
@@ -773,6 +777,7 @@ impl Submission {
             modifiers_active: Vec::new(),
             erasing: None,
             held_letter: None,
+            symbol_shown: None,
             swaps_letter: false,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
@@ -792,6 +797,18 @@ impl Submission {
             watching: false,
         }
     }
+
+    /// How likely each letter is to come next, where a tap between two keys
+    /// may go to the likelier one: in ordinary text with autocorrect on
+    pub fn next_letters(&self) -> Option<(autocorrect::aim::Next, autocorrect::thumb::Lean)> {
+        let (ac, im) = match (&self.autocorrect, &self.imservice) { (Some(ac), Some(im)) => (ac, im), _ => return None };
+        if !self.modifiers_active.is_empty() || !ac.setting("likely-keys") || !ac.wanted(im).0 { return None; }
+        let (word, prev) = ac.tracker.going_on()?;
+        Some((ac.engine.next_letters(word, prev.as_deref()).unwrap_or(autocorrect::aim::ANY), ac.engine.thumb.lean()))
+    }
+
+    /// The symbol the held letter became, until the next key
+    pub fn symbol_shown(&self) -> Option<&'static str> { self.symbol_shown }
 
     /// Is what is typed here not for others to see?
     pub fn is_secret_field(&self) -> bool {
@@ -837,6 +854,7 @@ impl Submission {
         for w in ac.tracker.take_learned() { ac.engine.personal.add(&w); }
         let learn = want_ac && ac.setting("learn-words");
         for (prev, w) in ac.tracker.take_written() { if learn { ac.engine.learn(prev.as_deref(), &w); } }
+        for t in ac.tracker.take_touches() { if learn { ac.engine.note_touch(&t); } }
         match edit {
             Some(edit) => {
                 let (erase, typed) = match data { SubmitData::Text(t) => (false, t.to_str().unwrap_or("").to_string()), SubmitData::Erase => (true, String::new()), _ => (false, String::new()) };
@@ -1351,6 +1369,7 @@ impl Submission {
         let erase = matches!(data, SubmitData::Erase);
         // another key while BackSpace or a letter is down: that one is not held
         self.erasing = None;
+        self.symbol_shown = None;
         self.held_letter = match &data {
             SubmitData::Text(t) if !mods_are_on => t.to_str().ok()
                 .filter(|t| symbol_when_held(t).is_some() && self.holds_symbols())
@@ -1482,6 +1501,8 @@ impl Submission {
             self.swaps_letter = true;
             self.apply_edit(edit, false, String::new(), time);
             self.swaps_letter = false;
+            self.symbol_shown = Some(symbol);
+            crate::drawing::redraw_last();
             self.autocorrect_update_strip();
         }
     }

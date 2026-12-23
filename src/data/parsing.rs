@@ -39,7 +39,10 @@ pub struct Layout {
     views: HashMap<String, Vec<ButtonIds>>,
     #[serde(default)] 
     buttons: HashMap<String, ButtonMeta>,
-    outlines: HashMap<String, Outline>
+    outlines: HashMap<String, Outline>,
+    /// Views that are less tall stand at the bottom, not in the middle
+    #[serde(skip)]
+    bottom: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
@@ -153,6 +156,33 @@ impl Layout {
         serde_yaml::from_reader(infile).map_err(Error::Yaml)
     }
 
+    /// Digits above the first row of letters. Views without letters stay as
+    /// they are; `build` keeps their keys at the bottom, where they were.
+    pub fn with_number_row(mut self) -> Layout {
+        let normal = match self.outlines.get("default") { Some(o) => o.clone(), None => return self };
+        let mut done = false;
+        for rows in self.views.values_mut() {
+            let letters = |row: &ButtonIds| {
+                let n = row.split_ascii_whitespace().filter(|b| b.chars().count() == 1 && b.chars().all(char::is_alphabetic)).count();
+                n >= 9 && n == row.split_ascii_whitespace().count()
+            };
+            if let Some(i) = rows.iter().position(letters) {
+                rows.insert(i, (0..10).map(|d| format!("digit-{}", (d + 1) % 10)).collect::<Vec<_>>().join(" "));
+                done = true;
+            }
+        }
+        if !done { return self; }
+        for d in 0..10 {
+            let d = d.to_string();
+            self.buttons.insert(format!("digit-{}", d), ButtonMeta {
+                text: Some(d.clone()), label: Some(d), outline: Some("digits".into()), ..ButtonMeta::default()
+            });
+        }
+        self.outlines.insert("digits".into(), Outline { width: normal.width, height: normal.height * crate::layout::NUMBER_ROW_HEIGHT });
+        self.bottom = true;
+        self
+    }
+
     pub fn build<H: logging::Handler>(self, mut warning_handler: H)
         -> (Result<crate::layout::LayoutParseData, FormattingError>, H)
     {
@@ -251,6 +281,7 @@ impl Layout {
             }).collect();
 
         // Center views on the same point.
+        let bottom = self.bottom;
         let views = {
             let total_size = layout::View::calculate_super_size(
                 views.iter().map(|(_name, view)| view).collect()
@@ -261,7 +292,7 @@ impl Layout {
                 (
                     layout::c::Point {
                         x: (total_size.width - view.get_size().width) / 2.0,
-                        y: (total_size.height - view.get_size().height) / 2.0,
+                        y: (total_size.height - view.get_size().height) / if bottom { 1.0 } else { 2.0 },
                     },
                     view,
                 ),
@@ -565,6 +596,26 @@ mod tests {
     }
 
     #[test]
+    fn a_number_row() {
+        let us = || Layout::from_resource("us").unwrap();
+        let size = |l: Layout| {
+            let v = l.build(ProblemPanic).0.unwrap().views;
+            let at = |name: &str| { let (o, view) = &v[name]; (o.y, view.get_size().height, view.get_rows().len()) };
+            (at("base"), at("upper"), at("numbers"))
+        };
+        let ((_, tall, 4), _, _) = size(us()) else { panic!("four rows") };
+        let (base, upper, numbers) = size(us().with_number_row());
+        assert_eq!((base.2, upper.2, numbers.2), (5, 5, 4));
+        assert!((base.1 - tall * crate::layout::NUMBER_ROW_GROWTH).abs() < 0.01, "the letters keep their height");
+        assert!((numbers.0 + numbers.1 - base.1).abs() < 0.01, "the bottom row does not move between the views");
+        // no letters, no row; and every keyboard still loads with one
+        assert_eq!(Layout::from_resource("number/us").unwrap().with_number_row(), Layout::from_resource("number/us").unwrap());
+        for name in ["terminal/us", "email/us", "url/us", "de", "fr"] {
+            Layout::from_resource(name).unwrap().with_number_row().build(ProblemPanic).0.unwrap();
+        }
+    }
+
+    #[test]
     fn test_parse_path() {
         assert_eq!(
             Layout::from_file(path_from_root("tests/layout.yaml")).unwrap(),
@@ -587,6 +638,7 @@ mod tests {
                 outlines: hashmap!{
                     "default".into() => Outline { width: 0f64, height: 0f64 }, 
                 },
+                bottom: false,
             }
         );
     }
