@@ -105,6 +105,8 @@ struct AutoCorrect {
     /// imservice serial when we last committed; surrounding text from the
     /// same serial does not include our commit yet
     our_serial: Option<u32>,
+    /// When the first text went out that the app has not reported
+    unreported_since: std::time::Instant,
     /// The text of our last commit, to recognise the app's report of it
     last_commit: Option<String>,
     /// This field answers a commit with the text from before it (Chromium 159)
@@ -129,6 +131,7 @@ impl AutoCorrect {
             tracker: Tracker::new(),
             activations: 0,
             our_serial: None,
+            unreported_since: std::time::Instant::now(),
             last_commit: None,
             late_reports: false,
             strip: [None, None, None],
@@ -183,6 +186,12 @@ impl AutoCorrect {
             && !imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
             && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha)
             && self.setting("capitalize-i")
+    }
+
+    /// A text of ours went out
+    fn note_serial(&mut self, serial: u32) {
+        if self.our_serial != Some(serial) { self.unreported_since = std::time::Instant::now(); }
+        self.our_serial = Some(serial);
     }
 
     /// Follows focus changes and cursor moves the app reports
@@ -326,7 +335,17 @@ struct Waiting {
     serial: u32,
     ticks: u32,
     field: u32,
+    /// The first text the app has not reported, or when we asked
+    since: std::time::Instant,
 }
+
+/// A report that comes later than this says that the app hung. Whatever the
+/// owner tapped meanwhile is still waiting in it, and moves the cursor right
+/// after the report: the correction would take another word's place ("hello"
+/// became "weird" in GTK3, 2026-12-23). The word stays as typed.
+const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn too_late(waited: std::time::Duration, new_report: bool) -> bool { new_report && waited > TOO_LATE }
 
 /// What a held edit still has to do, looked at every HELD_PICK_TICK_MS
 #[derive(Debug, PartialEq)]
@@ -570,7 +589,7 @@ impl Submission {
             None => {
                 if let SubmitData::Text(t) = data {
                     // the text goes out as usual; mark it ours for sync()
-                    ac.our_serial = Some(imservice.serial());
+                    ac.note_serial(imservice.serial());
                     ac.last_commit = t.to_str().ok().map(String::from);
                 }
                 false
@@ -606,11 +625,13 @@ impl Submission {
                 if let (false, Some(ac)) = (fresh, &mut self.autocorrect) {
                     ac.late_reports |= ac.last_commit.is_some() && ac.our_serial != Some(im.serial());
                 }
+                let since = self.autocorrect.as_ref().filter(|ac| !ask && ac.our_serial == Some(im.serial()))
+                    .map(|ac| ac.unreported_since).unwrap_or_else(std::time::Instant::now);
                 let last = self.autocorrect.as_ref().and_then(|ac| ac.last_commit.as_deref());
                 let before = text_before_word(im.text_before_cursor().as_deref(), last, &edit.deleted).map(|b| b + &edit.deleted);
                 if ask { let _ = im.commit_string(&CString::default()); }
                 let _ = im.commit();
-                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations() });
+                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations(), since });
                 return true;
             }
         }
@@ -652,7 +673,7 @@ impl Submission {
             .is_ok();
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.our_serial = Some(serial);
+            ac.note_serial(serial);
             ac.last_commit = Some(edit.insert.clone());
         }
         ok
@@ -680,7 +701,8 @@ impl Submission {
                 return;
             },
         };
-        if whole || report.as_deref().map(|b| whole_word_before(b, &w.edit.deleted)).unwrap_or(false) {
+        let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true));
+        if !late && (whole || report.as_deref().map(|b| whole_word_before(b, &w.edit.deleted)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
             return;
         }
@@ -806,7 +828,7 @@ impl Submission {
         let _ = im.commit_string(&text).and_then(|()| im.commit());
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.our_serial = Some(serial);
+            ac.note_serial(serial);
             ac.last_commit = text.to_str().ok().map(String::from);
         }
     }
@@ -1246,6 +1268,15 @@ mod pending_tests {
         assert_eq!(text_before_word(Some("so its "), Some("a"), "its a").as_deref(), Some("so "));
         assert_eq!(text_before_word(Some("so t"), Some("h"), "teh"), None, "too old to know");
         assert_eq!(text_before_word(None, Some("h"), "teh"), None);
+    }
+
+    #[test]
+    fn a_late_report_is_no_reason_to_edit() {
+        let ms = std::time::Duration::from_millis;
+        assert!(!too_late(ms(60), true), "Chromium, one or two keys behind");
+        assert!(!too_late(TOO_LATE, true));
+        assert!(too_late(TOO_LATE + ms(1), true), "it hung: a tap may be waiting in it");
+        assert!(!too_late(ms(900), false), "nothing reported: other rules decide");
     }
 
     #[test]
