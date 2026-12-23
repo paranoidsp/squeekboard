@@ -1004,6 +1004,14 @@ impl Submission {
         self.autocorrect_update_strip();
     }
 
+    /// While the screen is recorded: keys pressed for a password don't light up
+    pub fn hides_presses(&self) -> bool {
+        use imservice::{ContentHint, ContentPurpose::{Password, Pin}};
+        self.imservice.as_ref().map(|im| im.is_active()
+            && (im.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) || matches!(im.purpose(), Password | Pin)))
+            .unwrap_or(false) && crate::sms_code::filmed()
+    }
+
     /// Does sliding on the space bar move the cursor? In every field: only
     /// arrow keys go out. Never with a modifier held.
     pub fn space_slides(&self) -> bool {
