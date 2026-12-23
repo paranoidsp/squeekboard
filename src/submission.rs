@@ -430,10 +430,10 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
 /// stays as typed. (It also was the cause of a word that took another's
 /// place in GTK3, 2026-12-23.)
 ///
-/// 150 ms after the key goes down no thumb has lifted, reached another box and
+/// 200 ms after the key goes down no thumb has lifted, reached another box and
 /// lifted again, which is when a tap counts. What goes out before that stands
 /// ahead of the tap in the app's queue, even if the app hangs next.
-const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(150);
+const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(200);
 /// The same for a suggestion that was tapped: that one was asked for
 const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(250);
 
