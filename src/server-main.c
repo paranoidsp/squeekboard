@@ -453,6 +453,8 @@ main (int argc, char **argv)
 
     register_ui_loop_handler(rsobjects.receiver, &instance.panel_manager, rsobjects.popover, instance.settings_context, instance.dbus_handler);
 
+    submission_watch_codes(rsobjects.submission);
+
     session_register();
 
     if (debug_flags & SQUEEKBOARD_DEBUG_FLAG_GTK_INSPECTOR) {

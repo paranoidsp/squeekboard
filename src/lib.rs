@@ -41,6 +41,7 @@ mod panel;
 mod popover;
 mod receiver;
 pub mod resources;
+mod sms_code;
 mod state;
 mod style;
 mod submission;
