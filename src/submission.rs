@@ -68,6 +68,11 @@ pub mod c {
         (Some(true) == active) as u8
     }
 
+    /// Offer codes from messages from now on (sms_code.rs)
+    #[no_mangle]
+    pub extern "C"
+    fn submission_watch_codes(submission: Submission) { crate::sms_code::start(submission.clone_ref()); }
+
     /// A tap on the suggestion strip (panel.c)
     #[no_mangle]
     pub extern "C"
@@ -243,7 +248,7 @@ impl AutoCorrect {
         }
     }
 
-    fn update_strip(&mut self, imservice: Option<&IMService>, parked: Option<&Parked>) {
+    fn update_strip(&mut self, imservice: Option<&IMService>, parked: Option<&Parked>, code: Option<Pick>) {
         let strip = match imservice {
             Some(im) => {
                 let (ac, sugg) = self.wanted(im);
@@ -262,6 +267,7 @@ impl AutoCorrect {
             },
             None => [None, None, None],
         };
+        let strip = crate::sms_code::place(strip, code);
         if strip == self.strip {
             return;
         }
@@ -270,7 +276,7 @@ impl AutoCorrect {
             .collect();
         let ptr = |c: &Option<CString>| c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
         // bold middle when Space will replace the word with it
-        let bold = matches!((&strip[0], &strip[1]), (Some(Pick::Verbatim(_)), Some(Pick::Word(_))));
+        let bold = matches!(&strip, [Some(Pick::Verbatim(_)), Some(Pick::Word(_)), _] | [Some(Pick::Code(_)), Some(Pick::Word(_)), Some(Pick::Verbatim(_))]);
         unsafe {
             c::squeek_suggestions_set(ptr(&labels[0]), ptr(&labels[1]), ptr(&labels[2]), bold as u32);
         }
@@ -309,6 +315,8 @@ pub struct Submission {
     /// Where on its key the next press landed (layout.rs)
     tap: Option<autocorrect::engine::Tap>,
     autocorrect: Option<AutoCorrect>,
+    /// A sign-in code from an SMS (sms_code.rs)
+    pub codes: crate::sms_code::Codes,
     /// The text of a BackSpace-fallback edit, held back until the key's
     /// release (or the next key): the BackSpaces travel as key events and
     /// the commit as input-method events, and clients that handle the two
@@ -655,6 +663,7 @@ impl Submission {
             paused: false,
             tap: None,
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
+            codes: Default::default(),
             pending: PendingCommit::default(),
             held_pick: None,
             waiting: None,
@@ -958,9 +967,41 @@ impl Submission {
     }
 
     fn autocorrect_update_strip(&mut self) {
+        let code = self.codes.pick(self.field());
         if let Some(ac) = &mut self.autocorrect {
-            ac.update_strip(self.imservice.as_deref(), self.parked.as_ref());
+            ac.update_strip(self.imservice.as_deref(), self.parked.as_ref(), code);
         }
+    }
+
+    /// The text field in focus
+    pub fn field(&self) -> Option<u32> { self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations()) }
+
+    /// The code from an SMS came, went, or may be shown now
+    pub fn show_code(&mut self) {
+        let code = self.codes.pick(self.field());
+        let ac = match &mut self.autocorrect { Some(ac) => ac, None => return };
+        if ac.strip[0] == code || (code.is_none() && !matches!(ac.strip[0], Some(Pick::Code(_)))) { return; }
+        // (nothing of the field before this one next to it)
+        if let Some(im) = self.imservice.as_deref().filter(|im| im.is_active() && im.activations() != ac.activations) { ac.sync(im, None); }
+        self.autocorrect_update_strip();
+    }
+
+    /// The code goes out as it is. The tracker starts afresh, as after a
+    /// moved cursor, and learns nothing from the word the code stands in.
+    fn type_code(&mut self, code: &crate::sms_code::Code) {
+        if let Some(text) = self.codes.take(code, self.field()).and_then(|t| CString::new(t).ok()) {
+            self.note_sent();
+            if let Some(im) = self.imservice.as_mut() {
+                let _ = im.commit_string(&text).and_then(|()| im.commit());
+                let serial = im.serial();
+                if let Some(ac) = &mut self.autocorrect {
+                    ac.note_text(serial, None);
+                    ac.tracker.reset();
+                    ac.tracker.private_key();
+                }
+            }
+        }
+        self.autocorrect_update_strip();
     }
 
     /// Does sliding on the space bar move the cursor? In every field: only
@@ -1003,6 +1044,7 @@ impl Submission {
             Some(p) => p,
             None => return false,
         };
+        if let Pick::Code(code) = &pick { self.type_code(code); return false; }
         // the owner may have gone elsewhere in the text since the strip was
         // drawn: then it shows the wrong word, draw it again
         let was = (ac.tracker.word().to_string(), ac.tracker.can_undo());
