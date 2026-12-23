@@ -546,7 +546,8 @@ impl Tracker {
         self.sent.restart(Some(before_cursor));
         if self.auto_space.as_deref().map(|w| !before_cursor.ends_with(&format!("{} ", w))).unwrap_or(false) { self.auto_space = None; }
         self.at_start = sentence_start(before_cursor, self.caps_first, self.caps_after);
-        self.pending_end = false;
+        // (the next Space begins a sentence after "word.", whoever wrote it)
+        self.pending_end = before_cursor.ends_with(['.', '!', '?']);
         let (w, t) = split_tail(before_cursor);
         if w != self.word || t != self.token {
             self.own_capital = self.capital_in(before_cursor);
@@ -1706,6 +1707,27 @@ mod tests {
         assert_eq!(sentence_start("Hi there", true, true), Some(false));
         assert_eq!(sentence_start("one\n", true, true), Some(true));
         assert_eq!(sentence_start("e.g. ", true, true), Some(false));
+    }
+
+    #[test]
+    fn a_stop_the_app_reports_begins_a_sentence() {
+        // a tapped word, a full stop: the stop goes out alone, the app reports
+        // "word .", then the edit makes it "word."
+        let mut e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        assert_eq!(shown(&mut t, &e, "ok so hel"), "Ok so hel");
+        t.pick(&Pick::Word("hello".into()), &mut e).unwrap();
+        assert!(t.on_text(".", &e, true, None).is_some());
+        t.adopt("Ok so hello .");
+        t.adopt("Ok so hello.");
+        assert_eq!(shown(&mut t, &e, " and"), " And");
+        t.adopt("e.g.");
+        assert_eq!(shown(&mut t, &e, " and"), " and");
+        t.adopt("one.");
+        assert_eq!(shown(&mut t, &e, "5"), "5");
+        assert_eq!(shown(&mut t, &e, " and"), " and");
     }
 
     #[test]
