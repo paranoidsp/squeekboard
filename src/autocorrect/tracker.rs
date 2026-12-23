@@ -240,7 +240,7 @@ impl Tracker {
         let newest = self.sent.states.len().saturating_sub(1);
         // just what we expect is no news, whoever changed it (Qt6 says `other`
         // of our own edits): the space we brought stays ours
-        if how.other && !self.sent.open && self.sent.states.back().map(|s| s == report).unwrap_or(false) && self.agrees_with(report) {
+        if how.other && !self.sent.open && self.sent.states.back().map(|s| self.sent.shows(report, s)).unwrap_or(false) && self.agrees_with(report) {
             self.sent.seen = newest;
             return false;
         }
@@ -285,6 +285,9 @@ impl Tracker {
         self.adopt(text);
         true
     }
+
+    /// The space after a picked word is no longer ours to take back
+    pub fn forget_space(&mut self) { self.auto_space = None; }
 
     /// Something of ours went out: a key, a tap on the strip, an edit that waited
     pub fn note_sent(&mut self, now_ms: u32) { self.last_sent_ms = Some(now_ms); }
@@ -886,6 +889,32 @@ mod tests {
         assert_eq!((t.word(), t.own_capital), ("Zyqx", true));
         t.adopt("So. Zyqxa");
         assert!(!t.own_capital, "that capital may be ours");
+    }
+
+    #[test]
+    fn our_own_edit_reported_by_others_in_a_long_text() {
+        // (Galadriel, 2026-12-23) once the field holds more than SENT_CHARS
+        let mut e = engine();
+        let long = "ok so this is a longer message than sixty-four letters, as most messages are. so ";
+        let mut t = Tracker::new();
+        t.adopt(&format!("{}hel", long));
+        t.pick(&Pick::Word("hello".into()), &mut e).unwrap();
+        t.follow(&format!("{}hello ", long), How { other: true, ..How::default() });
+        let ed = t.on_text(" ", &e, true, Some(&format!("{}hello ", long)));
+        assert_eq!(ed.map(|e| (e.deleted, e.insert)), Some((String::new(), String::new())), "a double space");
+    }
+
+    #[test]
+    fn a_space_in_a_password_is_not_swallowed() {
+        // (Galadriel, 2026-12-23) a field that turned private, whatever was picked before
+        let mut e = engine();
+        for key in [" ", "!"] {
+            let mut t = Tracker::new();
+            t.adopt("ok hel");
+            t.pick(&Pick::Word("hello".into()), &mut e).unwrap();
+            t.forget_space();
+            assert!(t.on_text(key, &e, false, None).is_none());
+        }
     }
 
     #[test]

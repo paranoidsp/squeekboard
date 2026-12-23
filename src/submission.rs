@@ -105,6 +105,8 @@ struct AutoCorrect {
     /// imservice serial when we last committed; surrounding text from the
     /// same serial does not include our commit yet
     our_serial: Option<u32>,
+    /// How many texts of ours went out since the app's last report
+    unreported: u32,
     /// The text of our last commit, to recognise the app's report of it
     last_commit: Option<String>,
     /// This field answers a commit with the text from before it (Chromium 159)
@@ -129,6 +131,7 @@ impl AutoCorrect {
             tracker: Tracker::new(),
             activations: 0,
             our_serial: None,
+            unreported: 0,
             last_commit: None,
             late_reports: false,
             strip: [None, None, None],
@@ -185,12 +188,25 @@ impl AutoCorrect {
             && self.setting("capitalize-i")
     }
 
+    /// A text of ours went out
+    fn note_text(&mut self, serial: u32, text: Option<&str>) {
+        self.unreported = if self.our_serial == Some(serial) { self.unreported + 1 } else { 1 };
+        self.our_serial = Some(serial);
+        self.last_commit = text.map(String::from);
+    }
+
+    /// The app has stopped reporting: Qt 6.12 does in a single-line box that
+    /// is full, because its cursor stays in place there (wire log,
+    /// 2026-12-23). What we sent is then all there is to know.
+    fn app_is_silent(&self, serial: u32) -> bool { silent(self.our_serial, serial, self.unreported) }
+
     /// Follows focus changes and cursor moves the app reports
     fn sync(&mut self, imservice: &IMService, now: Option<Timestamp>) {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
             self.tracker.new_field();
             self.our_serial = None;
+            self.unreported = 0;
             self.last_commit = None;
             self.late_reports = false;
             // a newly focused field: where its text leaves the cursor
@@ -345,6 +361,12 @@ fn cut_out(was: &str, now: &str) -> bool {
     let n = now.chars().count();
     n < was.chars().count() && head + tail >= n
 }
+
+/// Texts of ours without a report after which an app counts as silent. The
+/// slowest that do report (Chromium at 10 keys a second) were two behind.
+const SILENT_TEXTS: u32 = 4;
+
+fn silent(our_serial: Option<u32>, serial: u32, unreported: u32) -> bool { our_serial == Some(serial) && unreported >= SILENT_TEXTS }
 
 /// `ours`: `deleted` is what we last put in, and the app has not reported
 /// since. It is then right before the cursor (a moved cursor is reported).
@@ -542,7 +564,8 @@ impl Submission {
         let (cap_first, cap_after) = ac.caps_wanted(imservice);
         ac.tracker.set_caps(cap_first, cap_after);
         ac.sync(imservice, Some(time));
-        let (want_ac, _) = ac.wanted(imservice);
+        let (want_ac, want_strip) = ac.wanted(imservice);
+        if !want_ac && !want_strip { ac.tracker.forget_space(); }      // a private field: every key is meant
         let want_i = ac.i_wanted(imservice);
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
@@ -570,8 +593,7 @@ impl Submission {
             None => {
                 if let SubmitData::Text(t) = data {
                     // the text goes out as usual; mark it ours for sync()
-                    ac.our_serial = Some(imservice.serial());
-                    ac.last_commit = t.to_str().ok().map(String::from);
+                    ac.note_text(imservice.serial(), t.to_str().ok());
                 }
                 false
             },
@@ -652,8 +674,7 @@ impl Submission {
             .is_ok();
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.our_serial = Some(serial);
-            ac.last_commit = Some(edit.insert.clone());
+            ac.note_text(serial, Some(&edit.insert));
         }
         ok
     }
@@ -679,6 +700,10 @@ impl Submission {
                 }
                 return;
             },
+        };
+        let whole = whole || match (&self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => im.answers_at_once() && im.serial() == w.serial && ac.app_is_silent(w.serial),
+            _ => false,
         };
         if whole || report.as_deref().map(|b| whole_word_before(b, &w.edit.deleted)).unwrap_or(false) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
@@ -806,8 +831,7 @@ impl Submission {
         let _ = im.commit_string(&text).and_then(|()| im.commit());
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.our_serial = Some(serial);
-            ac.last_commit = text.to_str().ok().map(String::from);
+            ac.note_text(serial, text.to_str().ok());
         }
     }
 
@@ -858,6 +882,8 @@ impl Submission {
                     // (Qt6 is silent after a deletion with an insertion: the text is what we made it)
                     let ours = self.autocorrect.as_ref().map(|ac| !ac.late_reports && ac.our_serial == Some(im.serial())
                         && ac.last_commit.as_deref().map(|c| whole_word_before(c, &w.edit.deleted)).unwrap_or(false)).unwrap_or(false);
+                    let ours = ours || (w.ticks >= ASKED_TICKS && self.autocorrect.as_ref().map(|ac| ac.app_is_silent(im.serial())).unwrap_or(false));
+                    let ours = ours && im.answers_at_once();      // never blind in Chromium: it would delete nothing, or the wrong text
                     let ours = if w.asked { w.ticks >= ASKED_TICKS && im.serial() == w.serial } else { ours };
                     waiting_step(im.text_before_cursor().as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
                 },
@@ -1246,6 +1272,14 @@ mod pending_tests {
         assert_eq!(text_before_word(Some("so its "), Some("a"), "its a").as_deref(), Some("so "));
         assert_eq!(text_before_word(Some("so t"), Some("h"), "teh"), None, "too old to know");
         assert_eq!(text_before_word(None, Some("h"), "teh"), None);
+    }
+
+    #[test]
+    fn an_app_that_stopped_reporting() {
+        assert!(silent(Some(7), 7, SILENT_TEXTS));
+        assert!(!silent(Some(7), 7, SILENT_TEXTS - 1), "only late");
+        assert!(!silent(Some(7), 8, 9), "it reported since");
+        assert!(!silent(None, 7, 0));
     }
 
     #[test]
