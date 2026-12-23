@@ -12,6 +12,7 @@ pub mod habits;
 pub mod hunspell;
 pub mod pairs;
 pub mod thumb;
+pub mod tapped;
 pub mod tracker;
 
 use std::path::PathBuf;

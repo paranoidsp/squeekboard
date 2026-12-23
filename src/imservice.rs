@@ -166,11 +166,17 @@ pub mod c {
             imservice.answers.report(&String::from_utf8_lossy(&p.surrounding_text.as_bytes()[..cursor]));
         }
         let tapped = imservice.pending.tapped_since(&imservice.current, std::mem::take(&mut imservice.enabled_again));
+        // the first a field tells of its text: the tap that gave it the focus
+        // may have been on a word
+        let first_text = imservice.pending.surrounding_known && (other_field || !imservice.current.surrounding_known);
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
         if focus_moved { crate::sms_code::field_changed(); }
+        if focus_moved && imservice.current.active { crate::submission::field_focused(); }
+        if first_text { crate::submission::text_tapped(); }
         if tapped {
+            crate::submission::text_tapped();
             imservice.sender.send(Event::Visibility(state::visibility::Event::FieldTapped))
                 .or_warn(&mut logging::Print, logging::Problem::Warning, "Can't send to state manager");
         }
@@ -689,6 +695,14 @@ impl IMService {
     /// All the app told of its text, on both sides of the cursor
     pub fn text_around_cursor(&self) -> Option<String> {
         if self.current.surrounding_known { Some(String::from_utf8_lossy(self.current.surrounding_text.as_bytes()).into_owned()) } else { None }
+    }
+
+    /// The app's text before and after the cursor
+    pub fn text_both_sides(&self) -> Option<(String, String)> {
+        let before = self.raw_text_before_cursor()?;
+        let all = std::str::from_utf8(self.current.surrounding_text.as_bytes()).ok()?;
+        let after = all.get(before.len()..)?.to_string();
+        Some((before, after))
     }
 
     /// How many bytes `text` takes before the cursor in the app's own text,
