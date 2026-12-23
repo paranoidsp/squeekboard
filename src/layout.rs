@@ -874,6 +874,16 @@ fn key_letter(button: &Button) -> Option<char> {
     }
 }
 
+/// Where the keys begin, and how wide they are together
+fn one_side(hand: &str, width: f64) -> (f64, f64) {
+    const SHARE: f64 = 0.82;
+    match hand {
+        "left" => (0.0, width * SHARE),
+        "right" => (width * (1.0 - SHARE), width * SHARE),
+        _ => (0.0, width),
+    }
+}
+
 /// A builder structure for picking up layout data from storage
 pub struct LayoutParseData {
     /// Point is the offset within the panel
@@ -948,6 +958,15 @@ impl LayoutData {
         &self,
         available: Size,
     ) -> c::Transformation {
+        // for one thumb: the keys keep to one side of an upright phone
+        let hand = if self.kind == ArrangementKind::Base { crate::state::choice("one-handed") } else { String::new() };
+        let (left, wide) = one_side(&hand, available.width);
+        let mut place = self.calculate_transformation_in(Size { width: wide, height: available.height });
+        place.origin_x += left;
+        place
+    }
+
+    fn calculate_transformation_in(&self, available: Size) -> c::Transformation {
         let gsettings = Settings::new("sm.puri.Squeekboard");
         let stretch_layout_to_fit_panel = gsettings.boolean ("layout-shape-changes-to-fit-panel");
 
@@ -1889,6 +1908,15 @@ mod test {
         assert_eq!(transformation.scale_y, 1.0, "transformation.scale_y changed.");
         assert_eq!(transformation.origin_x, origin_x_comparison, "transformation.origin_x changed.");
         assert_eq!(transformation.origin_y, 0.0, "transformation.origin_y changed.");
+    }
+
+    #[test]
+    fn one_hand_keeps_the_keys_on_its_side() {
+        assert_eq!(one_side("off", 1000.0), (0.0, 1000.0));
+        assert_eq!(one_side("", 1000.0), (0.0, 1000.0));
+        let (at, wide) = one_side("right", 1000.0);
+        assert!((at + wide - 1000.0).abs() < 0.001 && wide < 900.0);
+        assert_eq!(one_side("left", 1000.0).0, 0.0);
     }
 
     #[test]

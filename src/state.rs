@@ -447,7 +447,7 @@ Outcome:
                         scale_factor: output.scale as u32,
                         // Set the height of the panel for the layout.
                         pixels: strip_px + if screen_width < screen_height {
-                                 cmp::min((panel_height as f64 * scale_setting_vertical) as u32,
+                                 cmp::min((panel_height as f64 * scale_setting_vertical * height_factor(&choice("key-height"))) as u32,
                                         (px_size.height as f64 * (2.0 / 3.0)) as u32)
                                         }
                                 else {
@@ -486,6 +486,17 @@ fn has_number_row(arrangement: ArrangementKind, purpose: ContentPurpose) -> bool
 fn number_row_wanted() -> bool {
     let s = match gio::SettingsSchemaSource::default().and_then(|s| s.lookup("sm.puri.Squeekboard", true)) { Some(s) => s, None => return false };
     s.has_key("number-row") && Settings::new("sm.puri.Squeekboard").boolean("number-row")
+}
+
+/// One of our settings that is a choice; empty with an older schema
+pub fn choice(key: &str) -> String {
+    let s = match gio::SettingsSchemaSource::default().and_then(|s| s.lookup("sm.puri.Squeekboard", true)) { Some(s) => s, None => return String::new() };
+    if s.has_key(key) { Settings::new("sm.puri.Squeekboard").string(key).into() } else { String::new() }
+}
+
+/// What the owner makes of the keyboard's height
+fn height_factor(choice: &str) -> f64 {
+    match choice { "short" => 0.87, "tall" => 1.13, _ => 1.0 }
 }
 
 /// The keys stay as tall as they were: the row comes on top. At most two

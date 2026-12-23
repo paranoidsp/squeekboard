@@ -99,6 +99,18 @@
         or symbol in its corner. Not while swipe typing is on.
       </description>
     </key>
+    <key name='key-height' type='s'>
+      <choices><choice value='short'/><choice value='normal'/><choice value='tall'/></choices>
+      <default>'normal'</default>
+      <summary>Height of the keys</summary>
+      <description>squeekboard-omamobile: on an upright phone.</description>
+    </key>
+    <key name='one-handed' type='s'>
+      <choices><choice value='off'/><choice value='left'/><choice value='right'/></choices>
+      <default>'off'</default>
+      <summary>Keys on one side, for one thumb</summary>
+      <description>squeekboard-omamobile: on an upright phone.</description>
+    </key>
     <key name='key-popups' type='b'>
       <default>true</default>
       <summary>Show the pressed letter above the finger</summary>

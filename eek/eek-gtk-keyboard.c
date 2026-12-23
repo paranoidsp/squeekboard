@@ -59,6 +59,7 @@ typedef struct _EekGtkKeyboardPrivate
     LfbEvent *event;
 
     gulong kb_signal;
+    GSettings *settings; // owned, nullable
 } EekGtkKeyboardPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (EekGtkKeyboard, eek_gtk_keyboard, GTK_TYPE_DRAWING_AREA)
@@ -337,6 +338,8 @@ eek_gtk_keyboard_dispose (GObject *object)
         priv->kb_signal = 0;
     }
 
+    g_clear_object (&priv->settings);
+
     if (priv->renderer) {
         eek_renderer_free(priv->renderer);
         priv->renderer = NULL;
@@ -455,6 +458,15 @@ eek_gtk_keyboard_new (EekboardContextService *eekservice,
                       G_CALLBACK(on_notify_keyboard),
                       ret);
     on_notify_keyboard(G_OBJECT(eekservice), NULL, ret);
+    // (an older schema has no such key)
+    GSettingsSchemaSource *schemas = g_settings_schema_source_get_default ();
+    g_autoptr (GSettingsSchema) schema = schemas ? g_settings_schema_source_lookup (schemas, "sm.puri.Squeekboard", TRUE) : NULL;
+    if (schema && g_settings_schema_has_key (schema, "one-handed")) {
+        priv->settings = g_settings_new ("sm.puri.Squeekboard");
+        g_signal_connect_object (priv->settings, "changed::one-handed", G_CALLBACK(gtk_widget_queue_resize), ret, G_CONNECT_SWAPPED);
+        // (it tells of changes only once it was read)
+        g_free (g_settings_get_string (priv->settings, "one-handed"));
+    }
     /* TODO: this is how a compound keyboard
      * made out of a layout and a suggestion bar could start.
      * GtkBox *box = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
