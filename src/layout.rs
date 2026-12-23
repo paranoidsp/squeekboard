@@ -310,6 +310,7 @@ pub mod c {
                 Point { x: x_widget, y: y_widget }
             );
 
+            let start = point.x;
             let tap = layout.tap_at(&point);
             let index = layout.find_index_by_position(point);
 
@@ -321,7 +322,7 @@ pub mod c {
                 };
                 if submission.space_slides() && layout.shape.get_button(&button).map(is_space).unwrap_or(false) {
                     layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
-                    layout.state.space = Some(SpaceSlide { button, x: start.0 as f64, sliding: false });
+                    layout.state.space = Some(SpaceSlide { button, x: start, sliding: false });
                     drawing::queue_redraw(ui_keyboard);
                     unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
                     return;
