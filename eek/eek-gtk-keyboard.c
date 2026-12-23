@@ -187,6 +187,15 @@ static void release(EekGtkKeyboard *self, guint32 time)
                           priv->popover, priv->state_manager, self);
 }
 
+/// A swipe that ends any other way than by lifting its finger types nothing
+static void drop_swipe(EekGtkKeyboard *self)
+{
+    EekGtkKeyboardPrivate *priv = eek_gtk_keyboard_get_instance_private (self);
+    if (priv->keyboard) {
+        squeek_layout_drop_swipe(eekboard_context_service_get_keyboard(priv->eekboard_context)->layout);
+    }
+}
+
 static gboolean
 eek_gtk_keyboard_real_button_press_event (GtkWidget      *self,
                                           GdkEventButton *event)
@@ -242,6 +251,7 @@ handle_touch_event (GtkWidget     *widget,
     /* For each new touch, release the previous one and record the new event
        sequence. */
     if (event->type == GDK_TOUCH_BEGIN) {
+        drop_swipe(self);
         release(self, event->time);
         priv->sequence = event->sequence;
         depress(self, event->x, event->y, event->time);
@@ -257,6 +267,9 @@ handle_touch_event (GtkWidget     *widget,
         /* Only respond to the release of the latest touch point. Previous
            touches have already been released. */
         if (event->sequence == priv->sequence) {
+            if (event->type == GDK_TOUCH_CANCEL) {
+                drop_swipe(self);
+            }
             release(self, event->time);
             priv->sequence = NULL;
         }

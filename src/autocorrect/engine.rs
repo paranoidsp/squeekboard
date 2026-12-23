@@ -625,6 +625,9 @@ impl Engine {
         *self.last_search.borrow_mut() = None;
     }
 
+    /// What tends to follow the word before, for the swipe decoder
+    pub fn after_word(&self, prev: &str) -> Option<Rc<After>> { self.after(&Context { prev: Some(prev.to_string()), ..Context::bare("") }) }
+
     /// How much better `word` fits after the word before than elsewhere
     fn gain(&self, after: Option<&After>, word: &str) -> f32 {
         let lower = word.to_lowercase();

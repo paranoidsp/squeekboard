@@ -44,6 +44,7 @@ void squeek_layout_release(struct squeek_layout *layout,
                            struct squeek_popover *popover,
                            struct squeek_state_manager *state,
                            EekGtkKeyboard *ui_keyboard);
+void squeek_layout_drop_swipe(struct squeek_layout *layout);
 void squeek_layout_release_all_only(struct squeek_layout *layout,
                                     struct submission *submission,
                                     uint32_t timestamp);

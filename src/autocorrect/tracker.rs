@@ -31,6 +31,20 @@ struct LastCorrection {
     learn: bool,
 }
 
+/// The word a swipe put in, until the next key
+#[derive(Debug, Clone)]
+struct Swiped {
+    /// As inserted: the word and the space before it, if we added one
+    inserted: String,
+    /// What else the path could mean, best first
+    others: Vec<String>,
+}
+
+fn first_upper(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// Separators that trigger autocorrect
 fn is_trigger(text: &str) -> bool {
     matches!(text, " " | "." | "," | "!" | "?" | ";" | ":")
@@ -207,6 +221,7 @@ pub struct Tracker {
     /// again after erasing our word, it is what the owner wants
     corrected: Option<(String, u32)>,
     learned: Vec<String>,
+    swiped: Option<Swiped>,
     /// The last finished word and the one before it, until the owner has gone
     /// on to the next: then it stays, and is learned from (`written`)
     last_word: Option<(Option<String>, String)>,
@@ -324,6 +339,7 @@ impl Tracker {
     /// turns into an ordinary one ("show password")
     pub fn private_key(&mut self) {
         self.auto_space = None;
+        self.swiped = None;
         self.last_word = None;
         self.written.clear();
         self.private = true;
@@ -460,9 +476,35 @@ impl Tracker {
         Some(Edit { delete_bytes: word.len() as u32, insert: format!("{}{}", up, next), deleted: word })
     }
 
+    /// A swiped word: `words` best first. It gets a space before it when it
+    /// follows a word or a stop, and a capital at a sentence start or with
+    /// shift. Backspace right after takes the whole word away.
+    pub fn swipe(&mut self, words: &[String], shifted: bool) -> Option<Edit> {
+        let best = words.first()?;
+        let space = self.token.chars().last().map(|c| c.is_alphanumeric() || ".,!?;:)'\"%".contains(c)).unwrap_or(false);
+        let starts = self.at_start == Some(true)
+            || (space && self.pending_end && self.caps_after && !is_abbreviation(&self.token));
+        let case = |w: &String| if starts || shifted { first_upper(w) } else { w.clone() };
+        let word = case(best);
+        let inserted = format!("{}{}", if space { " " } else { "" }, word);
+        if space { self.token.clear(); }
+        self.token.push_str(&word);
+        self.word = word;
+        self.last = None;
+        self.pending_end = false;
+        self.at_start = Some(false);
+        self.run = Some(String::new());
+        self.auto_space = None;
+        self.taps.clear();
+        self.sent.replace("", &inserted);
+        self.swiped = Some(Swiped { inserted: inserted.clone(), others: words[1..].iter().take(2).map(case).collect() });
+        Some(Edit { delete_bytes: 0, insert: inserted, deleted: String::new() })
+    }
+
     pub fn reset(&mut self) {
         self.sent.restart(None);
         self.auto_space = None;
+        self.swiped = None;
         self.space_ms = None;
         self.last_word = None;
         self.run = Some(String::new());
@@ -490,6 +532,7 @@ impl Tracker {
         let (w, t) = split_tail(before_cursor);
         if w != self.word || t != self.token {
             self.own_capital = self.capital_in(before_cursor);
+            self.swiped = None;
             self.word = w.to_string();
             self.token = t.to_string();
             self.last = None;
@@ -508,6 +551,12 @@ impl Tracker {
         let before = self.sent.text.strip_suffix(self.token.as_str())?;
         if self.sent.open && !before.contains(is_word_char) { return None; }
         super::pairs::previous(before)
+    }
+
+    /// The word a swiped one comes after: it starts a new word
+    pub fn previous_for_swipe(&self) -> Option<String> {
+        if self.sent.open && !self.sent.text.contains(is_word_char) { return None; }
+        super::pairs::previous(&self.sent.text)
     }
 
     /// The app is about to get `text`. Returns an edit to send instead.
@@ -555,6 +604,7 @@ impl Tracker {
         let before = self.sent.text.strip_suffix(' ')?.chars().last()?;
         if !before.is_alphanumeric() && !")]\"'\u{2019}\u{201d}%".contains(before) { return None; }
         self.auto_space = None;
+        self.swiped = None;
         self.tap = None;
         self.corrected = None;
         self.word.clear();
@@ -585,6 +635,14 @@ impl Tracker {
                 self.at_start = Some(false);
                 return Some(Edit { delete_bytes: 1, insert: text.to_string(), deleted: " ".into() });
             }
+        }
+        // a letter tapped after a swiped word starts the next word
+        if self.swiped.take().is_some() && text.chars().count() == 1 && text.chars().all(char::is_alphabetic) {
+            self.word = text.to_string();
+            self.token = text.to_string();
+            self.taps = vec![self.tap.take()];
+            self.own_capital = false;
+            return Some(Edit { delete_bytes: 0, insert: format!(" {}", text), deleted: String::new() });
         }
         let mut edit = None;
         let mut cap = None;
@@ -692,6 +750,7 @@ impl Tracker {
         self.space_ms = None;
         self.last_word = None;
         self.auto_space = None;
+        if let Some(e) = self.erase_swiped() { return Some(e); }
         self.forget_start();
         self.note_erase();
         if let Some(l) = self.last.take() {
@@ -715,6 +774,16 @@ impl Tracker {
         self.sent.erase();
         self.resync();
         None
+    }
+
+    /// Backspace right after a swipe takes the word (and its space) back
+    pub fn erase_swiped(&mut self) -> Option<Edit> {
+        let s = self.swiped.take()?;
+        self.word.clear();
+        self.token.clear();
+        self.at_start = None;
+        self.sent.replace(&s.inserted, "");
+        Some(Edit { delete_bytes: s.inserted.len() as u32, insert: String::new(), deleted: s.inserted })
     }
 
     /// Backspace: a capital we made stays as the owner wants it (lower case),
@@ -768,6 +837,15 @@ impl Tracker {
             Pick::Verbatim(w) | Pick::Word(w) => {
                 if let Pick::Verbatim(_) = pick { engine.personal.add(w); }
                 if self.word.is_empty() { return None; }
+                if let Some(s) = &mut self.swiped {
+                    // another reading of the swipe: swap it, the one replaced stays on offer
+                    let old = std::mem::replace(&mut self.word, w.clone());
+                    if let Some(o) = s.others.iter_mut().find(|o| *o == w) { *o = old.clone(); }
+                    s.inserted = format!("{}{}", s.inserted.strip_suffix(old.as_str()).unwrap_or(""), w);
+                    self.token = format!("{}{}", self.token.strip_suffix(old.as_str()).unwrap_or(""), w);
+                    self.sent.replace(&old, w);
+                    return Some(Edit { delete_bytes: old.len() as u32, insert: w.clone(), deleted: old });
+                }
                 let e = Edit { delete_bytes: self.word.len() as u32, insert: format!("{} ", w), deleted: self.word.clone() };
                 let prev = if self.token == self.word { self.previous() } else { None };
                 self.finished(prev, w.clone());
@@ -792,6 +870,10 @@ impl Tracker {
     }
 
     pub fn strip(&self, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Strip {
+        if let Some(s) = &self.swiped {
+            let other = |i: usize| s.others.get(i).cloned().map(Pick::Word);
+            return [other(0), Some(Pick::Word(self.word.clone())), other(1)];
+        }
         if let Some(l) = &self.last {
             let [_, best, second] = self.next_strip(engine);
             return if l.original == " " { self.next_strip(engine) } else { [Some(Pick::Undo(l.original.clone())), best, second] };
@@ -1379,6 +1461,45 @@ mod tests {
         assert_eq!(run(&mut e, 150, false, "hello  you"), "Hello  you", "switched off");
         assert_eq!(run(&mut e, 150, true, "hello  <you  "), "Hello  you  ", "taken back, not made again");
         assert_eq!(run(&mut e, 150, true, "hello <  "), "Hello. ", "after a BackSpace");
+    }
+
+    #[test]
+    fn swiped_words() {
+        let mut e = engine();
+        let w = |l: &[&str]| -> Vec<String> { l.iter().map(|s| s.to_string()).collect() };
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        assert_eq!(t.swipe(&w(&["hello", "help"]), false).unwrap().insert, "Hello", "the first word");
+        assert_eq!(t.swipe(&w(&["you", "yo", "tou"]), false).unwrap().insert, " you");
+        assert_eq!(t.strip(&e, true, None), [Some(Pick::Word("yo".into())), Some(Pick::Word("you".into())), Some(Pick::Word("tou".into()))]);
+        let ed = t.pick(&Pick::Word("yo".into()), &mut e).unwrap();
+        assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), ("you", "yo"));
+        assert_eq!(t.word(), "yo");
+        let ed = t.on_erase(&mut e).unwrap();
+        assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), (" yo", ""), "the whole word goes");
+        assert!(t.on_erase(&mut e).is_none(), "the next one is a plain BackSpace");
+        assert!(!e.personal.contains("yo"), "nothing is learned");
+        // punctuation, then a sentence
+        t.adopt("we ");
+        assert_eq!(t.swipe(&w(&["help"]), false).unwrap().insert, "help");
+        assert!(t.on_text(".", &e, true, None).is_none());
+        assert_eq!(t.swipe(&w(&["the"]), false).unwrap().insert, " The");
+        // the field turned private: a letter is only that letter
+        let mut p = Tracker::new();
+        p.adopt("ok ");
+        p.swipe(&w(&["hello"]), false).unwrap();
+        p.private_key();
+        assert!(p.on_text("s", &e, false, None).is_none());
+        // a tapped letter starts a new word, a space is a space
+        assert_eq!(t.on_text("s", &e, true, None).unwrap().insert, " s");
+        assert_eq!(t.word(), "s");
+        assert_eq!(t.swipe(&w(&["the"]), true).unwrap().insert, " The", "shift");
+        assert!(t.on_text(" ", &e, true, None).is_none());
+        assert_eq!(t.swipe(&w(&["you"]), false).unwrap().insert, "you");
+        t.adopt("(");
+        assert_eq!(t.swipe(&w(&["you"]), false).unwrap().insert, "you");
+        assert!(t.swipe(&[], false).is_none());
     }
 
     #[test]

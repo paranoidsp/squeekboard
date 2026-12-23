@@ -118,6 +118,8 @@ struct AutoCorrect {
     late_reports: bool,
     strip: Strip,
     settings: Option<gio::Settings>,
+    /// Swipe typing's word index, built when it is first wanted
+    swiper: Option<crate::swipe::Swiper>,
 }
 
 impl AutoCorrect {
@@ -143,12 +145,24 @@ impl AutoCorrect {
             late_reports: false,
             strip: [None, None, None],
             settings,
+            swiper: None,
         })
     }
 
     fn setting(&self, key: &str) -> bool {
         use gio::prelude::SettingsExt;
         self.settings.as_ref().map(|s| s.boolean(key)).unwrap_or(true)
+    }
+
+    /// Swipe typing here? Off unless switched on (an older schema has no key)
+    fn swipe_wanted(&self, imservice: &IMService) -> bool {
+        use gio::prelude::SettingsExt;
+        use imservice::{ContentHint, ContentPurpose};
+        let has_key = self.settings.as_ref().and_then(|s| s.settings_schema()).map(|s| s.has_key("swipe-typing")).unwrap_or(false);
+        has_key && self.settings.as_ref().map(|s| s.boolean("swipe-typing")).unwrap_or(false)
+            && imservice.is_active()
+            && !imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
+            && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha)
     }
 
     /// (autocorrect, suggestions) for this text field
@@ -658,7 +672,7 @@ impl Submission {
         ac.tracker.two_spaces_stop = ac.prose_field(imservice) && ac.setting("double-space-stop");
         ac.sync(imservice, Some(time));
         let (want_ac, want_strip) = ac.wanted(imservice);
-        if !want_ac && !want_strip { ac.tracker.private_key(); }      // a private field: every key is meant
+        if !want_ac && !want_strip && !ac.swipe_wanted(imservice) { ac.tracker.private_key(); }      // a private field: every key is meant
         let want_i = ac.i_wanted(imservice);
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
@@ -673,7 +687,8 @@ impl Submission {
                 Err(_) => { ac.tracker.reset(); None },
             },
             SubmitData::Erase => {
-                if want_ac || want_i { ac.tracker.on_erase(&mut ac.engine) } else { ac.tracker.on_erase_plain(); None }
+                if want_ac || want_i { ac.tracker.on_erase(&mut ac.engine) }
+                else { let e = ac.tracker.erase_swiped(); if e.is_none() { ac.tracker.on_erase_plain(); } e }
             },
             SubmitData::Keycodes => { ac.tracker.reset(); None },
         };
@@ -964,6 +979,46 @@ impl Submission {
         for _ in 0..steps.abs() {
             self.virtual_keyboard.switch(key.code, PressType::Pressed, time);
             self.virtual_keyboard.switch(key.code, PressType::Released, time);
+        }
+        self.autocorrect_update_strip();
+    }
+
+    /// May a swipe start here? Never with a modifier held.
+    pub fn swipe_wanted(&self) -> bool {
+        self.modifiers_active.is_empty() && match (&self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => ac.swipe_wanted(im),
+            _ => false,
+        }
+    }
+
+    /// The finger has left its key. Chromium does not tell when its page has
+    /// emptied the field; asked now, it answers before the finger lifts, and
+    /// the first word gets its capital.
+    pub fn swipe_begins(&mut self) {
+        if self.waiting.is_some() || self.pending.is_held() { return; }
+        if let Some(im) = self.imservice.as_mut().filter(|im| im.is_active()) { let _ = im.commit(); }
+    }
+
+    /// The word a path over the keys means goes into the text
+    pub fn submit_swipe(&mut self, keys: &crate::swipe::Keys, path: &[(f32, f32)], shifted: bool, time: Timestamp) {
+        self.last_time = time;
+        self.last_key = std::time::Instant::now();
+        self.flush_waiting();
+        self.flush_pending();
+        self.deliver_parked();
+        let (ac, im) = match (&mut self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) if ac.swipe_wanted(im) => (ac, im),
+            _ => return,
+        };
+        let after = ac.tracker.previous_for_swipe().and_then(|p| ac.engine.after_word(&p));
+        let swiper = ac.swiper.get_or_insert_with(autocorrect::load_swiper);
+        let words: Vec<String> = swiper.decode(keys, path, after.as_deref(), 3).into_iter().map(|(w, _)| w.to_string()).collect();
+        let (first, after) = ac.caps_wanted(im);
+        ac.tracker.set_caps(first, after);
+        ac.sync(im, Some(time));
+        ac.tracker.on_key_time(time.0, im.text_before_cursor().is_some());
+        if let Some(edit) = ac.tracker.swipe(&words, shifted) {
+            self.apply_edit(edit, false, String::new(), time);
         }
         self.autocorrect_update_strip();
     }
