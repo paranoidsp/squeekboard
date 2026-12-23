@@ -308,7 +308,7 @@ fn threshold(len: usize) -> f32 {
 }
 
 /// What Space may change on its own. A wrong change costs more than a typo
-/// left alone (KV, 2026-12-22), so a short word needs a slip of the finger
+/// left alone, so a short word needs a slip of the finger
 /// that is cheap to explain, and a very common word on the other side.
 /// Returns the least frequency bonus the replacement needs.
 /// `seen`: we know where on the keys the finger landed. A slip is then told

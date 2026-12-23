@@ -1,5 +1,5 @@
 # Whole sentences typed key by key: "<typed> -> <what the app shows>", "=" means unchanged.
-# Contractions and "i" (KV 2026-12-22). Every line ends as if Space followed.
+# Contractions and "i" (2026-12-22). Every line ends as if Space followed.
 # Corrected
 i think its a good idea -> I think it's a good idea
 its not working -> it's not working
