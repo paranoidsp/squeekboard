@@ -1067,7 +1067,7 @@ impl Layout {
 
     /// The letter key that a tap on the key `hit` was meant for, and where the
     /// tap is from its centre. None: the key that was hit.
-    fn aimed(&self, point: &c::Point, hit: (usize, usize), next: impl FnOnce() -> Option<crate::autocorrect::aim::Next>) -> Option<((usize, usize), (f32, f32))> {
+    fn aimed(&self, point: &c::Point, hit: (usize, usize), next: impl FnOnce() -> Option<(crate::autocorrect::aim::Next, crate::autocorrect::thumb::Lean)>) -> Option<((usize, usize), (f32, f32))> {
         use crate::autocorrect::aim::{aim, AimWeights, Near};
         let mut near = Vec::new();
         self.foreach_visible_button(|offset, button, index| {
@@ -1081,7 +1081,8 @@ impl Layout {
         let w = AimWeights::default();
         if at.dx.abs() <= w.core && at.dy.abs() <= w.core { return None; }
         let others: Vec<Near> = near.iter().filter(|n| n.0 != hit).map(|n| n.1).collect();
-        let to = aim(at, &others, &next()?, &w);
+        let (next, lean) = next()?;
+        let to = aim(at, &others, &next, &lean, &w);
         near.iter().find(|n| n.1 == to && n.0 != hit).map(|n| (n.0, (to.dx, to.dy)))
     }
 

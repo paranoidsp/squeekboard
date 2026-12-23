@@ -231,6 +231,9 @@ pub struct Tracker {
     /// on to the next: then it stays, and is learned from (`written`)
     last_word: Option<(Option<String>, String)>,
     written: Vec<(Option<String>, String)>,
+    /// How they were tapped
+    last_touch: Option<Touch>,
+    touches: Vec<Touch>,
     /// The word being typed has keys from a private field in it
     private: bool,
     /// ... or the word before it had
@@ -250,6 +253,10 @@ const TWO_SPACES_MS: u32 = 1100;
 
 /// Marks written right after a word
 fn closes(text: &str) -> bool { matches!(text, "." | "," | "!" | "?" | ";" | ":" | ")" | "]" | "}" | "%" | "\u{2019}" | "\u{201d}" | "\u{2026}") }
+
+/// A word that was left standing, the letters hit for it, and where
+#[derive(Clone, Debug)]
+pub struct Touch { pub typed: String, pub meant: String, pub taps: Vec<Option<Tap>> }
 
 /// "i.e." "e.g." "a.m." "etc.": a stop that rarely ends a sentence. A missing
 /// capital is easier to live with than a wrong one ("i.e. This").
@@ -349,6 +356,7 @@ impl Tracker {
         self.swiped = None;
         self.last_word = None;
         self.written.clear();
+        self.touches.clear();
         self.private = true;
     }
 
@@ -580,6 +588,7 @@ impl Tracker {
         if !text.chars().all(is_word_char) { self.retyped = false; }
         let ends = !text.chars().all(is_word_char) && !self.word.is_empty() && self.token == self.word;
         let (typed, prev) = if ends { (self.word.clone(), self.previous()) } else { Default::default() };
+        let (hit, taps) = if ends { (typed.clone(), self.word_taps().to_vec()) } else { Default::default() };
         let edit = match self.full_stop(text) {
             Some(e) => Some(e),
             None => self.text_key(text, engine, autocorrect, surrounding_before),
@@ -597,13 +606,16 @@ impl Tracker {
                 Some(_) => String::new(),
                 None => typed,
             };
+            let meant = word.clone();
             self.finished(prev, word);
+            if self.last_word.is_some() && !taps.is_empty() { self.last_touch = Some(Touch { typed: hit, meant, taps }); }
         }
         edit
     }
 
     fn finished(&mut self, prev: Option<String>, word: String) {
-        if let Some(w) = self.last_word.take() { self.written.push(w); }
+        let touch = self.last_touch.take();
+        if let Some(w) = self.last_word.take() { self.written.push(w); self.touches.extend(touch); }
         let after = std::mem::replace(&mut self.after_private, self.private);
         if std::mem::take(&mut self.private) { return; }
         let prev = if after { None } else { prev };
@@ -612,6 +624,9 @@ impl Tracker {
 
     /// Words the owner has written and left standing: (the one before, the word)
     pub fn take_written(&mut self) -> Vec<(Option<String>, String)> { std::mem::take(&mut self.written) }
+
+    /// ... and how they were tapped
+    pub fn take_touches(&mut self) -> Vec<Touch> { std::mem::take(&mut self.touches) }
 
     /// The second of two quick spaces after a word turns both into ". ".
     /// Backspace right after gives the two spaces back, for this field.
@@ -1812,6 +1827,23 @@ mod tests {
         for c in "hunter".chars() { t.private_key(); let _ = t.on_text(&c.to_string(), &engine(), false, None); }
         key(&mut t, "x hello you ");
         assert!(t.take_written().iter().all(|(p, w)| !w.contains("hunter") && p.as_deref() != Some("hunterx")));
+    }
+
+    #[test]
+    fn the_taps_of_words_that_stay() {
+        let (mut t, mut e) = (Tracker::new(), engine());
+        let mut tap = |t: &mut Tracker, e: &Engine, s: &str| for c in s.chars() { t.note_tap(Some((0.1, 0.2))); t.on_text(&c.to_string(), e, true, None); };
+        tap(&mut t, &e, "the ");
+        assert!(t.take_touches().is_empty(), "it may still be taken back");
+        tap(&mut t, &e, "teh ");
+        let got = t.take_touches();
+        assert_eq!(got.iter().map(|g| (g.typed.as_str(), g.meant.as_str(), g.taps.len())).collect::<Vec<_>>(), [("the", "the", 3)]);
+        t.on_erase(&mut e);
+        tap(&mut t, &e, " the ");
+        assert!(t.take_touches().iter().all(|g| g.typed != "teh"), "it was taken back");
+        t.new_field();
+        for c in "the hello ".chars() { t.private_key(); t.note_tap(Some((0.1, 0.2))); t.on_text(&c.to_string(), &e, false, None); }
+        assert!(t.take_touches().is_empty(), "nothing from a private field");
     }
 
     #[test]
