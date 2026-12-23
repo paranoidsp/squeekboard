@@ -1330,7 +1330,7 @@ impl Submission {
 
     /// The keys that were down are gone with their layout: nobody will tell
     /// when the finger lifts
-    fn forget_held_keys(&mut self) {
+    pub fn forget_held_keys(&mut self) {
         self.erasing = None;
         self.held_letter = None;
     }
