@@ -737,6 +737,33 @@ mod tests {
     }
 
     #[test]
+    fn gal_an_old_report_in_a_later_paragraph() {
+        // review: the first word of a paragraph again, in a text of 64 letters or more
+        let e = engine();
+        let long = "a first paragraph that is quite a bit longer than sixty-four letters, really";
+        let mut t = Tracker::new();
+        t.adopt(&format!("{}\n", long));
+        for c in "teh cat teh".chars() { let _ = t.on_text(&c.to_string(), &e, false, None); }
+        let _ = t.on_text(" ", &e, true, None);
+        let x = t.expected().unwrap();
+        assert!(x.shown_in(&format!("{}\nteh cat teh", long)));
+        assert!(!x.shown_in(&format!("{}\nteh", long)), "the first one, 8 keys ago");
+    }
+
+    #[test]
+    fn gal_a_shorter_word_typed_again_in_a_long_text() {
+        // review: after 64 letters the text is cut; BackSpaces make it shorter, and then nothing fits any more
+        let mut e = engine();
+        let long = "a first sentence that is quite a bit longer than sixty-four letters, really ";
+        let mut t = Tracker::new();
+        t.adopt(&format!("{}something", long));
+        for _ in 0.."something".len() { t.on_erase(&mut e); }
+        for c in "teh".chars() { let _ = t.on_text(&c.to_string(), &e, false, None); }
+        assert!(t.on_text(" ", &e, true, None).is_some());
+        assert!(t.expected().unwrap().shown_in(&format!("{}teh", long)));
+    }
+
+    #[test]
     fn late_reports_change_nothing() {
         // host, Chromium, 9 keys a second (2026-12-22): the report was two
         // keys behind, "so th" + 's' was followed as "ths" and "this" became
