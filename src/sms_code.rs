@@ -161,7 +161,7 @@ pub(crate) fn keyboard() -> Option<Rc<RefCell<Submission>>> { KEYBOARD.with(|k| 
 /// Another field has the focus, or none: look once the events are handled
 pub fn field_changed() {
     if keyboard().is_some() {
-        glib::source::idle_add_local_full(glib::Priority::HIGH, || { crate::comma_menu::hide(); look(); glib::ControlFlow::Break });
+        glib::source::idle_add_local_full(glib::Priority::HIGH, || { crate::comma_menu::hide(); look(); crate::copied::look(); glib::ControlFlow::Break });
     }
 }
 
@@ -228,6 +228,7 @@ pub fn start(keyboard: Rc<RefCell<Submission>>) {
     use gio::prelude::*;
     use std::os::unix::fs::DirBuilderExt;
     KEYBOARD.with(|k| *k.borrow_mut() = Some(keyboard));
+    crate::copied::start();
     for name in ["omamobile-sms-code", "omamobile-screenrecord"] {
         let dir = match runtime(name) { Some(d) => d, None => return };
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);

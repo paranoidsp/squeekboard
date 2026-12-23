@@ -851,6 +851,9 @@ impl Tracker {
         // (as it stands in the text: a capital was put there for us)
         let was = self.sent.text.chars().last()?.to_string();
         if was.to_lowercase() != letter.to_lowercase() { return None; }
+        // (the capital was put there for us: so is the accented one)
+        let capital = symbol.to_uppercase();
+        let symbol = if was != was.to_lowercase() && symbol.chars().all(|c| ('\u{e0}'..='\u{ff}').contains(&c)) && capital.chars().count() == 1 { &capital[..] } else { symbol };
         self.space_ms = None;
         self.last_word = None;
         self.last = None;
@@ -871,7 +874,7 @@ impl Tracker {
     pub fn pick(&mut self, pick: &Pick, engine: &mut Engine) -> Option<Edit> {
         match pick {
             Pick::Undo(_) => self.on_erase(engine),
-            Pick::Code(_) | Pick::Whole(_) => None,      // submission.rs sends these
+            Pick::Code(_) | Pick::Copied(_) | Pick::Whole(_) => None,      // submission.rs sends these
             Pick::Rescue(w) => {
                 self.word.clear();
                 self.token.clear();

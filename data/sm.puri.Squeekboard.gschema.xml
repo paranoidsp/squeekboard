@@ -96,7 +96,16 @@
       <summary>Hold a letter for a number or symbol</summary>
       <description>
         squeekboard-omamobile: a letter key held for a moment gives the number
-        or symbol in its corner. Not while swipe typing is on.
+        or symbol in its corner, or, slid to, an accent or another sign.
+      </description>
+    </key>
+    <key name='copied-text' type='b'>
+      <default>true</default>
+      <summary>Offer the copied text</summary>
+      <description>
+        squeekboard-omamobile: for three minutes after something was copied,
+        the strip offers it. Not in password fields, not on the lock screen,
+        and never a copy marked as a password.
       </description>
     </key>
     <key name='key-height' type='s'>

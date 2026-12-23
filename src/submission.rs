@@ -267,7 +267,7 @@ impl AutoCorrect {
         }
     }
 
-    fn update_strip(&mut self, imservice: Option<&IMService>, parked: Option<&Parked>, code: Option<Pick>) {
+    fn update_strip(&mut self, imservice: Option<&IMService>, parked: Option<&Parked>, code: Option<Pick>, copied: Option<Pick>) {
         let strip = match imservice {
             Some(im) => {
                 let (ac, sugg) = self.wanted(im);
@@ -294,7 +294,7 @@ impl AutoCorrect {
             },
             None => [None, None, None],
         };
-        let strip = crate::sms_code::place(strip, code);
+        let strip = if code.is_none() { crate::copied::place(strip, copied) } else { crate::sms_code::place(strip, code) };
         if strip == self.strip {
             return;
         }
@@ -332,6 +332,10 @@ pub struct Submission {
     comma_presses: u32,
     /// For the letter above the finger
     symbol_shown: Option<&'static str>,
+    /// A letter held long enough: what it can become
+    choices: Option<Choices>,
+    /// The text copied last
+    pub clip: crate::copied::Clip,
     /// The edit being made puts a symbol in a held letter's place
     swaps_letter: bool,
     /// A BackSpace that is held down
@@ -634,6 +638,10 @@ const TAP_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 /// How often, and how long after the last key or focus, an app that does not
 /// tell is asked where its cursor is
 const ASK_CURSOR_MS: u64 = 450;
+/// Seldom once nobody types: a tap on a word gets its offer a little later then
+fn ask_every(quiet: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_millis(match quiet.as_secs() { 0..=5 => ASK_CURSOR_MS, 6..=20 => 2 * ASK_CURSOR_MS, _ => 4 * ASK_CURSOR_MS })
+}
 const ASK_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a pick waits for the answer to "where is the cursor?"
 const PICK_ANSWER: std::time::Duration = std::time::Duration::from_millis(100);
@@ -665,13 +673,17 @@ fn watch_cursor(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
         Ok(mut s) if !s.asking => s.asking = true,
         _ => return,
     }
-    let submission = submission.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(ASK_CURSOR_MS), move || {
+    ask_later(submission.clone());
+}
+
+fn ask_later(submission: std::rc::Rc<std::cell::RefCell<Submission>>) {
+    let quiet = submission.try_borrow().map(|s| s.last_key.elapsed().min(s.focus_since.elapsed())).unwrap_or_default();
+    glib::timeout_add_local_once(ask_every(quiet), move || {
         let more = match submission.try_borrow_mut() {
             Ok(mut s) => { s.asking = s.ask_for_cursor(); s.asking },
             Err(_) => true,
         };
-        if more { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+        if more { ask_later(submission); }
     });
 }
 
@@ -772,6 +784,31 @@ pub fn symbol_when_held(letter: &str) -> Option<&'static str> {
     })
 }
 
+/// All a held letter can become, the sign in its corner first
+pub fn choices_when_held(letter: &str) -> Vec<String> {
+    let first = match symbol_when_held(letter) { Some(s) => s, None => return Vec::new() };
+    let more: &[&str] = match letter.to_ascii_lowercase().as_str() {
+        "q" => &["!", "\u{a1}"], "w" => &["~", "`"], "e" => &["\u{e9}", "\u{e8}", "\u{ea}", "\u{eb}"], "r" => &["\u{20b9}", "\u{ae}"], "t" => &["%", "\u{2122}"],
+        "y" => &["^", "\u{fd}"], "u" => &["\u{fc}", "\u{fa}", "\u{f9}", "\u{fb}"], "i" => &["\u{ed}", "\u{ec}", "\u{ee}", "\u{ef}"],
+        "o" => &["\u{f6}", "\u{f3}", "\u{f2}", "\u{f4}"], "p" => &["\u{b0}", "\u{3c0}"],
+        "a" => &["\u{e4}", "\u{e1}", "\u{e0}", "\u{e2}"], "s" => &["\u{df}", "\u{a7}"], "g" => &["\u{2013}", "\u{2014}"], "h" => &["\u{b1}", "\u{d7}", "\u{f7}"],
+        "j" => &["\u{2260}", "\u{2248}"], "k" => &["[", "{", "<"], "l" => &["]", "}", ">"],
+        "z" => &["|", "\\"], "x" => &["\u{20ac}", "\u{a3}", "\u{20b9}"], "c" => &["\u{e7}", "\u{a9}"], "v" => &["\u{2018}", "\u{2019}"], "b" => &["\u{2022}"], "n" => &["\u{f1}"], "m" => &["\\", "\u{b5}"],
+        _ => &[],
+    };
+    let capital = letter.chars().all(|c| c.is_uppercase());
+    let as_held = |m: &&str| if capital && !matches!(*m, "\u{df}" | "\u{b5}" | "\u{3c0}") { m.to_uppercase() } else { m.to_string() };
+    std::iter::once(first.to_string()).chain(more.iter().map(as_held)).collect()
+}
+
+/// The choices of a held letter are open until the finger lifts
+pub struct Choices {
+    letter: String,
+    field: Option<u32>,
+    options: Vec<String>,
+    at: usize,
+}
+
 /// A letter key that is down
 struct HeldLetter {
     key: KeyStateId,
@@ -780,6 +817,8 @@ struct HeldLetter {
     field: Option<u32>,
     since: std::time::Instant,
     watched: bool,
+    /// False while swiping is on: the letter comes when the finger lifts
+    typed: bool,
 }
 
 const HOLD_MS: u128 = 420;
@@ -846,6 +885,8 @@ impl Submission {
             comma: None,
             comma_presses: 0,
             symbol_shown: None,
+            choices: None,
+            clip: Default::default(),
             swaps_letter: false,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
@@ -878,6 +919,29 @@ impl Submission {
     }
 
     /// The symbol the held letter became, until the next key
+    /// The choices of the letter that is held, and the one under the finger
+    pub fn choices(&self) -> Option<(&[String], usize)> { self.choices.as_ref().map(|c| (&c.options[..], c.at)) }
+
+    pub fn choose(&mut self, at: usize) {
+        if let Some(c) = &mut self.choices { c.at = at.min(c.options.len() - 1); }
+    }
+
+    /// The finger lifts: apply_choice() once the letter itself is typed
+    pub fn take_choice(&mut self) -> Option<Choices> { self.choices.take() }
+
+    pub fn apply_choice(&mut self, c: Choices) { self.swap_letter(&c.letter, &c.options[c.at], c.field); }
+
+    /// A letter key went down that types only when the finger lifts (swiping)
+    pub fn letter_down(&mut self, key: KeyStateId, letter: &str) {
+        self.choices = None;
+        self.held_letter = self.held(key, letter).map(|h| HeldLetter { typed: false, ..h });
+    }
+
+    fn held(&self, key: KeyStateId, letter: &str) -> Option<HeldLetter> {
+        if symbol_when_held(letter).is_none() || !self.holds_symbols() { return None; }
+        Some(HeldLetter { key, letter: letter.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false, typed: true })
+    }
+
     pub fn symbol_shown(&self) -> Option<&'static str> { self.symbol_shown }
 
     /// Is what is typed here not for others to see?
@@ -1212,8 +1276,9 @@ impl Submission {
 
     fn autocorrect_update_strip(&mut self) {
         let code = self.codes.pick(self.field());
+        let copied = if self.is_secret_field() { None } else { self.clip.pick(self.field()) };
         if let Some(ac) = &mut self.autocorrect {
-            ac.update_strip(self.imservice.as_deref(), self.parked.as_ref(), code);
+            ac.update_strip(self.imservice.as_deref(), self.parked.as_ref(), code, copied);
         }
     }
 
@@ -1222,9 +1287,11 @@ impl Submission {
 
     /// The code from an SMS came, went, or may be shown now
     pub fn show_code(&mut self) {
-        let code = self.codes.pick(self.field());
+        let (field, secret) = (self.field(), self.is_secret_field());
+        let code = self.codes.pick(field);
         let ac = match &mut self.autocorrect { Some(ac) => ac, None => return };
-        if ac.strip[0] == code || (code.is_none() && !matches!(ac.strip[0], Some(Pick::Code(_)))) { return; }
+        let copied = if secret { None } else { self.clip.pick(field) };
+        if code.is_none() && copied.is_none() && !matches!(ac.strip[0], Some(Pick::Code(_)) | Some(Pick::Copied(_))) { return; }
         // (nothing of the field before this one next to it)
         if let Some(im) = self.imservice.as_deref().filter(|im| im.is_active() && im.activations() != ac.activations) { ac.sync(im, None); }
         self.autocorrect_update_strip();
@@ -1233,7 +1300,19 @@ impl Submission {
     /// The code goes out as it is. The tracker starts afresh, as after a
     /// moved cursor, and learns nothing from the word the code stands in.
     fn type_code(&mut self, code: &crate::sms_code::Code) {
-        if let Some(text) = self.codes.take(code, self.field()).and_then(|t| CString::new(t).ok()) {
+        let text = self.codes.take(code, self.field());
+        self.type_unlearned(text);
+    }
+
+    /// The copied text, once
+    fn type_copied(&mut self, copied: &crate::copied::Copied) {
+        let still = !self.is_secret_field() && self.clip.pick(self.field()).map(|p| matches!(&p, Pick::Copied(c) if c.text() == copied.text())).unwrap_or(false);
+        self.clip.forget();
+        self.type_unlearned(if still { Some(copied.text().to_string()) } else { None });
+    }
+
+    fn type_unlearned(&mut self, text: Option<String>) {
+        if let Some(text) = text.and_then(|t| CString::new(t).ok()) {
             self.note_sent();
             if let Some(im) = self.imservice.as_mut() {
                 let _ = im.commit_string(&text).and_then(|()| im.commit());
@@ -1289,6 +1368,7 @@ impl Submission {
     /// emptied the field; asked now, it answers before the finger lifts, and
     /// the first word gets its capital.
     pub fn swipe_begins(&mut self) {
+        self.held_letter = None;
         if self.waiting.is_some() || self.pending.is_held() { return; }
         if let Some(im) = self.imservice.as_mut().filter(|im| im.is_active()) { let _ = im.commit(); }
     }
@@ -1332,6 +1412,7 @@ impl Submission {
             None => return false,
         };
         if let Pick::Code(code) = &pick { self.type_code(code); return false; }
+        if let Pick::Copied(c) = &pick { self.type_copied(c); return false; }
         if imservice.has_selection() {
             self.autocorrect_update_strip();
             return false;
@@ -1544,11 +1625,10 @@ impl Submission {
         // another key while BackSpace or a letter is down: that one is not held
         self.erasing = None;
         self.symbol_shown = None;
+        self.choices = None;
         if let Some(ac) = &mut self.autocorrect { ac.tapped = None; }
         self.held_letter = match &data {
-            SubmitData::Text(t) if !mods_are_on => t.to_str().ok()
-                .filter(|t| symbol_when_held(t).is_some() && self.holds_symbols())
-                .map(|t| HeldLetter { key: key_id.clone(), letter: t.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false }),
+            SubmitData::Text(t) if !mods_are_on => t.to_str().ok().and_then(|t| self.held(key_id.clone(), t)),
             _ => None,
         };
         self.last_time = time;
@@ -1662,13 +1742,25 @@ impl Submission {
     fn letter_held(&mut self) {
         match &self.held_letter { Some(h) if h.since.elapsed().as_millis() >= HOLD_MS => {}, _ => return };
         let held = match self.held_letter.take() { Some(h) => h, None => return };
+        let options = choices_when_held(&held.letter);
+        if options.len() > 1 || !held.typed {
+            self.choices = Some(Choices { letter: held.letter, field: held.field, options, at: 0 });
+            crate::drawing::redraw_last();
+            return;
+        }
+        if let Some(symbol) = symbol_when_held(&held.letter) {
+            if self.swap_letter(&held.letter, symbol, held.field) { self.symbol_shown = Some(symbol); }
+            crate::drawing::redraw_last();
+        }
+    }
+
+    /// `with` takes the place of the letter just typed
+    fn swap_letter(&mut self, letter: &str, with: &str, field: Option<u32>) -> bool {
         let here = self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations());
-        if !held.field.map(|f| same_field(f, here)).unwrap_or(false) { return; }
-        let letter = held.letter;
+        if !field.map(|f| same_field(f, here)).unwrap_or(false) { return false; }
         // an edit on its way has the letter in it: leave that alone
-        if self.waiting.is_some() || self.pending.is_held() { return; }
-        let symbol = match symbol_when_held(&letter) { Some(s) => s, None => return };
-        let edit = match &mut self.autocorrect { Some(ac) => ac.tracker.hold_symbol(&letter, symbol), None => None };
+        if self.waiting.is_some() || self.pending.is_held() { return false; }
+        let edit = match &mut self.autocorrect { Some(ac) => ac.tracker.hold_symbol(letter, with), None => None };
         if let Some(edit) = edit {
             let time = self.now();
             self.paused = false;
@@ -1676,10 +1768,10 @@ impl Submission {
             self.swaps_letter = true;
             self.apply_edit(edit, false, String::new(), time);
             self.swaps_letter = false;
-            self.symbol_shown = Some(symbol);
-            crate::drawing::redraw_last();
             self.autocorrect_update_strip();
+            return true;
         }
+        false
     }
 
     /// The keys that were down are gone with their layout: nobody will tell
@@ -1687,6 +1779,7 @@ impl Submission {
     pub fn forget_held_keys(&mut self) {
         self.erasing = None;
         self.held_letter = None;
+        self.choices = None;
     }
 
     fn erases_words(&self) -> bool {
