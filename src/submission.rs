@@ -1297,7 +1297,11 @@ impl Submission {
                     let ours = ours || (w.ticks >= ASKED_TICKS && self.autocorrect.as_ref().map(|ac| ac.app_is_silent(im.serial())).unwrap_or(false));
                     let ours = ours && im.answers_at_once();      // never blind in Chromium: it would delete nothing, or the wrong text
                     let ours = if w.asked { w.ticks >= ASKED_TICKS && im.serial() == w.serial } else { ours };
-                    waiting_step(im.text_before_cursor().filter(|b| w.shown_in(b)).as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
+                    let shown = im.text_before_cursor().filter(|b| w.shown_in(b));
+                    // (a held letter within a word is no word of its own)
+                    let letter = w.expected.as_ref().map(|e| e.letter).unwrap_or(false);
+                    if letter && shown.is_some() && im.serial() != w.serial { Wait::Send }
+                    else { waiting_step(shown.as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks) }
                 },
                 _ => Wait::BackSpaces,      // flush_waiting drops it
             };
