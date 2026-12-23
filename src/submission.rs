@@ -229,6 +229,7 @@ impl AutoCorrect {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
             self.engine.habits.save();
+            self.engine.thumb.save();
             // a switch in Settings that acts as a button
             if let Some(s) = self.settings.as_ref().filter(|s| gio::prelude::SettingsExt::boolean(*s, "forget-learned")) {
                 self.engine.forget();
@@ -724,11 +725,11 @@ impl Submission {
 
     /// How likely each letter is to come next, where a tap between two keys
     /// may go to the likelier one: in ordinary text with autocorrect on
-    pub fn next_letters(&self) -> Option<autocorrect::aim::Next> {
+    pub fn next_letters(&self) -> Option<(autocorrect::aim::Next, autocorrect::thumb::Lean)> {
         let (ac, im) = match (&self.autocorrect, &self.imservice) { (Some(ac), Some(im)) => (ac, im), _ => return None };
         if !self.modifiers_active.is_empty() || !ac.setting("likely-keys") || !ac.wanted(im).0 { return None; }
         let (word, prev) = ac.tracker.going_on()?;
-        ac.engine.next_letters(word, prev.as_deref())
+        Some((ac.engine.next_letters(word, prev.as_deref()).unwrap_or(autocorrect::aim::ANY), ac.engine.thumb.lean()))
     }
 
     /// The next press landed here on its key, from the centre, in key widths
@@ -770,6 +771,7 @@ impl Submission {
         for w in ac.tracker.take_learned() { ac.engine.personal.add(&w); }
         let learn = want_ac && ac.setting("learn-words");
         for (prev, w) in ac.tracker.take_written() { if learn { ac.engine.learn(prev.as_deref(), &w); } }
+        for t in ac.tracker.take_touches() { if learn { ac.engine.note_touch(&t); } }
         match edit {
             Some(edit) => {
                 let (erase, typed) = match data { SubmitData::Text(t) => (false, t.to_str().unwrap_or("").to_string()), SubmitData::Erase => (true, String::new()), _ => (false, String::new()) };

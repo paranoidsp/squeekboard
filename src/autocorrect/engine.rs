@@ -136,7 +136,7 @@ fn letter_index(word: &str, prefix: &str) -> Option<usize> {
 
 const ROWS: [(&str, f32); 3] = [("qwertyuiop", 0.0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.5)];
 
-fn key_pos(c: char) -> Option<(f32, f32)> {
+pub fn key_pos(c: char) -> Option<(f32, f32)> {
     for (y, (row, off)) in ROWS.iter().enumerate() {
         if let Some(x) = row.find(c) {
             return Some((x as f32 + off, y as f32));
@@ -497,6 +497,8 @@ pub struct Engine {
     pub pairs: Pairs,
     /// ... in what the owner writes
     pub habits: Habits,
+    /// Where the owner's thumbs land
+    pub thumb: super::thumb::Thumb,
     after_cache: RefCell<Option<(String, Option<Rc<After>>)>>,
     /// How often words begin with each letter
     first_letters: std::cell::OnceCell<aim::Next>,
@@ -528,7 +530,7 @@ impl Engine {
         lex.add_british();
         Engine { lex, speller, personal, fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
-                 pairs: Pairs::default(), habits: Habits::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: ContextWeights::default() }
+                 pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: ContextWeights::default() }
     }
 
     /// The word is fine as typed
@@ -576,7 +578,11 @@ impl Engine {
 
     fn candidates_at(&self, word: &str, taps: &[Option<Tap>]) -> Vec<(String, f32, f32)> {
         let lower = word.to_lowercase();
-        let taps = if taps.len() == lower.chars().count() && taps.iter().any(Option::is_some) { taps } else { &[] };
+        // from where this owner's thumbs land, not from the keys' centres
+        let lean = self.thumb.lean();
+        let from_lean = |(c, t): (char, &Option<Tap>)| t.map(|t| if c.is_ascii_lowercase() { let l = lean[c as usize - 'a' as usize]; (t.0 - l.0, t.1 - l.1) } else { t });
+        let taps: Vec<Option<Tap>> = if taps.len() == lower.chars().count() && taps.iter().any(Option::is_some) { lower.chars().zip(taps).map(from_lean).collect() } else { Vec::new() };
+        let taps = taps.as_slice();
         if taps.is_empty() {
             if let Some(c) = self.cand_cache.borrow().get(&lower) { return c.clone(); }
         } else if let Some((w, t, c)) = &*self.last_search.borrow() {
@@ -638,9 +644,15 @@ impl Engine {
         *self.after_cache.borrow_mut() = None;
     }
 
+    /// A word was left standing: its taps say where the thumbs land
+    pub fn note_touch(&mut self, t: &super::tracker::Touch) {
+        if self.is_known(&t.meant) { self.thumb.note(&t.typed, &t.meant, &t.taps); }
+    }
+
     /// Forget all that was learned
     pub fn forget(&mut self) {
         self.habits.forget();
+        self.thumb.forget();
         self.personal.forget();
         *self.after_cache.borrow_mut() = None;
         self.cand_cache.borrow_mut().clear();
