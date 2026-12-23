@@ -113,7 +113,7 @@ ok so -> =
 lol -> =
 idk -> =
 btw -> =
-# Contractions, both ways (osk-contractions, KV 2026-12-22)
+# Contractions, both ways (osk-contractions, 2026-12-22)
 ive -> I've
 Im -> I'm
 youre -> you're
@@ -148,7 +148,7 @@ shed -> =
 wed -> =
 whore -> =
 DONT -> =
-# Standalone i (osk-capital-i, KV 2026-12-22)
+# Standalone i (osk-capital-i, 2026-12-22)
 when i think i -> I
 i'm -> I'm
 i'll -> I'll
@@ -160,7 +160,7 @@ foo.i -> =
 x-i -> =
 I -> =
 
-# left alone unless sure
+# left alone unless sure (2026-12-22: too many wrong corrections)
 behaviour -> =
 travelling -> =
 organise -> =
