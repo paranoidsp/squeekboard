@@ -1402,8 +1402,8 @@ mod tests {
         assert_eq!(t.word(), "Eteh");
     }
 
-    /// KV, 2026-12-22, after an afternoon in the Claude app: "it kept double
-    /// spacing": tap a suggestion (it brings its own space), press Space
+    /// Double spaces (2026-12-22):
+    /// tap a suggestion (it brings its own space), press Space
     #[test]
     fn a_picked_word_brings_one_space() {
         let mut e = engine();
