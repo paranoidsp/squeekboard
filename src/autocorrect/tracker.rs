@@ -1407,8 +1407,8 @@ mod tests {
         assert_eq!(t.word(), "Eteh");
     }
 
-    /// Double spaces (2026-12-22):
-    /// tap a suggestion (it brings its own space), press Space
+    /// Found in a chat app, 2026-12-22: two spaces after a picked word, that
+    /// is: tap a suggestion (it brings its own space), press Space
     #[test]
     fn a_picked_word_brings_one_space() {
         let mut e = engine();
