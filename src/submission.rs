@@ -352,6 +352,12 @@ pub struct PendingCommit(Option<CString>);
 /// them (qt6-autocorrect-strays, 2026-12-22), so the cap is generous; the
 /// next key press still sends it at once.
 const HELD_PICK_TICK_MS: u64 = 10;
+/// The timer itself. An edit whose key went out ahead of it is looked at each
+/// time: until it follows, the owner's or the page's own move to another box
+/// puts it in that box. With a look every 10 ms and a question every 20, most
+/// of that gap was ours (wire log, 2026-12-23: shown, 10 ms, sent, 6 ms, applied).
+const FINE_TICK_MS: u64 = 2;
+const FINE_PER_TICK: u32 = (HELD_PICK_TICK_MS / FINE_TICK_MS) as u32;
 const HELD_PICK_TICKS: u32 = 25;
 
 /// How many looks an edit waits for a report that shows the word it replaces
@@ -442,9 +448,13 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
 /// field, so it is dropped once a thumb could have got that far. The word
 /// stays as typed. (It also was the cause of a word that took another's
 /// place in GTK3, 2026-12-23.)
+///
+/// 200 ms after the key goes down no thumb has lifted, reached another box and
+/// lifted again, which is when a tap counts. What goes out before that stands
+/// ahead of the tap in the app's queue, even if the app hangs next.
 const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(200);
 /// The same for a suggestion that was tapped: that one was asked for
-const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(400);
+const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn too_late(waited: std::time::Duration, new_report: bool, pick: bool) -> bool {
     new_report && waited > if pick { PICK_TOO_LATE } else { TOO_LATE }
@@ -459,8 +469,9 @@ enum Wait { Keep, Send, BackSpaces }
 const SILENT_TICKS: u32 = 4;
 /// The same after we asked because the cursor may have moved: a busy app gets longer
 const ASKED_TICKS: u32 = 12;
-/// How often to ask an app that does not report by itself
-const ASK_EVERY_TICKS: u32 = 2;
+/// How often to ask an app that does not report by itself, in fine ticks. The
+/// question costs one message each way, and no edit waits longer than TOO_LATE.
+const ASK_EVERY_FINE: u32 = 2;
 
 /// Is `now` the text `was` with one piece cut out?
 fn cut_out(was: &str, now: &str) -> bool {
@@ -597,10 +608,14 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
         s.watching = true;
     }
     let submission = submission.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(HELD_PICK_TICK_MS), move || {
+    let mut fine: u32 = 0;
+    glib::timeout_add_local(std::time::Duration::from_millis(FINE_TICK_MS), move || {
+        fine = fine.wrapping_add(1);
         let keep = match submission.try_borrow_mut() {
             Ok(mut s) => {
-                let keep = s.poll_held_pick();
+                let whole = fine % FINE_PER_TICK == 0;
+                if !whole && !s.follows_a_key() { return glib::ControlFlow::Continue; }
+                let keep = s.poll_held_pick(whole, fine % ASK_EVERY_FINE == 0);
                 if !keep { s.watching = false; }
                 keep
             },
@@ -1219,10 +1234,15 @@ impl Submission {
         self.held_pick.is_some()
     }
 
+    /// Is an edit waiting whose key went out ahead of it?
+    fn follows_a_key(&self) -> bool { self.waiting.as_ref().map(|w| w.first != First::Nothing).unwrap_or(false) }
+
     /// One look at a held strip pick. False when there is nothing left to watch.
-    pub fn poll_held_pick(&mut self) -> bool {
+    /// `tick`: HELD_PICK_TICK_MS went by since the last one that counted.
+    /// `ask`: time to ask an app that does not report by itself.
+    pub fn poll_held_pick(&mut self, tick: bool, ask: bool) -> bool {
         if let Some(w) = &mut self.waiting {
-            w.ticks += 1;
+            if tick { w.ticks += 1; }
             let step = match &self.imservice {
                 Some(im) if im.is_active() && im.activations() == w.field => {
                     // (Qt6 is silent after a deletion with an insertion: the text is what we made it)
@@ -1237,7 +1257,7 @@ impl Submission {
             };
             if step == Wait::Keep {
                 // Chromium tells its text only when asked
-                if w.first != First::Nothing && w.ticks % ASK_EVERY_TICKS == 0 {
+                if w.first != First::Nothing && ask {
                     if let Some(im) = self.imservice.as_mut().filter(|im| !im.answers_at_once()) { let _ = im.commit(); }
                 }
                 return true;
