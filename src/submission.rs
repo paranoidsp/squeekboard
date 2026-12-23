@@ -394,13 +394,20 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
     deleted.is_empty() || (there && expected.map(|e| e.shown_in(report)).unwrap_or(true))
 }
 
-/// A report that comes later than this says that the app hung. Whatever the
-/// owner tapped meanwhile is still waiting in it, and it moves the cursor
-/// right after the report: the correction would take another word's place
-/// ("hello" became "weird" in GTK3, 2026-12-23). The word stays as typed.
-const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long after the key its correction may still go out. The app has seen
+/// the word by then, but not what the owner tapped since: a tap on another
+/// text box or another chat may wait in it, and the correction, sent on the
+/// app's report, would land there. The protocol cannot tie a correction to a
+/// field, so it is dropped once a thumb could have got that far. The word
+/// stays as typed. (It also was the cause of a word that took another's
+/// place in GTK3, 2026-12-23.)
+const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(200);
+/// The same for a suggestion that was tapped: that one was asked for
+const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(400);
 
-fn too_late(waited: std::time::Duration, new_report: bool) -> bool { new_report && waited > TOO_LATE }
+fn too_late(waited: std::time::Duration, new_report: bool, pick: bool) -> bool {
+    new_report && waited > if pick { PICK_TOO_LATE } else { TOO_LATE }
+}
 
 /// What a held edit still has to do, looked at every HELD_PICK_TICK_MS
 #[derive(Debug, PartialEq)]
@@ -880,7 +887,7 @@ impl Submission {
             _ => false,
         };
         // (a report since then: only an app without one may be edited unseen)
-        let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true));
+        let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true), w.pick);
         if !late && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
             return;
@@ -1663,10 +1670,12 @@ mod pending_tests {
     #[test]
     fn a_late_report_is_no_reason_to_edit() {
         let ms = std::time::Duration::from_millis;
-        assert!(!too_late(ms(60), true), "Chromium, one or two keys behind");
-        assert!(!too_late(TOO_LATE, true));
-        assert!(too_late(TOO_LATE + ms(1), true), "it hung: a tap may be waiting in it");
-        assert!(!too_late(ms(900), false), "nothing reported: other rules decide");
+        assert!(!too_late(ms(60), true, false), "Chromium, one or two keys behind");
+        assert!(!too_late(TOO_LATE, true, false));
+        assert!(too_late(TOO_LATE + ms(1), true, false), "it hung: a tap may be waiting in it");
+        assert!(!too_late(TOO_LATE + ms(1), true, true), "a tapped suggestion gets longer");
+        assert!(too_late(PICK_TOO_LATE + ms(1), true, true));
+        assert!(!too_late(ms(900), false, false), "nothing reported: other rules decide");
     }
 
     #[test]
