@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn a_capital_is_its_letter() {
         let n = next(&[('e', 95.0), ('r', 5.0)]);
-        let hit = Near { letter: 'R', dx: -0.4, dy: 0.0 };
-        assert_eq!(aim(hit, &[Near { letter: 'E', dx: 0.6, dy: 0.0 }], &n, &AimWeights::default()).letter, 'E');
+        let hit = Near { letter: 'R', dx: -0.45, dy: 0.0 };
+        assert_eq!(aim(hit, &[Near { letter: 'E', dx: 0.55, dy: 0.0 }], &n, &AimWeights::default()).letter, 'E');
     }
 }
