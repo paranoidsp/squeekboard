@@ -352,6 +352,17 @@ const OWN_SHARE: f32 = 0.3;
 const GAIN_MIN: f32 = -3.0;
 const GAIN_MAX: f32 = 6.0;
 
+/// A cheaper correction than this is a neighbouring key or swapped letters
+const SLIP: f32 = 0.6;
+/// For a lost space: ranks of the two words, and how likely both together have
+/// to be (natural log). Of 2,399 names of programs and packages these split 8
+/// ("signon", "killall"); of the spaces lost in 15,199 words they mend 35 to 55 %
+const VERY_COMMON: usize = 120;
+const COMMON: usize = 15000;
+const SPLIT_SURE: f32 = -16.0;
+/// This far below the centre of its key a tap may have been for the space bar
+const LOW: f32 = 0.2;
+
 /// The runner-up must be this much worse
 const MARGIN: f32 = 0.08;
 
@@ -547,6 +558,11 @@ impl Engine {
         self.spelled(word) || american(&lower).iter().any(|a| self.lex.get(a).is_some() || self.spelled(a))
     }
 
+    /// Seen in texts, but in no dictionary
+    fn only_seen(&self, lower: &str) -> bool {
+        self.never.contains(lower) && !self.personal.contains(lower) && !CHAT_WORDS.contains(&lower) && self.lex.get(lower).is_none() && !self.spelled(lower) && !self.spelled(&capitalize(lower))
+    }
+
     fn spelled(&self, word: &str) -> bool { self.speller.as_ref().map(|s| s.spell(word)).unwrap_or(false) }
 
     /// Never-correct rules. `word` is the trailing word of `ctx.token`.
@@ -710,6 +726,9 @@ impl Engine {
         if !self.personal.contains(&lower) {
             if let Some(c) = self.misspelt.get(lower.as_str()) { return Some(apply_case(word, c)); }
         }
+        // (people write "alot" and "inthe" so often that they are in the list of
+        // words seen: right they are not)
+        if self.only_seen(&lower) { if let Some(s) = self.split(word, ctx, true) { return Some(s); } }
         if self.is_known(word) { return None; }
         // a name or place in the word list ("december"), however it is typed
         if self.lex.get(&lower).is_some() { return None; }
@@ -717,11 +736,47 @@ impl Engine {
         if ctx.own_capital { return None; }
         let n = word.chars().count();
         let found = self.fitting(word, ctx);
+        // (a mere slip on a neighbouring key is likelier than a lost space)
+        if found.first().map(|f| f.1 > SLIP).unwrap_or(true) {
+            if let Some(s) = self.split(word, ctx, false) { return Some(s); }
+        }
         let (c, d, score, gain) = found.first()?;
         let bonus = self.lex.get(&c.to_lowercase()).map(|e| self.lex.freq_bonus(e.freq)).unwrap_or(0.0) + self.weights.sure * gain;
         if bonus < sure_enough(n, *d, ctx.taps.iter().any(Option::is_some))? { return None; }
         if found.get(1).map(|s| s.2 - score < MARGIN).unwrap_or(false) { return None; }
         Some(apply_case(word, c))
+    }
+
+    /// "inthe" -> "in the", "thevcat" -> "the cat" where the V was hit at its
+    /// bottom edge: the Space that did not come. One of the two has to be among
+    /// the most common words: "runtime" and "filesystem" stay as they are.
+    fn split(&self, word: &str, ctx: &Context, seen: bool) -> Option<String> {
+        let lower = word.to_lowercase();
+        if !lower.is_ascii() || !lower.bytes().all(|b| b.is_ascii_lowercase()) || lower.len() < 4 || ctx.token != word { return None; }
+        let mut best: Option<(f32, usize, usize)> = None;
+        for i in 1..lower.len() {
+            let low = ctx.taps.len() == lower.len() && "cvbnm".contains(&lower[i..=i])
+                && ctx.taps[i].map(|t| t.1 - self.thumb.lean()[(lower.as_bytes()[i] - b'a') as usize].1 > LOW).unwrap_or(false);
+            for j in if low { i..=i + 1 } else { i..=i } {
+                if j >= lower.len() { continue; }
+                let (a, b) = (&lower[..i], &lower[j..]);
+                if (a.len() == 1 && !matches!(a, "a" | "i")) || b.len() == 1 || b == "me" { continue; }
+                let ((ra, ea), (rb, eb)) = match (self.lex.get_ranked(a), self.lex.get_ranked(b)) { (Some(a), Some(b)) => (a, b), _ => continue };
+                if ra.min(rb) >= VERY_COMMON || ra.max(rb) >= COMMON { continue; }
+                let share = eb.freq as f32 / self.lex.sum;
+                let (c, total) = self.after_word(a).map(|x| (x.words.get(b).copied().unwrap_or(0) as f32, x.total as f32)).unwrap_or((0.0, 0.0));
+                // ("sami" and "readme" are not "Sam I" and "read me")
+                // the list holds names too ("rosi", "marcela", "hasan")
+                if seen && (j > i || b == "an" || ra.max(rb) >= 500 || c / total.max(1.0) < 0.005) { continue; }
+                let follows = (c + PRIOR * share) / (total + PRIOR);
+                let p = (ea.freq as f32 / self.lex.sum).ln() + follows.ln();
+                if p > SPLIT_SURE && best.map(|b| p > b.0).unwrap_or(true) { best = Some((p, i, j)); }
+            }
+        }
+        let (_, i, j) = best?;
+        let second = self.lex.get(&lower[j..]).map(|e| e.display.clone())?;
+        let first = self.lex.get(&lower[..i]).map(|e| e.display.clone())?;
+        Some(format!("{} {}", apply_case(&word[..i], &first), second))
     }
 
     /// Up to three words that often come next, best first
@@ -836,6 +891,22 @@ pub mod tests {
         }
         // a real typo next to them is still corrected
         assert_eq!(e.correction("okau", &Context::bare("okau")), Some("okay".to_string()));
+    }
+
+    #[test]
+    fn a_lost_space() {
+        let mut e = Engine::new(Lexicon::parse("the 90000\nin 40000\ncat 900\nhouse 800\nfile 300\nsystem 300\n"), None, Personal::load(None));
+        e.pairs = Pairs::parse("in 40000 the 12000\nthe 90000 cat 90 house 80\n".into());
+        let fix = |e: &Engine, w: &str, taps: &[Option<Tap>]| e.correction(w, &Context { taps, ..Context::bare(w) });
+        assert_eq!(fix(&e, "inthe", &[]).as_deref(), Some("in the"));
+        assert_eq!(fix(&e, "Thehouse", &[]).as_deref(), Some("The house"));
+        let mut taps = [Some((0.0, 0.0)); 7];
+        assert_eq!(fix(&e, "thevcat", &taps), None, "the V was meant");
+        taps[3] = Some((0.1, 0.42));
+        assert_eq!(fix(&e, "thevcat", &taps).as_deref(), Some("the cat"), "hit at its bottom edge");
+        assert_eq!(fix(&e, "alot", &[]), None, "nothing known about it here");
+        e.personal.words.insert("inthe".into());
+        assert_eq!(fix(&e, "inthe", &[]), None, "the owner's word");
     }
 
     #[test]
