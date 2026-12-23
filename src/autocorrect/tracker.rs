@@ -86,15 +86,7 @@ impl Sent {
         if self.text.pop().is_none() { self.restart(None); } else { self.remember(); }
     }
 
-    /// `state` is what the report shows. The report may be only the current
-    /// line (GTK3), and we may know only the end of the text.
-    fn shows(&self, report: &str, state: &str) -> bool {
-        let line = |t: &str| t.rsplit('\n').next().unwrap_or("").to_string();
-        let (r, s) = (line(report), line(state));
-        if r == s { return true; }
-        let partly = self.open || state.chars().count() >= SENT_CHARS;
-        partly && !r.is_empty() && !s.is_empty() && split_tail(&r) == split_tail(&s) && (r.ends_with(&s) || s.ends_with(&r))
-    }
+    fn shows(&self, report: &str, state: &str) -> bool { shows(self.open, report, state) }
 
     /// The report is how the text read a few keys ago: the first state it fits
     fn late(&self, report: &str) -> Option<usize> {
@@ -121,6 +113,27 @@ impl Sent {
         } else if tie { return None; }
         Some(report.chars().chain(sent[at..].iter().copied()).collect())
     }
+}
+
+/// `state` is what the report shows. The report may be only the current line
+/// (GTK3), and we may know only the end of the text (`open`).
+fn shows(open: bool, report: &str, state: &str) -> bool {
+    let line = |t: &str| t.rsplit('\n').next().unwrap_or("").to_string();
+    let (r, s) = (line(report), line(state));
+    if r == s { return true; }
+    let partly = open || state.chars().count() >= SENT_CHARS;
+    partly && !r.is_empty() && !s.is_empty() && split_tail(&r) == split_tail(&s) && (r.ends_with(&s) || s.ends_with(&r))
+}
+
+/// The text an edit was made for: everything we sent before it. A report that
+/// only ends with the same word may be an old one: "ok i" while the app has
+/// "ok i think i" became "ok i think iI" in Chromium, which deletes from the
+/// text it last reported (2026-12-23).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expected { text: String, open: bool }
+
+impl Expected {
+    pub fn shown_in(&self, report: &str) -> bool { shows(self.open, report, &self.text) }
 }
 
 /// What is known about a report besides its text
@@ -310,6 +323,12 @@ impl Tracker {
         let (w, t) = split_tail(text);
         w.chars().next().map(char::is_uppercase).unwrap_or(false)
             && sentence_start(&text[..text.len() - t.len()], self.caps_first, self.caps_after) != Some(true)
+    }
+
+    /// The text before the edit just made, as we know it
+    pub fn expected(&self) -> Option<Expected> {
+        let n = self.sent.states.len();
+        if n < 2 { None } else { Some(Expected { text: self.sent.states[n - 2].clone(), open: self.sent.open }) }
     }
 
     /// Is there a correction to take back?
@@ -694,6 +713,27 @@ mod tests {
         o.replace("", "x");
         assert_eq!(o.complete("foo").as_deref(), Some("foox"));
         assert_eq!(o.complete("foox").as_deref(), Some("foox"));
+    }
+
+    #[test]
+    fn an_old_report_with_the_same_word_is_not_the_one_we_wait_for() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.adopt("");
+        for c in "ok teh thing teh".chars() { let _ = t.on_text(&c.to_string(), &e, false, None); }
+        let _ = t.on_text(" ", &e, true, None);
+        let x = t.expected().unwrap();
+        assert!(!x.shown_in("ok teh"), "the first one");
+        assert!(!x.shown_in("ok teh thing te"));
+        assert!(x.shown_in("ok teh thing teh"));
+        assert!(x.shown_in("a line\nok teh thing teh"));
+        // in a text we know only the end of
+        let mut t = Tracker::new();
+        for c in "thing teh".chars() { let _ = t.on_text(&c.to_string(), &e, false, None); }
+        t.sent.open = true;
+        let _ = t.on_text(" ", &e, true, None);
+        let x = t.expected().unwrap();
+        assert!(x.shown_in("ok teh thing teh") && !x.shown_in("ok teh"));
     }
 
     #[test]

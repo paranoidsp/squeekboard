@@ -31,7 +31,7 @@ use crate::vkeyboard;
 use crate::vkeyboard::VirtualKeyboard;
 use crate::autocorrect;
 use crate::autocorrect::engine::{Engine, Pick, Strip};
-use crate::autocorrect::tracker::{Edit, Tracker, whole_word_before};
+use crate::autocorrect::tracker::{Edit, Expected, Tracker, whole_word_before};
 
 // traits
 use std::iter::FromIterator;
@@ -337,6 +337,17 @@ struct Waiting {
     field: u32,
     /// The first text the app has not reported, or when we asked
     since: std::time::Instant,
+    expected: Option<Expected>,
+}
+
+impl Waiting {
+    /// Does the report show the word where the edit was made for it?
+    fn shown_in(&self, report: &str) -> bool { in_place(report, &self.edit.deleted, self.expected.as_ref()) }
+}
+
+fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
+    // (nothing to delete: a capital letter, it goes out at once)
+    deleted.is_empty() || (whole_word_before(report, deleted) && expected.map(|e| e.shown_in(report)).unwrap_or(true))
 }
 
 /// A report that comes later than this says that the app hung. Whatever the
@@ -609,9 +620,10 @@ impl Submission {
             Ok(t) => t,
             Err(_) => return false,
         };
+        let expected = self.autocorrect.as_ref().and_then(|ac| ac.tracker.expected());
         let fresh = match &self.imservice {
             Some(im) if im.is_active() => im.text_before_cursor()
-                .map(|b| whole_word_before(&b, &edit.deleted))
+                .map(|b| in_place(&b, &edit.deleted, expected.as_ref()))
                 .unwrap_or(false),
             _ => return false,
         };
@@ -631,7 +643,7 @@ impl Submission {
                 let before = text_before_word(im.text_before_cursor().as_deref(), last, &edit.deleted).map(|b| b + &edit.deleted);
                 if ask { let _ = im.commit_string(&CString::default()); }
                 let _ = im.commit();
-                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations(), since });
+                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations(), since, expected });
                 return true;
             }
         }
@@ -702,7 +714,7 @@ impl Submission {
             },
         };
         let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true));
-        if !late && (whole || report.as_deref().map(|b| whole_word_before(b, &w.edit.deleted)).unwrap_or(false)) {
+        if !late && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
             return;
         }
@@ -881,7 +893,7 @@ impl Submission {
                     let ours = self.autocorrect.as_ref().map(|ac| !ac.late_reports && ac.our_serial == Some(im.serial())
                         && ac.last_commit.as_deref().map(|c| whole_word_before(c, &w.edit.deleted)).unwrap_or(false)).unwrap_or(false);
                     let ours = if w.asked { w.ticks >= ASKED_TICKS && im.serial() == w.serial } else { ours };
-                    waiting_step(im.text_before_cursor().as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
+                    waiting_step(im.text_before_cursor().filter(|b| w.shown_in(b)).as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
                 },
                 _ => Wait::BackSpaces,      // flush_waiting drops it
             };
@@ -1277,6 +1289,12 @@ mod pending_tests {
         assert!(!too_late(TOO_LATE, true));
         assert!(too_late(TOO_LATE + ms(1), true), "it hung: a tap may be waiting in it");
         assert!(!too_late(ms(900), false), "nothing reported: other rules decide");
+    }
+
+    #[test]
+    fn a_capital_does_not_wait_for_a_report() {
+        assert!(in_place("ok so.", "", None));
+        assert!(!in_place("ok so", "wierd", None));
     }
 
     #[test]
