@@ -88,7 +88,7 @@ pub mod c {
     pub extern "C"
     fn imservice_handle_surrounding_text(imservice: *mut IMService,
         im: InputMethod,
-        text: *const c_char, cursor: u32, _anchor: u32)
+        text: *const c_char, cursor: u32, anchor: u32)
     {
         let imservice = check_imservice(imservice, im).unwrap();
         imservice.pending = IMProtocolState {
@@ -96,6 +96,7 @@ pub mod c {
                 .expect("Received invalid string")
                 .expect("Received null string"),
             surrounding_cursor: cursor,
+            surrounding_anchor: anchor,
             surrounding_known: true,
             ..imservice.pending.clone()
         };
@@ -325,6 +326,8 @@ impl TryFrom<u32> for ChangeCause {
 struct IMProtocolState {
     surrounding_text: CString,
     surrounding_cursor: u32,
+    /// The other end of the selection; the cursor itself when nothing is selected
+    surrounding_anchor: u32,
     /// The app sent surrounding text since activation
     surrounding_known: bool,
     content_purpose: ContentPurpose,
@@ -338,6 +341,7 @@ impl Default for IMProtocolState {
         IMProtocolState {
             surrounding_text: CString::default(),
             surrounding_cursor: 0, // TODO: mark that there's no cursor
+            surrounding_anchor: 0,
             surrounding_known: false,
             content_hint: ContentHint::NONE,
             content_purpose: ContentPurpose::Normal,
@@ -348,6 +352,8 @@ impl Default for IMProtocolState {
 }
 
 impl IMProtocolState {
+    fn has_selection(&self) -> bool { self.surrounding_known && self.surrounding_cursor != self.surrounding_anchor }
+
     /// The cursor went elsewhere, whatever was typed just before: our typing
     /// leaves the text after the cursor as it is. (An app that is asked now and
     /// then tells of the last letter and of the tap in one report.)
@@ -576,7 +582,7 @@ mod tapped_pending_tests {
 
     #[test]
     fn a_tap_on_the_field_in_focus() {
-        let s = |text: &str, cursor: u32| IMProtocolState { surrounding_text: CString::new(text).unwrap(), surrounding_cursor: cursor, surrounding_known: true, active: true, ..IMProtocolState::default() };
+        let s = |text: &str, cursor: u32| IMProtocolState { surrounding_text: CString::new(text).unwrap(), surrounding_cursor: cursor, surrounding_anchor: cursor, surrounding_known: true, active: true, ..IMProtocolState::default() };
         assert!(s("hello", 2).tapped_since(&s("hello", 5), false), "the cursor moved");
         assert!(s("hello", 5).tapped_since(&s("hello", 5), true), "enabled once more");
         assert!(!s("hello", 5).tapped_since(&s("hello", 5), false), "nothing new");
@@ -592,6 +598,11 @@ mod tapped_pending_tests {
         assert!(!s("so wieerd", 6).cursor_left(&s("so wierd", 5)), "typed inside a word");
         assert!(!s("so wird", 5).cursor_left(&s("so wierd", 6)), "Backspace inside a word");
         assert!(!s("hello", 2).cursor_left(&unknown));
+        assert!(!s("ok so wierd one", 11).has_selection());
+        let selected = IMProtocolState { surrounding_anchor: 6, ..s("ok so wierd one", 11) };
+        assert!(selected.has_selection(), "a double tap on wierd");
+        assert!(IMProtocolState { surrounding_anchor: 11, ..s("ok so wierd one", 6) }.has_selection(), "from the other end");
+        assert!(!IMProtocolState { surrounding_known: false, ..selected }.has_selection(), "an app that tells nothing");
     }
 }
 
@@ -714,8 +725,13 @@ impl IMService {
         if self.current.surrounding_known { Some(String::from_utf8_lossy(self.current.surrounding_text.as_bytes()).into_owned()) } else { None }
     }
 
-    /// The app's text before and after the cursor
+    /// Is text selected? An app deletes the letters "before the cursor" before
+    /// the whole selection, and the selection with them.
+    pub fn has_selection(&self) -> bool { self.current.has_selection() }
+
+    /// The app's text before and after the cursor. None while text is selected.
     pub fn text_both_sides(&self) -> Option<(String, String)> {
+        if self.has_selection() { return None; }
         let before = self.raw_text_before_cursor()?;
         let all = std::str::from_utf8(self.current.surrounding_text.as_bytes()).ok()?;
         let after = all.get(before.len()..)?.to_string();

@@ -273,7 +273,10 @@ impl AutoCorrect {
                 let (ac, sugg) = self.wanted(im);
                 let here = |f: u32, t: &Tapped| f == im.activations() && im.text_both_sides().map(|(l, r)| t.stands(&l, &r)).unwrap_or(false);
                 if !self.tapped.as_ref().map(|(f, t)| here(*f, t)).unwrap_or(false) { self.tapped = None; }
-                if let (true, Some((_, t))) = (sugg, &self.tapped) {
+                if im.has_selection() {
+                    // (what a pick would delete is not what the strip shows)
+                    [None, None, None]
+                } else if let (true, Some((_, t))) = (sugg, &self.tapped) {
                     t.strip(&self.engine)
                 } else if sugg {
                     self.tracker.next_words = self.prose_field(im) && self.setting("next-word");
@@ -632,6 +635,8 @@ const TAP_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 /// tell is asked where its cursor is
 const ASK_CURSOR_MS: u64 = 450;
 const ASK_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a pick waits for the answer to "where is the cursor?"
+const PICK_ANSWER: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The cursor of the field in focus moved without a key of ours (imservice).
 /// Looked at once the events are handled.
@@ -1327,7 +1332,21 @@ impl Submission {
             None => return false,
         };
         if let Pick::Code(code) = &pick { self.type_code(code); return false; }
-        if let Pick::Whole(word) = &pick { self.replace_tapped(word); return false; }
+        if imservice.has_selection() {
+            self.autocorrect_update_strip();
+            return false;
+        }
+        if let Pick::Whole(word) = pick {
+            let tapped = match ac.tapped.clone() { Some(t) => t, None => return false };
+            if imservice.answers_at_once() { self.replace_tapped(&word, &tapped); return false; }
+            // this app tells of a moved cursor or a selection only when asked:
+            // the owner may have tapped somewhere else since
+            let _ = imservice.commit();
+            glib::timeout_add_local_once(PICK_ANSWER, move || {
+                if let Some(k) = crate::sms_code::keyboard() { if let Ok(mut s) = k.try_borrow_mut() { s.replace_tapped(&word, &tapped); } }
+            });
+            return false;
+        }
         // the owner may have gone elsewhere in the text since the strip was
         // drawn: then it shows the wrong word, draw it again
         let was = (ac.tracker.word().to_string(), ac.tracker.can_undo());
@@ -1356,20 +1375,20 @@ impl Submission {
             _ => return,
         };
         let tapped = im.text_both_sides().and_then(|(l, r)| Tapped::new(&l, &r)).map(|t| (im.activations(), t));
-        if tapped.is_none() && ac.tapped.is_none() { return; }
+        if tapped.is_none() && ac.tapped.is_none() && !im.has_selection() { return; }
         ac.sync(im, None);
         ac.tapped = tapped;
         self.autocorrect_update_strip();
     }
 
     /// The word under the cursor gives way as a whole, in one edit. Only while
-    /// the app still shows the text the offer was made for.
-    fn replace_tapped(&mut self, word: &str) {
+    /// the app still shows the text the offer was made for, with nothing selected.
+    fn replace_tapped(&mut self, word: &str, offered: &(u32, Tapped)) {
         let (ac, im) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if ac.prose_field(im) => (ac, im),
             _ => return,
         };
-        let there = ac.tapped.take().filter(|(f, t)| *f == im.activations() && im.text_both_sides().map(|(l, r)| t.stands(&l, &r)).unwrap_or(false));
+        let there = ac.tapped.take().filter(|t| t == offered).filter(|(f, t)| *f == im.activations() && im.text_both_sides().map(|(l, r)| t.stands(&l, &r)).unwrap_or(false));
         if let (Some((_, t)), Ok(text)) = (there, CString::new(word)) {
             let _ = im.delete_surrounding_text(t.before as u32, t.after as u32)
                 .and_then(|()| im.commit_string(&text))
@@ -1388,7 +1407,11 @@ impl Submission {
     /// words are offered. False: enough for now.
     fn ask_for_cursor(&mut self) -> bool {
         let busy = self.waiting.is_some() || self.pending.is_held() || self.held_pick.is_some() || self.last_key.elapsed() < TAP_AFTER;
-        if self.last_key.elapsed() > ASK_FOR && self.focus_since.elapsed() > ASK_FOR { return false; }
+        if self.last_key.elapsed() > ASK_FOR && self.focus_since.elapsed() > ASK_FOR {
+            // (nobody will tell of the next tap, so the offer goes)
+            if self.autocorrect.as_mut().and_then(|ac| ac.tapped.take()).is_some() { self.autocorrect_update_strip(); }
+            return false;
+        }
         match (&self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if ac.prose_field(im) && ac.wanted(im).1 && !im.answers_at_once() => {
                 if !busy { let _ = im.commit(); }
