@@ -577,7 +577,7 @@ const ERASE_WORD_EVERY_MS: u128 = 220;
 /// An app that does not answer gets the next word only after this
 const ERASE_SILENT_MS: u128 = 1000;
 /// For one press; more is a finger that was never seen lifting
-const ERASE_MOST_WORDS: u32 = 60;
+const ERASE_MOST_WORDS: u32 = 30;
 
 #[derive(Debug, PartialEq)]
 enum EraseStep { Wait, Word, Stop }
@@ -1351,7 +1351,11 @@ impl Submission {
         // (the focus moved: the finger that was down is not meant for this field)
         let (serial, before) = match (&self.erasing, self.imservice.as_ref().filter(|im| im.is_active())) {
             (Some(e), Some(im)) if same_field(e.field, Some(im.activations())) => (im.serial(), im.text_before_cursor()),
-            _ => { self.erasing = None; return false; },
+            _ => {
+                // let go: the app would go on repeating the key in the other field
+                if let Some(e) = self.erasing.take() { self.handle_release(e.key, time); }
+                return false;
+            },
         };
         let (key, field, words, held, since_word) = match &self.erasing {
             Some(e) => (e.key.clone(), e.field, e.words, e.since.elapsed().as_millis(),
