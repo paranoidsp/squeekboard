@@ -377,6 +377,20 @@ enum SubmittedAction {
     IMService,
 }
 
+/// The end of a text from outside never told: then after this
+const OUTSIDE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(30);
+/// The app may still be reading it when its sender is done
+const OUTSIDE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// D-Bus: TextFromOutside. The keyboard is never busy here: it runs on one
+/// thread, and this comes from its main loop.
+#[no_mangle]
+pub extern "C" fn squeek_text_from_outside(coming: u8) {
+    if let Some(k) = crate::sms_code::keyboard() {
+        if let Ok(mut s) = k.try_borrow_mut() { s.text_from_outside(coming != 0); }
+    }
+}
+
 pub struct Submission {
     imservice: Option<Box<IMService>>,
     virtual_keyboard: VirtualKeyboard,
@@ -416,6 +430,8 @@ pub struct Submission {
     erase_keycode: Option<KeyCode>,
     last_time: Timestamp,
     /// The same moment on our clock: a tap on the strip has no event time
+    /// Voice typing or a paste writes: no edits until then
+    outside_until: Option<std::time::Instant>,
     last_key: std::time::Instant,
     /// When a text field last got the focus
     focus_since: std::time::Instant,
@@ -1073,6 +1089,7 @@ impl Submission {
             keymap_idx: None,
             erase_keycode: None,
             last_time: Timestamp(0),
+            outside_until: None,
             last_key: std::time::Instant::now(),
             focus_since: std::time::Instant::now(),
             asking: false,
@@ -1231,6 +1248,10 @@ impl Submission {
     /// Autocorrect's look at a key before it goes out. True if it sent
     /// something else in its place (a correction, an undo).
     fn autocorrect_press(&mut self, data: &SubmitData, time: Timestamp) -> bool {
+        if self.outside_writes() {
+            if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+            return false;
+        }
         let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
             _ => return false,
@@ -1285,6 +1306,7 @@ impl Submission {
     /// text already. Only where the app deletes from the text it has, and has
     /// told us of the "i". True if it is mended, and the stop typed.
     fn mend_i(&mut self, stop: bool) -> bool {
+        if self.outside_writes() { return false; }
         let (ac, im) = match (&mut self.autocorrect, &mut self.imservice) { (Some(ac), Some(im)) if im.is_active() => (ac, im), _ => return false };
         if !im.answers_at_once() || im.has_selection() || !ac.i_wanted(im) { return false; }
         let text = match im.text_before_cursor() { Some(t) => t, None => return false };
@@ -1312,6 +1334,10 @@ impl Submission {
     fn apply_edit(&mut self, edit: Edit, erase: bool, typed: String, time: Timestamp) -> bool {
         // a key the tracker swallowed (Space after a word that brought its own)
         if edit.deleted.is_empty() && edit.insert.is_empty() { return true; }
+        if self.outside_writes() && !edit.deleted.is_empty() {
+            if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+            return false;
+        }
         let text = match CString::new(edit.insert.clone()) {
             Ok(t) => t,
             Err(_) => return false,
@@ -1416,6 +1442,20 @@ impl Submission {
     /// correction not made is the smaller harm.
     fn flush_waiting(&mut self) { self.send_waiting(false) }
 
+    /// Voice typing or a paste is about to write into the app, or has written.
+    /// An edit is bound to no text: made while other letters come in, it takes
+    /// one of those. What waits goes out as typed, and nothing is mended until
+    /// a second after the end.
+    pub fn text_from_outside(&mut self, coming: bool) {
+        self.outside_until = Some(std::time::Instant::now() + if coming { OUTSIDE_AT_MOST } else { OUTSIDE_AFTER });
+        self.flush_waiting();
+        self.flush_pending();
+        if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+        self.autocorrect_update_strip();
+    }
+
+    fn outside_writes(&self) -> bool { self.outside_until.map(|t| std::time::Instant::now() < t).unwrap_or(false) }
+
     fn send_waiting(&mut self, whole: bool) {
         let mut w = match self.waiting.take() { Some(w) => w, None => return };
         // the word stays as it was, but the next one must not stick to it
@@ -1438,7 +1478,7 @@ impl Submission {
         };
         // (a report since then: only an app without one may be edited unseen)
         let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true), w.pick);
-        if !late && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
+        if !late && !self.outside_writes() && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
             return;
         }
@@ -1625,6 +1665,7 @@ impl Submission {
 
     fn type_unlearned(&mut self, text: Option<String>) {
         if let Some(text) = text.and_then(|t| CString::new(t).ok()) {
+            self.text_from_outside(false);
             self.note_sent();
             if let Some(im) = self.imservice.as_mut() {
                 let _ = im.commit_string(&text).and_then(|()| im.commit());

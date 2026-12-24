@@ -20,6 +20,18 @@
       <arg type="b" direction="in" name="visible"/>
     </method>
     <!--
+        TextFromOutside:
+        @coming: %TRUE just before voice typing or a paste writes into the
+          focused app, %FALSE when it has written
+
+        Until a second after the end (30 s at most) the keyboard types plain
+        keys: a correction would take letters it does not know of. The reply
+        comes when nothing of the keyboard's is on its way any more.
+    -->
+    <method name="TextFromOutside">
+      <arg type="b" direction="in" name="coming"/>
+    </method>
+    <!--
         Visible:
 
         Indicates whether the on screen keyboard is currently

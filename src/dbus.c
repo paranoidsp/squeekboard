@@ -24,6 +24,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <gio/gio.h>
+#include <gdk/gdk.h>
 
 void
 dbus_handler_destroy(DBusHandler *service)
@@ -64,6 +65,20 @@ handle_set_visible(SmPuriOSK0 *object, GDBusMethodInvocation *invocation,
     return TRUE;
 }
 
+// Defined in Rust
+void squeek_text_from_outside(uint8_t coming);
+
+static gboolean
+handle_text_from_outside(SmPuriOSK0 *object, GDBusMethodInvocation *invocation,
+                         gboolean arg_coming, gpointer user_data) {
+    squeek_text_from_outside (arg_coming != FALSE);
+    // what the keyboard had to say is with the compositor before the other text
+    GdkDisplay *display = gdk_display_get_default ();
+    if (display) gdk_display_flush (display);
+    sm_puri_osk0_complete_text_from_outside(object, invocation);
+    return TRUE;
+}
+
 DBusHandler *
 dbus_handler_new (GDBusConnection *connection,
                       const gchar     *object_path,
@@ -77,6 +92,8 @@ dbus_handler_new (GDBusConnection *connection,
     self->dbus_interface = sm_puri_osk0_skeleton_new();
     g_signal_connect(self->dbus_interface, "handle-set-visible",
                      G_CALLBACK(handle_set_visible), self);
+    g_signal_connect(self->dbus_interface, "handle-text-from-outside",
+                     G_CALLBACK(handle_text_from_outside), self);
 
     if (self->connection && self->object_path) {
         GError *error = NULL;
