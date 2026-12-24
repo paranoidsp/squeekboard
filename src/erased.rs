@@ -23,6 +23,9 @@ pub struct Erased {
     pub left: String,
     pub right: String,
     pub since: Instant,
+    /// Going down, Backspace took a correction back: `left` is from after that,
+    /// this from before it
+    pub was: Option<String>,
     /// The finger is up and the strip may offer it
     pub offered: bool,
     /// Our deletion went out, at this report of the app, and left this. (Qt 6
@@ -40,12 +43,23 @@ impl Erased {
     /// What has gone since, if the text is otherwise the same
     pub fn gone(&self, left: &str, right: &str) -> Option<&str> {
         if right != self.right { return None; }
-        self.left.strip_prefix(left).filter(|t| t.chars().count() >= LETTERS && t.len() <= MOST_BYTES)
+        // (what went comes back as it was: with the correction)
+        let was = self.was.as_ref().and_then(|w| w.strip_prefix(left));
+        self.left.strip_prefix(left).map(|t| was.unwrap_or(t)).filter(|t| t.chars().count() >= LETTERS && t.len() <= MOST_BYTES)
             .filter(|t| self.settled.as_ref().map(|s| s == t).unwrap_or(true))
     }
 
     /// Is this still the text, less what Backspace took?
-    pub fn follows(&self, left: &str, right: &str) -> bool { right == self.right && self.left.starts_with(left) }
+    pub fn follows(&self, left: &str, right: &str) -> bool { right == self.right && (self.left.starts_with(left) || self.was.as_deref() == Some(left)) }
+
+    /// Backspace took back a correction: `deleted` became `insert`
+    pub fn taken_back(&mut self, deleted: &str, insert: &str) {
+        if insert.is_empty() { return; }
+        if let Some(l) = self.left.strip_suffix(deleted) {
+            let left = format!("{}{}", l, insert);
+            self.was = Some(std::mem::replace(&mut self.left, left));
+        }
+    }
 }
 
 /// The last `words` words of a text, with the spaces between and after them
@@ -105,7 +119,7 @@ mod tests {
 
     #[test]
     fn what_can_come_back() {
-        let mut e = Erased { field: 1, left: "ok so weird one".into(), right: " now".into(), since: Instant::now(), offered: true, ours: None, words: false, settled: None };
+        let mut e = Erased { field: 1, left: "ok so weird one".into(), right: " now".into(), since: Instant::now(), was: None, offered: true, ours: None, words: false, settled: None };
         assert_eq!(e.gone("ok so ", " now"), Some("weird one"));
         assert_eq!(e.gone("ok so weird on", " now"), None, "one letter");
         assert_eq!(e.gone("ok so ", ""), None, "the text after it is another");
@@ -114,5 +128,13 @@ mod tests {
         e.settled = Some("weird one".into());
         assert_eq!(e.gone("ok so ", " now"), Some("weird one"));
         assert_eq!(e.gone("", " now"), None, "emptied by the app since");
+    }
+
+    #[test]
+    fn a_correction_taken_back_on_the_way() {
+        let mut e = Erased { field: 1, left: "ok one two because ".into(), right: "".into(), since: Instant::now(), was: None, offered: true, ours: None, words: false, settled: None };
+        e.taken_back("because ", "becuase ");
+        assert!(e.follows("ok one two becuase ", "") && e.follows("ok one two because ", "") && !e.follows("ok one two bec", " x"));
+        assert_eq!(e.gone("ok one ", ""), Some("two because "), "it comes back mended");
     }
 }

@@ -439,7 +439,10 @@ pub mod c {
             if let Some((button, slide)) = &mut layout.state.erase {
                 let was = slide.sliding;
                 let other = slide.drag(point.x);
-                if slide.sliding && (was || submission.erase_slide_begins((&*button).into(), time)) {
+                let begun = if slide.sliding && !was { submission.erase_slide_begins((&*button).into(), time) } else { Some(was) };
+                // (not yet: with the finger's next step)
+                if begun.is_none() { slide.sliding = false; slide.words = 0; return; }
+                if begun == Some(true) {
                     if other {
                         submission.erase_slide(slide.words);
                         unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
