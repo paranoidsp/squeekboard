@@ -60,6 +60,10 @@ mod c {
             bounds: Bounds,
             hint: *const c_char,
         );
+        pub fn eek_render_line_in_context(
+            cr: *mut cairo_sys::cairo_t,
+            ctx: GtkStyleContext,
+            bounds: Bounds);
 
         #[allow(improper_ctypes)]
         pub fn eek_get_style_context_for_button(
@@ -362,6 +366,10 @@ fn render_button_at_position(
             if let Some(hint) = &hint {
                 c::eek_render_hint_in_context(cairo::Context::to_raw_none(&cr), *ctx, button.get_bounds(), hint.as_ptr());
             }
+            // Ctrl or Alt that stays on: a line under its name
+            if locked == LockedStyle::Locked && matches!(button.action, Action::ApplyModifier(_)) {
+                c::eek_render_line_in_context(cairo::Context::to_raw_none(&cr), *ctx, button.get_bounds());
+            }
         }
     );
 
@@ -375,7 +383,8 @@ fn with_button_context<R, F: FnOnce(&c::GtkStyleContext) -> R>(
     locked: LockedStyle,
     operation: F,
 ) -> R {
-    let outline_name_c = button.outline_name.as_ptr();
+    // (the keys of a terminal's extra row look alike, whatever their width)
+    let outline_name_c = if button.outline_name.to_bytes().starts_with(b"term-") { unsafe { CStr::from_bytes_with_nul_unchecked(b"term-key\0").as_ptr() } } else { button.outline_name.as_ptr() };
     let locked_class_c = match locked {
         LockedStyle::Free => ptr::null(),
         LockedStyle::Locked => unsafe {

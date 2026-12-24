@@ -135,7 +135,8 @@ void eek_render_hint_in_context(cairo_t *cr,
                                 const gchar *hint) {
     PangoFontDescription *font;
     gtk_style_context_get(ctx, gtk_style_context_get_state(ctx), "font", &font, NULL);
-    pango_font_description_set_size (font, pango_font_description_get_size (font) / 2);
+    // (a low key's label is small already)
+    pango_font_description_set_size (font, pango_font_description_get_size (font) * (bounds.height < 40 ? 0.75 : 0.5));
     PangoLayout *layout = pango_cairo_create_layout (cr);
     pango_layout_set_font_description (layout, font);
     pango_font_description_free (font);
@@ -154,6 +155,14 @@ void eek_render_hint_in_context(cairo_t *cr,
     pango_cairo_show_layout (cr, layout);
     cairo_restore (cr);
     g_object_unref (layout);
+}
+
+void eek_render_line_in_context(cairo_t *cr, GtkStyleContext *ctx, EekBounds bounds) {
+    GdkRGBA color = {0};
+    gtk_style_context_get_color (ctx, gtk_style_context_get_state (ctx), &color);
+    gdk_cairo_set_source_rgba (cr, &color);
+    cairo_rectangle (cr, bounds.width * 0.2, bounds.height - 8, bounds.width * 0.6, 2.5);
+    cairo_fill (cr);
 }
 
 /// Prepare context for drawing the button.
