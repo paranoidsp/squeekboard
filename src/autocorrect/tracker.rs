@@ -397,8 +397,9 @@ impl Tracker {
     pub fn text_now(&self, report: &str) -> Option<String> {
         if self.sent.text.is_empty() { return Some(report.to_string()); }
         // (Qt 6 does not tell of a word that took another's place: its report is
-        // then how all of the text read some keys ago)
-        let earlier = || !self.sent.open && !self.sent.cut && self.sent.states.iter().any(|t| t == report);
+        // then all of the text as it was before that, and the key that did it)
+        let n = self.sent.states.len();
+        let earlier = || n > 1 && !self.sent.open && !self.sent.cut && report.strip_prefix(self.sent.states[n - 2].as_str()).map(|k| k.chars().count() <= 1).unwrap_or(false);
         self.sent.complete(report).or_else(|| if earlier() { Some(self.sent.text.clone()) } else { None })
     }
 
@@ -1030,7 +1031,7 @@ mod tests {
         assert_eq!(t.strip(&e, true, None), [Some(Pick::AsTyped("omw".into())), Some(Pick::Short("on my way".into())), None]);
         let ed = typed(&mut t, ",", &e).unwrap();
         assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), ("omw", "on my way,"));
-        assert_eq!(t.text_now("ok omw").as_deref(), Some("ok on my way,"), "an app that has not told");
+        assert_eq!(t.text_now("ok omw,").as_deref(), Some("ok on my way,"), "an app that has not told");
         let ed = t.on_erase(&mut e).unwrap();
         assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), ("on my way,", "omw,"));
         assert!(!e.personal.contains("omw"), "nothing is learned of it");
