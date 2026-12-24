@@ -1018,7 +1018,7 @@ impl Tracker {
     fn next_strip(&self, engine: &Engine) -> Strip {
         if !self.next_words || !self.token.is_empty() { return [None, None, None]; }
         let up = self.at_start == Some(true);
-        let mut w = self.previous().map(|p| engine.next_words(&p)).unwrap_or_default().into_iter()
+        let mut w = self.previous().map(|p| engine.next_words(&p, super::pairs::previous_two(&self.sent.text).as_deref())).unwrap_or_default().into_iter()
             .map(|w| Pick::Next(if up { first_upper(&w) } else { w }));
         let best = w.next();
         [w.next(), best, w.next()]

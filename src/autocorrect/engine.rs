@@ -240,7 +240,7 @@ fn neighbours_geom(a: char, b: char) -> bool {
 const SUB_NEAR: f32 = 0.5;
 const SUB_FAR: f32 = 1.0;
 /// How far apart two words may run in between
-const SIDE: usize = 3;
+const SIDE: usize = 2;
 const INDEL: f32 = 1.0;
 /// A letter left out, not the first
 const MISSED: f32 = 0.55;
@@ -401,8 +401,8 @@ fn threshold(len: usize) -> f32 {
     match len {
         0..=1 => 0.0,
         2..=5 => 1.0,
-        6..=7 => 1.5,
-        _ => 2.0,
+        6..=7 => 1.3,
+        _ => 1.6,
     }
 }
 
@@ -435,7 +435,7 @@ pub struct Weights {
 }
 
 impl Default for Weights {
-    fn default() -> Weights { Weights { edit: 9.1, common: 0.81, before: 1.07, unknown: -11.7, letter: -0.97, seen: 0.5, again: 1.5, sure: 0.7, space: 8.2, pair: 0.48 } }
+    fn default() -> Weights { Weights { edit: 9.1, common: 0.81, before: 1.07, unknown: -11.7, letter: -0.97, seen: 0.5, again: 1.5, sure: 0.7, space: 7.7, pair: 0.48 } }
 }
 
 /// One of the owner's own words, next to all others that begin the same
@@ -660,6 +660,8 @@ pub struct Engine {
     cand_cache: RefCell<HashMap<String, Rc<Vec<Near>>>>,
     /// Which words follow which
     pub pairs: Pairs,
+    /// The same after two words (data/words/triples.txt), for the next word
+    pub triples: Pairs,
     /// ... in what the owner writes
     pub habits: Habits,
     /// Where the owner's thumbs land
@@ -695,7 +697,7 @@ impl Engine {
         lex.add_british();
         Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(EXTRA).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(), seen: seen_words().collect(),
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
-                 pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
+                 pairs: Pairs::default(), triples: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
     }
 
     /// The word is fine as typed
@@ -952,8 +954,11 @@ impl Engine {
         if self.lex.get(&lower).is_some() { return None; }
         // a capital the owner typed inside a sentence is a name
         if ctx.own_capital { return None; }
-        // "yesss": meant so, a key that hits twice makes two of one
-        if lower.chars().rev().take(3).collect::<Vec<_>>().windows(2).filter(|w| w[0] == w[1]).count() == 2 { return None; }
+        // "yesss": meant so. ("willl": a key hit twice)
+        let mut end = lower.chars().rev();
+        if let (Some(a), Some(b), Some(c)) = (end.next(), end.next(), end.next()) {
+            if a == b && b == c && self.lex.get(&lower[..lower.len() - a.len_utf8()]).is_none() { return None; }
+        }
         let found = self.fitting(word, ctx);
         let (c, slip, best) = found.first()?;
         let words: f32 = found.iter().map(|f| (f.2 - best).exp()).sum();
@@ -1005,9 +1010,14 @@ impl Engine {
     }
 
     /// Up to three words that often come next, best first
-    pub fn next_words(&self, prev: &str) -> Vec<String> {
+    /// `two`: the last two words, as pairs::previous_two has them
+    pub fn next_words(&self, prev: &str, two: Option<&str>) -> Vec<String> {
         let ctx = Context { prev: Some(prev.to_string()), ..Context::bare("") };
-        match self.after(&ctx) {
+        let after = match (two.and_then(|t| self.triples.after(t)), self.pairs.after(prev)) {
+            (Some(t), Some(p)) => self.habits.merge(prev, Some(p.with_two(&t))).map(Rc::new),
+            _ => self.after(&ctx),
+        };
+        match after {
             Some(a) => a.order.iter().filter_map(|w| self.lex.get(w)).filter(|e| !self.own.hides(e.display())).map(|e| e.display().to_string()).take(3).collect(),
             None => Vec::new(),
         }
@@ -1207,7 +1217,7 @@ pub mod tests {
         let mut lex = Lexicon::parse(include_str!("../../data/words/en.txt"));
         lex.add_rarer(include_str!("../../data/words/more.txt"));
         let mut e = Engine::new(lex, None, Personal::load(None));
-        for (typed, want) in [("gardn", "garden"), ("mornng", "morning"), ("windw", "window"), ("tomorow", "tomorrow"), ("brothr", "brother"), ("hosptal", "hospital"), ("hav", "have"), ("kitchn", "kitchen")] {
+        for (typed, want) in [("gardn", "garden"), ("mornng", "morning"), ("windw", "window"), ("tomorow", "tomorrow"), ("brothr", "brother"), ("hosptal", "hospital"), ("hav", "have"), ("kitchn", "kitchen"), ("willl", "will")] {
             let taps = vec![Some((0.0, 0.0)); typed.len()];
             assert_eq!(e.correction(typed, &Context { taps: &taps, ..Context::bare(typed) }).as_deref(), Some(want));
         }

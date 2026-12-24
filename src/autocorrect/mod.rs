@@ -84,6 +84,7 @@ pub fn load_engine() -> Option<Engine> {
     }
     let mut e = Engine::new(lex, speller, Personal::load(personal_path()));
     e.pairs = load_pairs();
+    e.triples = pairs::Pairs::parse(read_lexicon("triples").unwrap_or_default());
     e.habits = habits::Habits::load(data_file("habits.txt"));
     e.thumb = thumb::Thumb::load(data_file("thumb.txt"));
     e.own = own::Own::load(data_file("hidden-words.txt"), data_file("short-forms.txt"));

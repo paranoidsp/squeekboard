@@ -69,6 +69,34 @@ impl After {
     }
 }
 
+/// How much the one word before weighs next to the two before (in times those two came)
+const ONE: f32 = 5.0;
+
+impl After {
+    /// What comes after two words, and where those say little, after the second one alone
+    pub fn with_two(mut self, two: &After) -> After {
+        let part = two.total as f32 / (two.total as f32 + ONE);
+        for c in self.words.values_mut() { *c = (*c as f32 * (1.0 - part)).round() as u32; }
+        for (w, c) in &two.words {
+            *self.words.entry(w.clone()).or_insert(0) += (part * *c as f32 / two.total as f32 * self.total as f32).round() as u32;
+            if !self.order.contains(w) { self.order.push(w.clone()); }
+        }
+        let words = &self.words;
+        self.order.sort_by(|a, b| words[b].cmp(&words[a]));
+        self
+    }
+}
+
+/// The two words that the next one follows, as triples.txt has them: "in_the", "^_this"
+pub fn previous_two(before: &str) -> Option<String> {
+    let last = previous(before).filter(|w| w != START)?;
+    let t = before.trim_end_matches(' ');
+    let start = t.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    // (a quote or bracket opened in between: another thought)
+    if t[start..].chars().next().map(|c| !super::engine::is_word_char(c)).unwrap_or(true) { return None; }
+    Some(format!("{}_{}", previous(&t[..start])?, last))
+}
+
 /// The word that the next one follows: the last of `before` if nothing but
 /// spaces stands after it, or the start of a sentence. None after a comma, a
 /// number or anything else.
@@ -92,6 +120,16 @@ mod tests {
         assert_eq!((on.total, on.words["my"]), (50, 20));
         assert!(p.after("zebra").is_none() && p.after("# note").is_none());
         assert!(on.gain("my", 0.01) > 2.0 && on.gain("way", 0.2) < 0.0 && on.gain("rare", 0.001).abs() < 0.01);
+    }
+
+    #[test]
+    fn two_words() {
+        for (b, w) in [("on my ", Some("on_my")), ("This ", Some("^_this")), ("so. This ", Some("^_this")), ("", None), ("so. ", None), ("oh, this ", None), ("at (the ", None), ("in 3 days ", None)] {
+            assert_eq!(previous_two(b).as_deref(), w, "{:?}", b);
+        }
+        let p = Pairs::parse("the 1000 same 50 way 40 end 30\n".into()).after("the").unwrap();
+        let t = Pairs::parse("in_the 200 end 60 morning 40\n".into()).after("in_the").unwrap();
+        assert_eq!(p.with_two(&t).order[..2], ["end", "morning"]);
     }
 
     #[test]
