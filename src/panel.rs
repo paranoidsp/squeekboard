@@ -72,6 +72,16 @@ pub mod c {
 }
 
 
+thread_local! {
+    /// Where the width the compositor gives the panel is told
+    static EVENTS: std::cell::RefCell<Option<crate::main::EventLoop>> = std::cell::RefCell::new(None);
+}
+
+/// From the main thread, once
+pub fn tell_width_to(state: crate::main::EventLoop) {
+    EVENTS.with(|e| *e.borrow_mut() = Some(state));
+}
+
 /// Size in pixels that is aware of scaling
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct PixelSize {
@@ -148,11 +158,14 @@ pub struct Manager {
     // It's here because State doesn't need to become more complex
     // until this becomes properly used.
     debug: bool,
+    /// The width the compositor gave last
+    width: u32,
 }
 
 impl Manager {
     pub fn new(panel: c::PanelManager) -> Self {
         Self {
+            width: 0,
             panel,
             state: State::Hidden,
             debug: false,
@@ -165,6 +178,10 @@ impl Manager {
             eprintln!("Panel received configure {:?}", &size);
         }
 
+        if size.width != self.width {
+            self.width = size.width;
+            EVENTS.with(|e| if let Some(e) = &*e.borrow() { let _ = e.send(crate::state::Event::PanelWidth(size.width)); });
+        }
         self.state = self.state.clone().configure(size);
 
         if self.debug {

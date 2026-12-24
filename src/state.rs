@@ -80,6 +80,8 @@ pub enum Event {
     Debug(debug::Event),
     /// The owner changed the size of the keyboard or its rows
     SettingsChanged,
+    /// The compositor gave the panel this width (logical)
+    PanelWidth(u32),
     /// Event triggered because a moment in time passed.
     /// Use to animate state transitions.
     /// The value is the ideal arrival time.
@@ -210,6 +212,8 @@ pub struct Application {
     /// but not sure about being allowed on non-touch displays.
     pub preferred_output: Option<OutputId>,
     pub outputs: HashMap<OutputId, OutputState>,
+    /// What the compositor gave the panel last; says which way up the screen is
+    pub panel_width: Option<u32>,
     /// We presume that the system always has some preference,
     /// even though we receive the preference after init,
     /// and we might not receive one at all (gsettings missing).
@@ -234,6 +238,7 @@ impl Application {
             debug_mode_enabled: false,
             preferred_output: None,
             outputs: Default::default(),
+            panel_width: None,
             layout_choice: LayoutChoice {
                 name: String::from("us"),
                 source: LayoutSource::Xkb,
@@ -261,6 +266,8 @@ impl Application {
 
             // (they are read when the outcome is made)
             Event::TimeoutReached(_) | Event::SettingsChanged => self,
+
+            Event::PanelWidth(width) => Self { panel_width: Some(width), ..self },
 
             Event::Visibility(visibility) => Self {
                 visibility_override: match visibility {
@@ -525,7 +532,8 @@ impl ActorState for Application {
             panel: match self.preferred_output {
                 None => animation::Outcome::Hidden,
                 Some(output) => {
-                    let (height, arrangement) = Self::get_preferred_height_and_arrangement(self.outputs.get(&output).unwrap())
+                    let screen = self.outputs.get(&output).unwrap().turned_to_fit(self.panel_width);
+                    let (height, arrangement) = Self::get_preferred_height_and_arrangement(&screen)
                         .unwrap_or((
                             PixelSize{pixels: 0, scale_factor: 1},
                             ArrangementKind::Base,
@@ -536,7 +544,7 @@ impl ActorState for Application {
                         InputMethod::InactiveSince(_) => ContentPurpose::Normal,
                     };
                     let number_row = has_number_row(arrangement, purpose) && number_row_wanted();
-                    let height = if number_row { with_number_row(height, self.outputs.get(&output)) } else { height };
+                    let height = if number_row { with_number_row(height, Some(&screen)) } else { height };
         
                     // TODO: Instead of setting size to 0 when the output is invalid,
                     // simply go invisible.

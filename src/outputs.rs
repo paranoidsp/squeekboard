@@ -406,6 +406,31 @@ impl OutputState {
         }
     }
 
+    /// Hyprland tells of a turned screen with a bare "done", no new geometry:
+    /// the transform known here can be the wrong one, for as long as the
+    /// keyboard runs. The width a panel across the whole screen was given
+    /// can't be: where it fits only the other way up, turn the screen here.
+    pub fn turned_to_fit(&self, panel_width: Option<u32>) -> OutputState {
+        let (size, width, mut geometry) = match (self.get_pixel_size(), panel_width, self.geometry) {
+            (Some(size), Some(width), Some(geometry)) if width > 0 => (size, width as f64, geometry),
+            _ => return *self,
+        };
+        let (short, long) = (size.width.min(size.height) as f64, size.width.max(size.height) as f64);
+        // (as good as square: the width says nothing)
+        if long < short * 1.25 { return *self; }
+        // the real scale may be a fraction; the whole number told here is the next one up
+        let scale = if self.scale > 1 { self.scale as f64 - 0.5 } else { 1.0 };
+        let across_long_side = width * scale > (short * long).sqrt();
+        if across_long_side != (size.width > size.height) {
+            use self::c::Transform::*;
+            geometry.transform = match geometry.transform {
+                Normal | Rotated180 | Flipped | FlippedRotated180 => Rotated90,
+                _ => Normal,
+            };
+        }
+        OutputState { geometry: Some(geometry), ..*self }
+    }
+
     /// Return physical dimensions adjusted for current transform
     pub fn get_physical_size(&self) -> Option<Size<Option<Millimeter>>> {
         match self {
@@ -497,4 +522,42 @@ pub enum ChangeType {
 pub struct Event {
     pub output: OutputId,
     pub change: ChangeType,
+}
+
+#[cfg(test)]
+mod turned {
+    use super::*;
+    use super::c::Transform;
+
+    fn screen(transform: Transform, scale: i32) -> OutputState {
+        OutputState {
+            current_mode: Some(Mode { width: 1080, height: 2400 }),
+            geometry: Some(Geometry { transform, phys_size: Size { width: Some(Millimeter(68)), height: Some(Millimeter(145)) } }),
+            scale,
+        }
+    }
+    fn upright(s: OutputState, width: Option<u32>) -> bool {
+        let s = s.turned_to_fit(width);
+        let (px, mm) = (s.get_pixel_size().unwrap(), s.get_physical_size().unwrap());
+        assert_eq!(px.width < px.height, mm.width.unwrap() < mm.height.unwrap());
+        px.width < px.height
+    }
+
+    #[test]
+    fn the_width_given_decides() {
+        for t in [Transform::Normal, Transform::Rotated90, Transform::Rotated180, Transform::Rotated270] {
+            // scale 2.4, 2.25, 3, 2, 1: the screen across its short and its long side
+            for (scale, short, long) in [(3, 450, 1000), (3, 480, 1067), (3, 360, 800), (2, 540, 1200), (2, 1000, 2222), (1, 1080, 2400)] {
+                assert!(upright(screen(t, scale), Some(short)), "{:?} {} {}", t, scale, short);
+                assert!(!upright(screen(t, scale), Some(long)), "{:?} {} {}", t, scale, long);
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_width_what_the_compositor_told() {
+        assert!(upright(screen(Transform::Normal, 3), None));
+        assert!(!upright(screen(Transform::Rotated90, 3), None));
+        assert!(!upright(screen(Transform::Rotated90, 3), Some(0)));
+    }
 }
