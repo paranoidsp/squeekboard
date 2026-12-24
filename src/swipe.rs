@@ -153,6 +153,13 @@ impl Swiper {
 
     pub fn len(&self) -> usize { self.words.len() }
 
+    /// place, shape and pass of a word, squared (in key widths): for tuning
+    pub fn measures(&self, keys: &Keys, path: &[Point], c: &[Point]) -> [f32; 3] {
+        let p: Vec<Point> = path.iter().map(|q| (q.0 / keys.unit, q.1 / keys.unit)).collect();
+        let place = resample(&p); let ideal = resample(c);
+        [mean_dist(&place, &ideal).powi(2), mean_dist(&shape(&place), &shape(&ideal)).powi(2), passes(&place, c)]
+    }
+
     /// The best words for a path (layout units), best first, with scores.
     /// `after`: what tends to follow the word before
     pub fn decode(&self, keys: &Keys, path: &[Point], after: Option<&After>, limit: usize) -> Vec<(&str, f32)> {
