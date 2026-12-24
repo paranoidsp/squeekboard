@@ -411,6 +411,8 @@ impl Default for Weights {
 const OWN_SHARE: f32 = 0.3;
 
 const SURE_OF_TWO: f32 = 0.9;
+/// Common enough (one word in a million) to mend a clear slip whatever else speaks for the word as typed
+const CLEAR: f32 = -14.0;
 
 // (a word that never came after this one says little: the list of pairs is short)
 const GAIN_MIN: f32 = -1.0;
@@ -887,11 +889,16 @@ impl Engine {
         // a capital the owner typed inside a sentence is a name
         if ctx.own_capital { return None; }
         let found = self.fitting(word, ctx);
-        let (c, _, best) = found.first()?;
-        let all: f32 = found.iter().map(|f| (f.2 - best).exp()).sum::<f32>() + (self.meant(word, &lower, ctx) - best).exp();
+        let (c, slip, best) = found.first()?;
+        let words: f32 = found.iter().map(|f| (f.2 - best).exp()).sum();
+        let all = words + (self.meant(word, &lower, ctx) - best).exp();
+        let n = word.chars().count();
+        // one slip in a word of some length, and only one common word it can be
+        let clear = n >= 5 && *slip <= MIDDLE && 1.0 / words >= 0.9 && self.stands(&lower, ctx) == 0
+            && self.lex.get(c).map(|e| (e.freq as f32 / self.lex.sum).ln() > CLEAR).unwrap_or(false);
         // (two letters can be too many words)
-        let sure = if word.chars().count() == 2 { self.weights.sure.max(SURE_OF_TWO) } else { self.weights.sure };
-        if 1.0 / all < sure { return None; }
+        let sure = if n == 2 { self.weights.sure.max(SURE_OF_TWO) } else { self.weights.sure };
+        if !clear && 1.0 / all < sure { return None; }
         // (two words bring their own case: "I will")
         Some(if c.contains(' ') { c.clone() } else { apply_case(word, c) })
     }
@@ -1094,6 +1101,7 @@ pub mod tests {
         for (typed, want) in [("qinter", "winter"), ("lettwr", "letter"), ("gardeb", "garden"), ("harden", "garden")] {
             let taps = vec![Some((0.0, 0.0)); typed.len()];
             assert_eq!(e.correction(typed, &Context { taps: &taps, ..Context::bare(typed) }).as_deref(), Some(want));
+            assert_eq!(e.correction(typed, &Context { taps: &taps, prev: Some(START.into()), ..Context::bare(typed) }).as_deref(), Some(want));
         }
         e.personal.add("harden");
         assert_eq!(e.correction("harden", &Context::bare("harden")), None);
