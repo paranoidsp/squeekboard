@@ -1495,8 +1495,15 @@ impl Submission {
         ac.tracker.set_caps(first, after);
         ac.sync(im, Some(time));
         ac.tracker.on_key_time(time.0, im.text_before_cursor().is_some());
-        if let Some(edit) = ac.tracker.swipe(&words, shifted) {
-            self.apply_edit(edit, false, String::new(), time);
+        ac.engine.fix_i = ac.i_wanted(im);
+        let (prose, want_ac) = (ac.prose_field(im), ac.wanted(im).0);
+        ac.engine.fix_contractions = ac.setting("contractions");
+        let before = im.text_before_cursor();
+        if let Some(edit) = ac.tracker.swipe(&words, shifted, if prose { Some((&ac.engine, want_ac)) } else { None }, before.as_deref()) {
+            // (with an "I" to put right before it: the swiped word goes out
+            // first, as the Space of a correction does)
+            let typed = if edit.deleted.is_empty() { String::new() } else { ac.tracker.swiped_text().unwrap_or_default() };
+            self.apply_edit(edit, false, typed, time);
         }
         self.autocorrect_update_strip();
     }

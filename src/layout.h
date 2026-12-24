@@ -45,6 +45,10 @@ void squeek_layout_release(struct squeek_layout *layout,
                            struct squeek_state_manager *state,
                            EekGtkKeyboard *ui_keyboard);
 void squeek_layout_drop_swipe(struct squeek_layout *layout);
+/// Is a finger drawing a word?
+gboolean squeek_layout_is_swiping(struct squeek_layout *layout);
+/// The theme's accent colour: red, green, blue, 0 to 1
+void squeek_trail_colour(double rgb[3]);
 void squeek_layout_release_all_only(struct squeek_layout *layout,
                                     struct submission *submission,
                                     uint32_t timestamp);

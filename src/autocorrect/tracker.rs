@@ -518,7 +518,9 @@ impl Tracker {
     /// A swiped word: `words` best first. It gets a space before it when it
     /// follows a word or a stop, and a capital at a sentence start or with
     /// shift. Backspace right after takes the whole word away.
-    pub fn swipe(&mut self, words: &[String], shifted: bool) -> Option<Edit> {
+    /// `engine`: a tapped "i" or "im" before it becomes "I" or "I'm", as with
+    /// the Space that the swipe stands for. With it: is autocorrect on?
+    pub fn swipe(&mut self, words: &[String], shifted: bool, engine: Option<(&Engine, bool)>, surrounding_before: Option<&str>) -> Option<Edit> {
         let best = words.first()?;
         let space = self.token.chars().last().map(|c| c.is_alphanumeric() || ".,!?;:)'\"%".contains(c)).unwrap_or(false);
         let starts = self.at_start == Some(true)
@@ -526,6 +528,7 @@ impl Tracker {
         let case = |w: &String| if starts || shifted { first_upper(w) } else { w.clone() };
         let word = case(best);
         let inserted = format!("{}{}", if space { " " } else { "" }, word);
+        let before = engine.filter(|_| space).and_then(|(e, autocorrect)| self.first_person_before_swipe(e, autocorrect, surrounding_before));
         if space { self.token.clear(); }
         self.token.push_str(&word);
         self.word = word;
@@ -535,9 +538,27 @@ impl Tracker {
         self.run = Some(String::new());
         self.auto_space = None;
         self.taps.clear();
-        self.sent.replace("", &inserted);
+        let edit = match before {
+            Some((old, new)) => Edit { delete_bytes: old.len() as u32, insert: format!("{}{}", new, inserted), deleted: old },
+            None => Edit { delete_bytes: 0, insert: inserted.clone(), deleted: String::new() },
+        };
+        self.sent.replace(&edit.deleted, &edit.insert);
         self.swiped = Some(Swiped { inserted: inserted.clone(), others: words[1..].iter().take(2).map(case).collect() });
-        Some(Edit { delete_bytes: 0, insert: inserted, deleted: String::new() })
+        Some(edit)
+    }
+
+    /// A tapped "i", "im", "ill" (with its stop, if it has one) that a swipe
+    /// leaves behind, and what it should read
+    fn first_person_before_swipe(&self, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Option<(String, String)> {
+        if self.swiped.is_some() { return None; }
+        let word = self.token.trim_end_matches(['.', ',', '!', '?']);
+        if word.is_empty() || !word.chars().all(is_word_char) || self.is_declined(word) { return None; }
+        let before = self.before(surrounding_before);
+        let ctx = Context { before, prev: self.previous(), ..Context::bare(word) };
+        let new = engine.first_person(word, &ctx).or_else(|| if autocorrect { engine.correction(word, &ctx) } else { None })?;
+        if new != "I" && !new.starts_with("I'") { return None; }
+        let stop = &self.token[word.len()..];
+        Some((self.token.clone(), format!("{}{}", new, stop)))
     }
 
     pub fn reset(&mut self) {
@@ -592,6 +613,9 @@ impl Tracker {
         if self.sent.open && !before.contains(is_word_char) { return None; }
         super::pairs::previous(before)
     }
+
+    /// What the last swipe put in, with its space
+    pub fn swiped_text(&self) -> Option<String> { self.swiped.as_ref().map(|s| s.inserted.clone()) }
 
     /// The word a swiped one comes after: it starts a new word
     pub fn previous_for_swipe(&self) -> Option<String> {
@@ -1660,8 +1684,8 @@ mod tests {
         let mut t = Tracker::new();
         t.set_caps(true, true);
         t.adopt("");
-        assert_eq!(t.swipe(&w(&["hello", "help"]), false).unwrap().insert, "Hello", "the first word");
-        assert_eq!(t.swipe(&w(&["you", "yo", "tou"]), false).unwrap().insert, " you");
+        assert_eq!(t.swipe(&w(&["hello", "help"]), false, None, None).unwrap().insert, "Hello", "the first word");
+        assert_eq!(t.swipe(&w(&["you", "yo", "tou"]), false, None, None).unwrap().insert, " you");
         assert_eq!(t.strip(&e, true, None), [Some(Pick::Word("yo".into())), Some(Pick::Word("you".into())), Some(Pick::Word("tou".into()))]);
         let ed = t.pick(&Pick::Word("yo".into()), &mut e).unwrap();
         assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), ("you", "yo"));
@@ -1672,24 +1696,45 @@ mod tests {
         assert!(!e.personal.contains("yo"), "nothing is learned");
         // punctuation, then a sentence
         t.adopt("we ");
-        assert_eq!(t.swipe(&w(&["help"]), false).unwrap().insert, "help");
+        assert_eq!(t.swipe(&w(&["help"]), false, None, None).unwrap().insert, "help");
         assert!(t.on_text(".", &e, true, None).is_none());
-        assert_eq!(t.swipe(&w(&["the"]), false).unwrap().insert, " The");
+        assert_eq!(t.swipe(&w(&["the"]), false, None, None).unwrap().insert, " The");
         // the field turned private: a letter is only that letter
         let mut p = Tracker::new();
         p.adopt("ok ");
-        p.swipe(&w(&["hello"]), false).unwrap();
+        p.swipe(&w(&["hello"]), false, None, None).unwrap();
         p.private_key();
         assert!(p.on_text("s", &e, false, None).is_none());
         // a tapped letter starts a new word, a space is a space
         assert_eq!(t.on_text("s", &e, true, None).unwrap().insert, " s");
         assert_eq!(t.word(), "s");
-        assert_eq!(t.swipe(&w(&["the"]), true).unwrap().insert, " The", "shift");
+        assert_eq!(t.swipe(&w(&["the"]), true, None, None).unwrap().insert, " The", "shift");
         assert!(t.on_text(" ", &e, true, None).is_none());
-        assert_eq!(t.swipe(&w(&["you"]), false).unwrap().insert, "you");
+        assert_eq!(t.swipe(&w(&["you"]), false, None, None).unwrap().insert, "you");
         t.adopt("(");
-        assert_eq!(t.swipe(&w(&["you"]), false).unwrap().insert, "you");
-        assert!(t.swipe(&[], false).is_none());
+        assert_eq!(t.swipe(&w(&["you"]), false, None, None).unwrap().insert, "you");
+        assert!(t.swipe(&[], false, None, None).is_none());
+    }
+
+    #[test]
+    fn a_tapped_i_before_a_swiped_word() {
+        let mut e = engine();
+        let w = |s: &str| vec![s.to_string()];
+        for (typed, deleted, insert) in [("ok i", "i", "I think"), ("ok im", "im", "I'm think"), ("ok do i.", "i.", "I. Think"),
+            ("ok i, i", "i", "I think"), ("ok so", "", " think"), ("ok api", "", " think"), ("ok ~/i", "", " think")] {
+            let mut t = Tracker::new();
+            t.set_caps(true, true);
+            t.adopt("");
+            for c in typed.chars() { let _ = t.on_text(&c.to_string(), &e, true, None); }
+            let ed = t.swipe(&w("think"), false, Some((&e, true)), None).unwrap();
+            assert_eq!((ed.deleted.as_str(), ed.insert.trim_start_matches(if deleted.is_empty() { "" } else { " " })), (deleted, insert), "{}", typed);
+            // BackSpace takes the swiped word only
+            assert_eq!(t.on_erase(&mut e).unwrap().deleted.to_lowercase(), " think", "{}", typed);
+        }
+        e.fix_i = false;
+        let mut t = Tracker::new();
+        t.adopt("ok i");
+        assert_eq!(t.swipe(&w("think"), false, Some((&e, true)), None).unwrap().insert, " think", "switched off");
     }
 
     #[test]

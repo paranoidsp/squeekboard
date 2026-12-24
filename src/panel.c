@@ -71,6 +71,66 @@ static const char SUGGESTIONS_CSS[] =
     "#squeek-suggestions button.bold { font-weight: bold; }"
     "#squeek-suggestions separator { background: alpha(@theme_fg_color, 0.15); margin: 8px 0; min-width: 1px; }";
 
+/* GTK's buttons follow only the first finger on the screen: GDK marks that one
+ * as moving the pointer. GDK never hears of a finger that was lifted after
+ * another one had touched some other window (Hyprland sends every lift to the
+ * window touched last). From then on no finger is the first one, and the
+ * buttons stay dead until the process restarts, while the keys, which take any
+ * finger, go on working (seen on the 7T, 2026-12-24). A second thumb that is
+ * still on a key does the same for a moment. So the buttons here take their
+ * touches themselves, and GTK's own handling only sees a mouse. */
+static struct { GtkWidget *button; GdkEventSequence *finger; } touched;
+/// A thumb rolls a little on its way up
+#define TOUCH_SLACK 12.0
+
+static gboolean
+on_button_touch (GtkWidget *button, GdkEventTouch *event, gpointer data)
+{
+    // (what to do when the finger comes down and leaves, for the bar only)
+    void (*begins)(GtkButton*, gpointer) = g_object_get_data (G_OBJECT(button), "touch-begins");
+    void (*ends)(GtkButton*, gpointer) = g_object_get_data (G_OBJECT(button), "touch-ends");
+    if (event->type == GDK_TOUCH_BEGIN) {
+        if (touched.button) {
+            gtk_widget_unset_state_flags (touched.button, GTK_STATE_FLAG_ACTIVE);
+        }
+        touched.button = button;
+        touched.finger = event->sequence;
+        gtk_widget_set_state_flags (button, GTK_STATE_FLAG_ACTIVE, FALSE);
+        if (begins) { begins (GTK_BUTTON(button), data); }
+        return TRUE;
+    }
+    if (touched.button != button || touched.finger != event->sequence) {
+        return TRUE;
+    }
+    if (event->type == GDK_TOUCH_UPDATE) {
+        return TRUE;
+    }
+    touched.button = NULL;
+    touched.finger = NULL;
+    gtk_widget_unset_state_flags (button, GTK_STATE_FLAG_ACTIVE);
+    gboolean inside = event->x >= -TOUCH_SLACK && event->y >= -TOUCH_SLACK
+        && event->x < gtk_widget_get_allocated_width (button) + TOUCH_SLACK
+        && event->y < gtk_widget_get_allocated_height (button) + TOUCH_SLACK;
+    if (event->type == GDK_TOUCH_END && inside) {
+        g_signal_emit_by_name (button, "clicked");
+    } else if (ends) {
+        ends (GTK_BUTTON(button), data);
+    }
+    return TRUE;
+}
+
+/// The buttons go away: with them the finger on one
+static void
+forget_touch (GtkWidget *button, gpointer data)
+{
+    (void)data;
+    if (touched.button == button) {
+        gtk_widget_unset_state_flags (button, GTK_STATE_FLAG_ACTIVE);
+        touched.button = NULL;
+        touched.finger = NULL;
+    }
+}
+
 /// A held suggestion: the time still runs, or it is over and the tap is void
 #define SUGGESTION_HOLD_MS 500
 static guint suggestion_hold_timer;
@@ -173,6 +233,10 @@ make_suggestions (struct submission *submission, uint32_t height)
         g_signal_connect (b, "released", G_CALLBACK(on_suggestion_let_go), NULL);
         g_signal_connect (b, "leave", G_CALLBACK(on_suggestion_let_go), NULL);
         g_signal_connect (b, "clicked", G_CALLBACK(on_suggestion_clicked), GUINT_TO_POINTER(i));
+        g_object_set_data (G_OBJECT(b), "touch-begins", on_suggestion_pressed);
+        g_object_set_data (G_OBJECT(b), "touch-ends", on_suggestion_let_go);
+        g_signal_connect (b, "touch-event", G_CALLBACK(on_button_touch), GUINT_TO_POINTER(i));
+        g_signal_connect (b, "unmap", G_CALLBACK(forget_touch), NULL);
         gtk_box_pack_start (GTK_BOX(box), b, TRUE, TRUE, 0);
         gtk_box_set_homogeneous (GTK_BOX(box), FALSE);
         suggestion_buttons[i] = b;
@@ -306,6 +370,8 @@ make_menu (void)
         GtkWidget *b = gtk_button_new_with_label (MENU[i].label);
         gtk_widget_set_can_focus (b, FALSE);
         g_signal_connect (b, "clicked", G_CALLBACK(on_menu_clicked), GUINT_TO_POINTER(i));
+        g_signal_connect (b, "touch-event", G_CALLBACK(on_button_touch), NULL);
+        g_signal_connect (b, "unmap", G_CALLBACK(forget_touch), NULL);
         gtk_box_pack_start (GTK_BOX(rows[MENU[i].row]), b, TRUE, TRUE, 0);
         menu_buttons[i] = b;
     }
