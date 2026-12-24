@@ -307,43 +307,32 @@ fn threshold(len: usize) -> f32 {
     }
 }
 
-/// What Space may change on its own. A wrong change costs more than a typo
-/// left alone, so a short word needs a slip of the finger
-/// that is cheap to explain, and a very common word on the other side.
-/// Returns the least frequency bonus the replacement needs.
-/// `seen`: we know where on the keys the finger landed. A slip is then told
-/// from a word that was meant, and can be mended in rarer and shorter words.
-fn sure_enough(len: usize, d: f32, seen: bool) -> Option<f32> {
-    if seen && d <= 0.45 {
-        return match len { 0..=1 => None, 2 => Some(0.86), 3 => Some(0.66 + 0.3 * d), 4 => Some(0.52 + 0.3 * d), 5 => Some(0.40 + 0.3 * d), 6 => Some(0.25 + 0.3 * d), _ => Some(0.0) };
-    }
-    let (max, bonus) = match len {
-        0..=2 => return None,
-        3 => (0.5, 0.80),
-        4 => (0.5, 0.68),
-        5 => (0.6, 0.60),
-        // one slip in a long word leaves one word it can be
-        6 if d <= 0.5 => (0.5, 0.40),
-        7.. if d <= 0.6 => (0.6, 0.20),
-        6..=7 => (1.0, 0.55),
-        _ => (1.5, 0.45),
-    };
-    if d > max { return None; }
-    // the dearer the change, the more common the word must be
-    Some(bonus + 0.1 * (d / max))
-}
-
-/// How much the word before counts, for each unit of After::gain
+/// How sure we are of a correction: each word it could be is as likely as the
+/// slip that leads to it times how common the word is after the one before; they
+/// stand against each other and against a word we don't know that was meant.
+/// Natural logarithms. Tuned with tools/kbd-bench/accuracy in mobile-os.
 #[derive(Clone, Copy, Debug)]
-pub struct ContextWeights {
-    /// ... for which candidate is best
-    pub rank: f32,
-    /// ... for being sure enough of it
+pub struct Weights {
+    /// One whole edit
+    pub edit: f32,
+    /// How common the word is
+    pub common: f32,
+    /// What the word before says (After::gain)
+    pub before: f32,
+    /// A word we don't know, as it was typed ...
+    pub unknown: f32,
+    /// ... for each of its letters
+    pub letter: f32,
+    /// ... if others have used it (data/words/seen.txt)
+    pub seen: f32,
+    /// ... for each time it stands in the text already
+    pub again: f32,
+    /// Space changes the word if the best one has this share
     pub sure: f32,
 }
 
-impl Default for ContextWeights {
-    fn default() -> ContextWeights { ContextWeights { rank: 0.12, sure: 0.02 } }
+impl Default for Weights {
+    fn default() -> Weights { Weights { edit: 6.0, common: 0.45, before: 0.7, unknown: -9.8, letter: -0.5, seen: 3.0, again: 1.5, sure: 0.77 } }
 }
 
 /// One of the owner's own words, next to all others that begin the same
@@ -362,9 +351,6 @@ const COMMON: usize = 15000;
 const SPLIT_SURE: f32 = -16.0;
 /// This far below the centre of its key a tap may have been for the space bar
 const LOW: f32 = 0.2;
-
-/// The runner-up must be this much worse
-const MARGIN: f32 = 0.08;
 
 const FREQ_WEIGHT: f32 = 0.8;
 
@@ -563,7 +549,7 @@ pub struct Engine {
     after_cache: RefCell<Option<(String, Option<Rc<After>>)>>,
     /// How often words begin with each letter
     first_letters: std::cell::OnceCell<aim::Next>,
-    pub weights: ContextWeights,
+    pub weights: Weights,
     /// The last word looked up with its taps
     last_search: RefCell<Option<(String, Vec<Option<Tap>>, Vec<(String, f32, f32)>)>>,
 }
@@ -591,7 +577,7 @@ impl Engine {
         lex.add_british();
         Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
-                 pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: ContextWeights::default() }
+                 pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
     }
 
     /// The word is fine as typed
@@ -609,7 +595,7 @@ impl Engine {
     }
 
     /// Seen in texts, but in no dictionary
-    fn only_seen(&self, lower: &str) -> bool {
+    pub fn only_seen(&self, lower: &str) -> bool {
         self.never.contains(lower) && !self.personal.contains(lower) && !CHAT_WORDS.contains(&lower) && self.lex.get(lower).is_none() && !self.spelled(lower) && !self.spelled(&capitalize(lower))
     }
 
@@ -628,15 +614,15 @@ impl Engine {
         // the token must be just the word, optionally after opening punctuation
         let prefix = &ctx.token[..ctx.token.len() - word.len()];
         if !prefix.chars().all(|c| "\"'([{¡¿".contains(c)) { return false; }
-        // typed twice: the same word is already earlier in the text
+        // it stands in the text twice already: it is meant
         // (says nothing about "i" or "dont")
         let lw = word.to_lowercase();
-        if let Some(before) = ctx.before.filter(|_| !contractions::is_ours(&lw)) {
-            if before.split(|c: char| !is_word_char(c)).any(|w| w.to_lowercase() == lw) {
-                return false;
-            }
-        }
-        true
+        contractions::is_ours(&lw) || self.stands(&lw, ctx) < 2
+    }
+
+    /// How often the word stands in the text already, up to 2
+    fn stands(&self, lower: &str, ctx: &Context) -> usize {
+        ctx.before.map(|b| b.split(|c: char| !is_word_char(c)).filter(|w| w.to_lowercase() == lower).take(2).count()).unwrap_or(0)
     }
 
     /// Candidates (display form, distance, score), best first
@@ -680,7 +666,7 @@ impl Engine {
         // (No hunspell suggestions: they took 100-170 ms a key on a laptop for
         // every unknown prefix, 2026-12-22, and Space never applies them.)
         out.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
-        out.truncate(16);
+        out.truncate(24);
         if !taps.is_empty() {
             *self.last_search.borrow_mut() = Some((lower, taps.to_vec(), out.clone()));
             return out;
@@ -700,11 +686,20 @@ impl Engine {
         a
     }
 
+    /// More likely a slip than a word of the owner's
+    fn like_a_slip(&self, word: &str, ctx: &Context) -> bool {
+        if self.correction(word, ctx).is_some() { return true; }
+        let found = self.fitting(word, ctx);
+        let meant = self.meant(word, &word.to_lowercase(), &Context::bare(word));
+        found.iter().map(|f| (f.2 - meant).exp()).sum::<f32>() > 1.0
+    }
+
     /// The owner wrote `word` after `prev`, and has gone on since
     pub fn learn(&mut self, prev: Option<&str>, word: &str) {
         let known = self.is_known(word);
-        // a typo we would have mended, had the app answered in time
-        if !known && self.correction(word, &Context { prev: prev.map(String::from), ..Context::bare(word) }).is_some() { return; }
+        // a typo we would have mended, had the app answered in time, or nearly:
+        // three times the same slip would make it a word for good
+        if !known && self.like_a_slip(word, &Context { prev: prev.map(String::from), ..Context::bare(word) }) { return; }
         let prev_known = prev.map(|p| p == START || self.is_known(p) || self.is_known(&capitalize(p))).unwrap_or(false);
         if self.habits.note(prev, word, known, prev_known) { self.personal.add(word); }
         *self.after_cache.borrow_mut() = None;
@@ -751,15 +746,29 @@ impl Engine {
         }
     }
 
-    /// Candidates in the order the word before gives them
-    fn fitting(&self, word: &str, ctx: &Context) -> Vec<(String, f32, f32, f32)> {
+    /// What the word may have been meant to be: the word, its distance, how
+    /// common it is (natural log of its share), what the word before says
+    pub fn evidence(&self, word: &str, ctx: &Context) -> Vec<(String, f32, f32, f32)> {
         let after = self.after(ctx);
-        let mut c: Vec<_> = self.candidates_at(word, ctx.taps).into_iter().map(|(w, d, s)| {
-            let g = self.gain(after.as_deref(), &w);
-            (w, d, s - self.weights.rank * g, g)
-        }).collect();
-        c.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+        self.candidates_at(word, ctx.taps).into_iter().map(|(c, d, _)| {
+            let share = self.lex.get(&c.to_lowercase()).map(|e| e.freq as f32).unwrap_or(1.0) / self.lex.sum;
+            let g = self.gain(after.as_deref(), &c);
+            (c, d, share.ln(), g)
+        }).collect()
+    }
+
+    /// ... in order, the likeliest first: the word, its distance, how likely (natural log)
+    fn fitting(&self, word: &str, ctx: &Context) -> Vec<(String, f32, f32)> {
+        let w = &self.weights;
+        let mut c: Vec<_> = self.evidence(word, ctx).into_iter().map(|(c, d, share, gain)| (c, d, w.common * share + w.before * gain - w.edit * d)).collect();
+        c.sort_by(|a, b| b.2.total_cmp(&a.2));
         c
+    }
+
+    /// How likely it is that `word`, which we don't know, was meant (natural log)
+    fn meant(&self, word: &str, lower: &str, ctx: &Context) -> f32 {
+        let w = &self.weights;
+        w.unknown + w.letter * word.chars().count() as f32 + if self.only_seen(lower) { w.seen } else { 0.0 } + w.again * self.stands(lower, ctx) as f32
     }
 
     /// "i" -> "I", "i'm" -> "I'm". Also used with autocorrect off.
@@ -798,21 +807,19 @@ impl Engine {
         // (people write "alot" and "inthe" so often that they are in the list of
         // words seen: right they are not)
         if self.only_seen(&lower) { if let Some(s) = self.split(word, ctx, true) { return Some(s); } }
-        if self.is_known(word) { return None; }
+        if self.is_known(word) && !self.only_seen(&lower) { return None; }
         // a name or place in the word list ("december"), however it is typed
         if self.lex.get(&lower).is_some() { return None; }
         // a capital the owner typed inside a sentence is a name
         if ctx.own_capital { return None; }
-        let n = word.chars().count();
         let found = self.fitting(word, ctx);
         // (a mere slip on a neighbouring key is likelier than a lost space)
-        if found.first().map(|f| f.1 > SLIP).unwrap_or(true) {
+        if found.first().map(|f| f.1 > SLIP).unwrap_or(true) && !self.only_seen(&lower) {
             if let Some(s) = self.split(word, ctx, false) { return Some(s); }
         }
-        let (c, d, score, gain) = found.first()?;
-        let bonus = self.lex.get(&c.to_lowercase()).map(|e| self.lex.freq_bonus(e.freq)).unwrap_or(0.0) + self.weights.sure * gain;
-        if bonus < sure_enough(n, *d, ctx.taps.iter().any(Option::is_some))? { return None; }
-        if found.get(1).map(|s| s.2 - score < MARGIN).unwrap_or(false) { return None; }
+        let (c, _, best) = found.first()?;
+        let all: f32 = found.iter().map(|f| (f.2 - best).exp()).sum::<f32>() + (self.meant(word, &lower, ctx) - best).exp();
+        if 1.0 / all < self.weights.sure { return None; }
         Some(apply_case(word, c))
     }
 
@@ -971,6 +978,22 @@ pub mod tests {
         }
         // a real typo next to them is still corrected
         assert_eq!(e.correction("okau", &Context::bare("okau")), Some("okay".to_string()));
+    }
+
+    #[test]
+    fn how_sure_we_have_to_be() {
+        let mut e = Engine::new(Lexicon::parse("the 90000\nright 9000\nand 50000\nany 9000\nfog 9000\ndog 9000\ntile 20\n"), None, Personal::load(None));
+        let fix = |e: &Engine, w: &str| e.correction(w, &Context::bare(w));
+        assert_eq!(fix(&e, "rigt").as_deref(), Some("right"), "a letter missing");
+        assert_eq!(fix(&e, "rog"), None, "fog or dog?");
+        assert_eq!(fix(&e, "tikf"), None, "nothing common is near");
+        // three times the same slip is still a slip, a name is learned
+        for _ in 0..5 { e.learn(None, "rihgt"); e.learn(None, "zubin"); }
+        assert!(!e.personal.contains("rihgt") && e.personal.contains("zubin"));
+        // it stands there once: maybe we missed it. Twice: it is meant
+        let after = |before: &str| e.correction("rigt", &Context { before: Some(before), ..Context::bare("rigt") });
+        assert_eq!(after("a rigt ").as_deref(), Some("right"));
+        assert_eq!(after("a rigt is no rigt but a "), None);
     }
 
     #[test]
