@@ -330,6 +330,8 @@ pub const CHAT_WORDS: &[&str] = &[
 const SEEN: &str = include_str!("../../data/words/seen.txt");
 const EXTRA: &str = include_str!("../../data/words/extra.txt");
 const PEOPLE: &str = include_str!("../../data/words/people.txt");
+/// Programs, commands, apps and sites
+const PROGRAMS: &str = include_str!("../../data/words/programs.txt");
 
 /// Nothing is ever changed into one of these; typed, they stay
 fn rude(word: &str) -> bool {
@@ -418,6 +420,8 @@ impl Default for Weights {
 /// One of the owner's own words, next to all others that begin the same
 const OWN_SHARE: f32 = 0.3;
 
+/// The strip offers another word next to one we know if it is at most this much less likely
+const OFFER: f32 = 1.0;
 const SURE_OF_TWO: f32 = 0.9;
 /// Common enough (one word in a million) to mend a clear slip whatever else speaks for the word as typed
 const CLEAR: f32 = -14.0;
@@ -601,6 +605,9 @@ impl Personal {
     }
 }
 
+/// A word close to what was typed, as it is written
+struct Near { word: String, slip: f32, rank: f32, name: bool }
+
 /// One word (or two) that may have been meant
 #[derive(Clone, Debug)]
 pub struct Evidence {
@@ -629,7 +636,7 @@ pub struct Engine {
     seen: HashSet<&'static str>,
     /// Common misspellings, always corrected
     misspelt: HashMap<&'static str, &'static str>,
-    cand_cache: RefCell<HashMap<String, Vec<(String, f32, f32)>>>,
+    cand_cache: RefCell<HashMap<String, Rc<Vec<Near>>>>,
     /// Which words follow which
     pub pairs: Pairs,
     /// ... in what the owner writes
@@ -641,7 +648,7 @@ pub struct Engine {
     first_letters: std::cell::OnceCell<aim::Next>,
     pub weights: Weights,
     /// The last word looked up with its taps
-    last_search: RefCell<Option<(String, Vec<Option<Tap>>, Vec<(String, f32, f32)>)>>,
+    last_search: RefCell<Option<(String, Vec<Option<Tap>>, Rc<Vec<Near>>)>>,
 }
 
 /// Where a word sits: the whole token around it and the text before the token
@@ -665,7 +672,7 @@ impl<'a> Context<'a> {
 impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
-        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).chain(words_in(PEOPLE)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).chain(words_in(PEOPLE)).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
+        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
                  pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
     }
@@ -716,9 +723,15 @@ impl Engine {
     }
 
     /// Candidates (display form, distance, score), best first
+    #[cfg(test)]
     fn candidates(&self, word: &str) -> Vec<(String, f32, f32)> { self.candidates_at(word, &[]) }
 
     fn candidates_at(&self, word: &str, taps: &[Option<Tap>]) -> Vec<(String, f32, f32)> {
+        self.near(word, taps).iter().filter(|n| !n.name).map(|n| (n.word.clone(), n.slip, n.rank)).collect()
+    }
+
+    /// The words close to `word`, the likeliest first, names among them
+    fn near(&self, word: &str, taps: &[Option<Tap>]) -> Rc<Vec<Near>> {
         let lower = word.to_lowercase();
         // from where this owner's thumbs land, not from the keys' centres
         let lean = self.thumb.lean();
@@ -739,15 +752,15 @@ impl Engine {
         let w = &self.weights;
         self.lex.near(&tchars, &costs, max, |e, d| {
             let m = e.lower.chars().count();
-            // never turn a word into a name ("karvi" -> "Kari")
-            if m + 2 < n || m > n + 2 || e.written.is_some() || *e.lower == *lower || rude(&e.lower) { return; }
+            if m + 2 < n || m > n + 2 || *e.lower == *lower || rude(&e.lower) { return; }
             near.push((e, d, w.edit * d - w.common * (e.freq as f32 / self.lex.sum).ln()));
         });
         // (No hunspell suggestions: they took 100-170 ms a key on a laptop for
         // every unknown prefix, 2026-12-22, and Space never applies them.)
         near.sort_by(|a, b| a.2.total_cmp(&b.2));
-        near.truncate(24);
-        let out: Vec<(String, f32, f32)> = near.into_iter().map(|(e, d, s)| (e.lower.to_string(), d, s)).collect();
+        let (mut words, mut names) = (0, 0);
+        near.retain(|(e, ..)| if e.written.is_some() { names += 1; names <= 4 } else { words += 1; words <= 24 });
+        let out = Rc::new(near.into_iter().map(|(e, slip, rank)| Near { word: e.display().to_string(), slip, rank, name: e.written.is_some() }).collect::<Vec<_>>());
         if !taps.is_empty() {
             *self.last_search.borrow_mut() = Some((lower, taps.to_vec(), out.clone()));
             return out;
@@ -850,6 +863,20 @@ impl Engine {
         let mut c: Vec<_> = self.evidence(word, ctx).into_iter().map(|e| { let l = self.weigh(&e); (e.word, e.slip, l) }).collect();
         c.sort_by(|a, b| b.2.total_cmp(&a.2));
         c
+    }
+
+    /// What the strip can offer instead of `word`, with how likely each is (natural
+    /// log): also names, which Space never makes of a word
+    fn offers(&self, word: &str, ctx: &Context) -> Vec<(String, f32)> {
+        let mut c: Vec<_> = self.fitting(word, ctx).into_iter().map(|(w, _, l)| (w, l)).collect();
+        let after = self.after(ctx);
+        for n in self.near(word, ctx.taps).iter().filter(|n| n.name) {
+            let share = (self.lex.get(&n.word.to_lowercase()).map(|e| e.freq).unwrap_or(1) as f32 / self.lex.sum).ln();
+            let l = self.weigh(&Evidence { word: String::new(), slip: n.slip, share, gain: self.gain(after.as_deref(), &n.word.to_lowercase()), two: false });
+            c.push((n.word.clone(), l));
+        }
+        c.sort_by(|a, b| b.1.total_cmp(&a.1));
+        c.into_iter().map(|(w, l)| (if w.contains(' ') { w } else { apply_case(word, &w) }, l)).filter(|(w, _)| !self.own.hides(w)).collect()
     }
 
     /// How likely it is that `word`, which we don't know, was meant (natural log)
@@ -1003,9 +1030,7 @@ impl Engine {
                 // the word may be unfinished: offer its best completion first
                 let mut right = self.completions(word, ctx, 2).into_iter().find(|w| *w != c);
                 if right.is_none() {
-                    right = self.candidates(word).into_iter()
-                        .map(|(w, _, _)| apply_case(word, &w))
-                        .find(|w| *w != c && !self.own.hides(w));
+                    right = self.offers(word, ctx).into_iter().map(|(w, _)| w).find(|w| *w != c);
                 }
                 [Some(Pick::Verbatim(word.to_string())), Some(Pick::Word(c)), right.map(Pick::Word)]
             }
@@ -1016,13 +1041,22 @@ impl Engine {
                 } else {
                     Pick::Verbatim(word.to_string())
                 };
-                // not sure enough to change it: offer the word we would have picked
-                let guess = if self.is_known(word) || !autocorrect { None } else {
-                    self.fitting(word, ctx).into_iter().map(|(w, ..)| apply_case(word, &w)).find(|w| !self.own.hides(w))
+                // not sure enough to change it: offer the word we would have picked. Next to a word we
+                // know only if the slip is likely enough: longer words are what the strip is for
+                let mut offers = if autocorrect { self.offers(word, ctx) } else { Vec::new() }.into_iter();
+                let lower = word.to_lowercase();
+                let own = match self.lex.get(&lower) {
+                    Some(e) => self.weights.common * (e.freq as f32 / self.lex.sum).ln() + self.weights.before * self.gain(self.after(ctx).as_deref(), &lower) - OFFER,
+                    None if self.personal.contains(&lower) => 0.0,
+                    None => f32::MIN,
                 };
-                let left = guess.or_else(|| comps.next());
+                let guess = offers.next();
+                let (guess, spare) = match guess { Some((w, l)) if l > own => (Some(w), None), g => (None, g.map(|g| g.0)) };
                 // "its": offer "it's", and the other way round
-                let right = contractions::other_form(word).filter(|w| !self.own.hides(w)).or_else(|| comps.next());
+                let other = contractions::other_form(word).filter(|w| !self.own.hides(w));
+                let mut rest = guess.into_iter().chain(other).chain(comps.by_ref()).chain(spare).chain(offers.map(|o| o.0));
+                let left = rest.next();
+                let right = rest.find(|w| Some(w) != left.as_ref());
                 [left.map(Pick::Word), Some(middle), right.map(Pick::Word)]
             }
         }
@@ -1110,7 +1144,7 @@ pub mod tests {
         lex.add_rarer(include_str!("../../data/words/more.txt"));
         let e = Engine::new(lex, None, Personal::load(None));
         let ctx = |w| Context { prev: Some("the".into()), ..Context::bare(w) };
-        for w in "bday yass thanx yeet stan welp tdy broo sumit parth aamir bua behen akka gaon sach padta sakte chakkar shillong dadar quickshell syncthing wireplumber reddy garg mishra chatterjee".split(' ') {
+        for w in "bday yass thanx yeet stan welp tdy broo sumit parth aamir bua behen akka gaon sach padta sakte chakkar shillong dadar quickshell syncthing wireplumber reddy garg mishra chatterjee kdeconnect gunicorn alacritty shellcheck kmail".split(' ') {
             assert_eq!(e.correction(w, &ctx(w)), None, "{}", w);
         }
         for w in "shti shjt fuxk fcuk bitvh asd dixk cuny shut duck ship".split(' ') {
@@ -1119,6 +1153,19 @@ pub mod tests {
         }
         for w in ["shit", "fucking", "ass"] { assert_eq!(e.correction(w, &ctx(w)), None); }
         for w in ["assist", "class", "cocktail", "title", "analysis", "scrape", "grape", "cumin"] { assert!(!rude(w), "{}", w); }
+    }
+
+    #[test]
+    fn the_strip_offers_what_may_have_been_meant() {
+        let e = Engine::new(Lexicon::parse("the 90000\nfor 40000\nfit 900\nfitting 90\nfitted 80\ndog 9000\nfog 60\nfoggy 9\nfogs 8\nEmma 900\n"), None, Personal::load(None));
+        let on = |w: &str| e.strip(w, &Context::bare(w), true).iter().flatten().filter_map(|p| match p { Pick::Word(w) | Pick::Verbatim(w) => Some(w.clone()), _ => None }).collect::<Vec<_>>();
+        // a word, but a far more common one is a key away: both
+        assert!(on("fog").contains(&"dog".to_string()) && on("fog").contains(&"fog".to_string()), "{:?}", on("fog"));
+        // common itself: longer words
+        assert_eq!(on("fit"), ["fitting", "fit", "fitted"]);
+        // a name is offered, but Space does not make it
+        assert!(on("rmma").contains(&"Emma".to_string()), "{:?}", on("rmma"));
+        assert_eq!(e.correction("rmma", &Context::bare("rmma")), None);
     }
 
     #[test]
