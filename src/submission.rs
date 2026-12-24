@@ -834,31 +834,33 @@ fn watch_erase(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     });
 }
 
-/// What a letter key gives when it is held
-pub fn symbol_when_held(letter: &str) -> Option<&'static str> {
-    Some(match letter.to_ascii_lowercase().as_str() {
-        "q" => "1", "w" => "2", "e" => "3", "r" => "4", "t" => "5", "y" => "6", "u" => "7", "i" => "8", "o" => "9", "p" => "0",
-        "a" => "@", "s" => "#", "d" => "&", "f" => "*", "g" => "-", "h" => "+", "j" => "=", "k" => "(", "l" => ")",
-        "z" => "_", "x" => "$", "c" => "\"", "v" => "'", "b" => ":", "n" => ";", "m" => "/",
-        _ => return None,
-    })
+/// What a held letter gives: the sign in its corner first, in the places of
+/// Android's keyboard, then what the finger can slide to. This table is all
+/// there is to change; every sign stands in it once.
+const HELD: &[(&str, &[&str])] = &[
+    ("q", &["1"]), ("w", &["2", "~", "`"]), ("e", &["3", "\u{e9}", "\u{e8}", "\u{ea}", "\u{eb}"]), ("r", &["4", "\u{ae}"]), ("t", &["5", "%", "\u{2122}"]),
+    ("y", &["6", "^", "\u{fd}"]), ("u", &["7", "\u{fc}", "\u{fa}", "\u{f9}", "\u{fb}"]), ("i", &["8", "\u{ed}", "\u{ec}", "\u{ee}", "\u{ef}"]),
+    ("o", &["9", "\u{f6}", "\u{f3}", "\u{f2}", "\u{f4}"]), ("p", &["0", "\u{b0}", "\u{3c0}"]),
+    // (rupee, euro, pound with the dollar; the dashes with the minus)
+    ("a", &["@", "\u{e4}", "\u{e1}", "\u{e0}", "\u{e2}"]), ("s", &["#", "\u{df}", "\u{a7}"]), ("d", &["$", "\u{20b9}", "\u{20ac}", "\u{a3}"]), ("f", &["_"]), ("g", &["&"]),
+    ("h", &["-", "\u{2013}", "\u{2014}"]), ("j", &["+", "=", "\u{b1}", "\u{2260}", "\u{2248}"]), ("k", &["(", "[", "{", "<"]), ("l", &[")", "]", "}", ">"]),
+    ("z", &["*", "\u{d7}", "\u{f7}", "|", "\\"]), ("x", &["\"", "\u{201c}", "\u{201d}"]), ("c", &["'", "\u{2018}", "\u{2019}", "\u{e7}", "\u{a9}"]), ("v", &[":"]), ("b", &[";", "\u{2022}"]),
+    ("n", &["!", "\u{a1}", "\u{f1}"]), ("m", &["?", "/", "\u{bf}", "\u{b5}"]),
+];
+
+fn held_signs(letter: &str) -> Option<&'static [&'static str]> {
+    let lower = letter.to_ascii_lowercase();
+    HELD.iter().find(|(l, _)| *l == lower).map(|(_, signs)| *signs)
 }
+
+/// What a letter key gives when it is held
+pub fn symbol_when_held(letter: &str) -> Option<&'static str> { held_signs(letter).map(|s| s[0]) }
 
 /// All a held letter can become, the sign in its corner first
 pub fn choices_when_held(letter: &str) -> Vec<String> {
-    let first = match symbol_when_held(letter) { Some(s) => s, None => return Vec::new() };
-    let more: &[&str] = match letter.to_ascii_lowercase().as_str() {
-        "q" => &["!", "\u{a1}"], "w" => &["~", "`"], "e" => &["\u{e9}", "\u{e8}", "\u{ea}", "\u{eb}"], "r" => &["\u{20b9}", "\u{ae}"], "t" => &["%", "\u{2122}"],
-        "y" => &["^", "\u{fd}"], "u" => &["\u{fc}", "\u{fa}", "\u{f9}", "\u{fb}"], "i" => &["\u{ed}", "\u{ec}", "\u{ee}", "\u{ef}"],
-        "o" => &["\u{f6}", "\u{f3}", "\u{f2}", "\u{f4}"], "p" => &["\u{b0}", "\u{3c0}"],
-        "a" => &["\u{e4}", "\u{e1}", "\u{e0}", "\u{e2}"], "s" => &["\u{df}", "\u{a7}"], "g" => &["\u{2013}", "\u{2014}"], "h" => &["\u{b1}", "\u{d7}", "\u{f7}"],
-        "j" => &["\u{2260}", "\u{2248}"], "k" => &["[", "{", "<"], "l" => &["]", "}", ">"],
-        "z" => &["|", "\\"], "x" => &["\u{20ac}", "\u{a3}", "\u{20b9}"], "c" => &["\u{e7}", "\u{a9}"], "v" => &["\u{2018}", "\u{2019}"], "b" => &["\u{2022}"], "n" => &["\u{f1}"], "m" => &["\\", "\u{b5}"],
-        _ => &[],
-    };
     let capital = letter.chars().all(|c| c.is_uppercase());
     let as_held = |m: &&str| if capital && !matches!(*m, "\u{df}" | "\u{b5}" | "\u{3c0}") { m.to_uppercase() } else { m.to_string() };
-    std::iter::once(first.to_string()).chain(more.iter().map(as_held)).collect()
+    held_signs(letter).unwrap_or(&[]).iter().map(as_held).collect()
 }
 
 /// What a held full stop offers
@@ -2262,6 +2264,25 @@ impl Submission {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+
+    #[test]
+    fn held_letters_give_androids_signs_and_each_sign_once() {
+        let corners = |row: &str| row.chars().map(|c| symbol_when_held(&c.to_string()).unwrap()).collect::<String>();
+        assert_eq!(corners("qwertyuiop"), "1234567890");
+        assert_eq!(corners("asdfghjkl"), "@#$_&-+()");
+        assert_eq!(corners("zxcvbnm"), "*\"':;!?");
+        assert_eq!(symbol_when_held("D"), Some("$"));
+        assert_eq!((symbol_when_held("."), choices_when_held("1").len()), (None, 0));
+        let mut all: Vec<&str> = HELD.iter().flat_map(|(_, signs)| signs.iter().copied()).collect();
+        // nothing the table gave before is gone
+        for c in "1234567890@#&*-+=()_$\"':;/!~`%^[{<]}>|\\éèêë®™ýüúùûíìîïöóòô°πäáàâß§–—±×÷≠≈€£₹ç©‘’•ñµ¡¿“”?".chars() {
+            assert!(all.contains(&&*c.to_string()), "{} is lost", c);
+        }
+        let n = all.len(); all.sort(); all.dedup();
+        assert_eq!(all.len(), n, "a sign stands there twice");
+        assert_eq!(choices_when_held("N"), ["!", "\u{a1}", "\u{d1}"]);
+        assert_eq!(choices_when_held("M"), ["?", "/", "\u{bf}", "\u{b5}"]);
+    }
 
     #[test]
     fn a_held_backspace_takes_words() {
