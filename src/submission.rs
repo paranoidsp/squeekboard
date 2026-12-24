@@ -434,7 +434,9 @@ const HELD_PICK_TICKS: u32 = 25;
 
 /// How many looks an edit waits for a report that shows the word it replaces
 /// before it is given up and the keys go out as typed
-const REPORT_TICKS: u32 = 60;
+const REPORT_TICKS: u32 = 40;
+/// A suggestion that was tapped waits as long as PICK_TOO_LATE
+const PICK_TICKS: u32 = 60;
 
 /// An edit that has not touched the app yet: its last report lags behind
 /// what we typed (Qt6 now and then, Chromium 159 always), so it is asked for
@@ -461,21 +463,9 @@ struct Waiting {
     since: std::time::Instant,
     expected: Option<Expected>,
     first: First,
-    /// The app was too slow for it. The word may still be put right with the
-    /// owner's next key: that one shows that the thumb is still on the keyboard.
-    overdue: bool,
-    begun: std::time::Instant,
 }
 
-/// An app that is this slow gets the keys as they were typed
-const WAIT_IN_ALL: std::time::Duration = std::time::Duration::from_millis(1000);
-/// How long after it a late correction may still come with the next key
-const OVERDUE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
-
 impl Waiting {
-    /// Nothing depends on it yet: the word and its Space stand there as typed
-    fn may_rest(&self) -> bool { !self.erase && !self.pick && self.typed.is_empty() && matches!(self.first, First::Text(_)) }
-
     /// Does the report show the word where the edit was made for it, and what
     /// went out ahead of the edit?
     fn shown_in(&self, report: &str) -> bool { self.first.shown_in(report, &self.edit.deleted, self.expected.as_ref()) }
@@ -537,12 +527,11 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
 /// lifted again, which is when a tap counts. What goes out before that stands
 /// ahead of the tap in the app's queue, even if the app hangs next.
 const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(200);
-/// The same for a suggestion that was tapped and for a BackSpace that takes a
-/// word back: those were asked for, and the thumb was just on the keyboard
+/// The same for a suggestion that was tapped: that one was asked for
 const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(600);
 
-fn too_late(waited: std::time::Duration, new_report: bool, asked_for: bool) -> bool {
-    new_report && waited > if asked_for { PICK_TOO_LATE } else { TOO_LATE }
+fn too_late(waited: std::time::Duration, new_report: bool, pick: bool) -> bool {
+    new_report && waited > if pick { PICK_TOO_LATE } else { TOO_LATE }
 }
 
 /// What a held edit still has to do, looked at every HELD_PICK_TICK_MS
@@ -1147,7 +1136,7 @@ impl Submission {
             if let Some(im) = self.imservice.as_mut() {
                 let deleted = first.after(&edit.deleted);
                 let edit = Edit { delete_bytes: deleted.len() as u32, deleted, insert: edit.insert };
-                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: false, around: None, typed: String::new(), before, serial: im.serial(), ticks: 0, field: im.activations(), since: std::time::Instant::now(), expected, first, overdue: false, begun: std::time::Instant::now() });
+                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: false, around: None, typed: String::new(), before, serial: im.serial(), ticks: 0, field: im.activations(), since: std::time::Instant::now(), expected, first });
             }
             return true;
         }
@@ -1167,7 +1156,7 @@ impl Submission {
                 let before = text_before_word(im.text_before_cursor().as_deref(), last, &edit.deleted).map(|b| b + &edit.deleted);
                 if ask { let _ = im.commit_string(&CString::default()); }
                 let _ = im.commit();
-                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations(), since, expected, first: First::Nothing, overdue: false, begun: std::time::Instant::now() });
+                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations(), since, expected, first: First::Nothing });
                 return true;
             }
         }
@@ -1243,7 +1232,7 @@ impl Submission {
             _ => false,
         };
         // (a report since then: only an app without one may be edited unseen)
-        let late = w.overdue || too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true), w.pick || w.erase);
+        let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true), w.pick);
         if !late && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
             return;
@@ -1289,7 +1278,6 @@ impl Submission {
         let here = self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations());
         let field = self.waiting.as_ref().map(|w| w.field).or(self.held_pick.as_ref().map(|h| h.field));
         if field.is_none() || field != here { return false; }
-        if !matches!(data, SubmitData::Text(_)) || !self.wake_overdue() { return false; }
         let held = match (&self.waiting, &self.pending.0) {
             (Some(w), _) => w.edit.insert.clone(),
             (None, Some(t)) => match t.to_str() { Ok(t) => t.to_string(), Err(_) => return false },
@@ -1319,45 +1307,10 @@ impl Submission {
             Some(w) => {
                 w.edit.insert = held;
                 if let SubmitData::Text(t) = data { w.typed.push_str(t.to_str().unwrap_or("")); }
-                if w.begun.elapsed() < WAIT_IN_ALL {
-                    // the thumb has not gone anywhere else
-                    w.since = std::time::Instant::now();
-                    w.ticks = 0;
-                }
             },
             None => self.pending.0 = CString::new(held).ok(),
         }
         true
-    }
-
-    /// A key after a correction that was too slow: it gets another chance,
-    /// once the app has said again what its text is. False: it is too old.
-    fn wake_overdue(&mut self) -> bool {
-        let (w, im) = match (&mut self.waiting, &mut self.imservice) {
-            (Some(w), Some(im)) if w.overdue => (w, im),
-            _ => return true,
-        };
-        if w.begun.elapsed() > OVERDUE_FOR { return false; }
-        w.overdue = false;
-        w.begun = std::time::Instant::now();
-        w.since = w.begun;
-        w.ticks = 0;
-        // (an app that tells of every change has told: poll_held_pick may go by that)
-        if !im.answers_at_once() {
-            w.serial = im.serial();
-            let _ = im.commit();
-        }
-        true
-    }
-
-    /// An overdue correction whose word is gone, or that nobody waits for any more
-    fn drop_overdue(&mut self, old: bool) {
-        let gone = match (&self.waiting, &self.autocorrect, &self.imservice) {
-            (Some(w), Some(ac), Some(im)) if w.overdue => (old && w.begun.elapsed() >= OVERDUE_FOR) || im.activations() != w.field || im.has_selection()
-                || im.text_before_cursor().map(|t| !w.shown_in(&t) && ac.tracker.contradicts(&t)).unwrap_or(true),
-            _ => false,
-        };
-        if gone { self.flush_waiting(); self.autocorrect_update_strip(); }
     }
 
     /// Sends the commit a BackSpace-fallback edit held back
@@ -1522,7 +1475,7 @@ impl Submission {
     pub fn swipe_begins(&mut self) {
         self.held_letter = None;
         self.erased = None;
-        if self.waiting.as_ref().map(|w| !w.overdue).unwrap_or(false) || self.pending.is_held() { return; }
+        if self.waiting.is_some() || self.pending.is_held() { return; }
         if let Some(im) = self.imservice.as_mut().filter(|im| im.is_active()) { let _ = im.commit(); }
     }
 
@@ -1530,14 +1483,7 @@ impl Submission {
     pub fn submit_swipe(&mut self, keys: &crate::swipe::Keys, path: &[(f32, f32)], shifted: bool, time: Timestamp) {
         self.last_time = time;
         self.last_key = std::time::Instant::now();
-        // (the app was asked as the swipe began)
-        let still = match (&self.waiting, &self.imservice) {
-            (Some(w), Some(im)) => w.overdue && w.begun.elapsed() < OVERDUE_FOR && im.is_active() && im.activations() == w.field && !im.has_selection()
-                && im.text_before_cursor().map(|t| w.shown_in(&t)).unwrap_or(false),
-            _ => false,
-        };
-        if still { if let Some(w) = &mut self.waiting { w.overdue = false; w.since = std::time::Instant::now(); } }
-        self.send_waiting(still);
+        self.flush_waiting();
         self.flush_pending();
         self.deliver_parked();
         let (ac, im) = match (&mut self.autocorrect, &self.imservice) {
@@ -1646,7 +1592,6 @@ impl Submission {
     /// focus. In the middle of a word the strip offers what it may have been
     /// meant to be.
     fn look_at_tap(&mut self) {
-        self.drop_overdue(false);
         if self.waiting.is_some() || self.pending.is_held() || self.parked.is_some() || self.last_key.elapsed() < TAP_AFTER { return; }
         let (ac, im) = match (&mut self.autocorrect, &self.imservice) {
             (Some(ac), Some(im)) if ac.prose_field(im) => (ac, im),
@@ -1706,7 +1651,6 @@ impl Submission {
     /// `tick`: HELD_PICK_TICK_MS went by since the last one that counted.
     /// `ask`: time to ask an app that does not report by itself.
     pub fn poll_held_pick(&mut self, tick: bool, ask: bool) -> bool {
-        if self.waiting.as_ref().map(|w| w.overdue).unwrap_or(false) { return self.held_pick.is_some() || self.parked.is_some(); }
         if let Some(w) = &mut self.waiting {
             if tick { w.ticks += 1; }
             let step = match &self.imservice {
@@ -1721,7 +1665,12 @@ impl Submission {
                     // (a held letter within a word is no word of its own)
                     let letter = w.expected.as_ref().map(|e| e.letter).unwrap_or(false);
                     if letter && shown.is_some() && im.serial() != w.serial { Wait::Send }
-                    else { waiting_step(shown.as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks) }
+                    else {
+                        match waiting_step(shown.as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks) {
+                            Wait::BackSpaces if w.pick && w.ticks < PICK_TICKS => Wait::Keep,
+                            step => step,
+                        }
+                    }
                 },
                 _ => Wait::BackSpaces,      // flush_waiting drops it
             };
@@ -1731,16 +1680,6 @@ impl Submission {
                     if let Some(im) = self.imservice.as_mut().filter(|im| !im.answers_at_once()) { let _ = im.commit(); }
                 }
                 return true;
-            }
-            let (here, told) = match &self.imservice {
-                Some(im) if im.is_active() && im.activations() == w.field => (!im.has_selection(), im.serial() != w.serial),
-                _ => (false, false),
-            };
-            let emptied = self.imservice.as_ref().and_then(|im| im.text_before_cursor()).map(|t| t.is_empty()).unwrap_or(true);
-            if here && !emptied && w.may_rest() && (step == Wait::BackSpaces || too_late(w.since.elapsed(), told, false)) {
-                w.overdue = true;
-                later(OVERDUE_FOR + std::time::Duration::from_millis(50), |s| s.drop_overdue(true));
-                return self.held_pick.is_some() || self.parked.is_some();
             }
             self.send_waiting(step == Wait::Send);
             self.autocorrect_update_strip();
