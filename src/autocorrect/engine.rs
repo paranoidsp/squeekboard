@@ -461,9 +461,9 @@ impl Pick {
                 format!("\u{232b} {}{}", t.chars().take(18).collect::<String>(), if t.chars().count() > 18 { "\u{2026}" } else { "" })
             },
             Pick::Emoji(e) => e.to_string(),
-            Pick::Short(t) => t.clone(),
+            Pick::Short(t) => if t.chars().count() > 40 { format!("{}\u{2026}", t.chars().take(39).collect::<String>()) } else { t.clone() },
             Pick::AsTyped(t) => format!("\u{201c}{}\u{201d}", t),
-            Pick::Hide(w) => format!("Hide \u{201c}{}\u{201d}", w),
+            Pick::Hide(w) => format!("Never show \u{201c}{}\u{201d}", w),
             Pick::Unlearn(w) => format!("Forget \u{201c}{}\u{201d}", w),
             Pick::Keep => "Cancel".to_string(),
         }
