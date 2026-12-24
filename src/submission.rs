@@ -848,9 +848,17 @@ const HELD: &[(&str, &[&str])] = &[
     ("n", &["!", "\u{a1}", "\u{f1}"]), ("m", &["?", "/", "\u{bf}", "\u{b5}"]),
 ];
 
+/// The same for the signs on the pages of numbers and symbols, which have one
+/// place for several. (Not in the corner of a letter, so here again.)
+const HELD_SIGNS: &[(&str, &[&str])] = &[
+    ("$", &["\u{20b9}", "\u{20ac}", "\u{a3}", "\u{a2}", "\u{a5}"]), ("-", &["\u{2013}", "\u{2014}", "\u{b7}"]), ("+", &["\u{b1}"]), ("*", &["/", "\u{d7}", "\u{f7}"]),
+    ("\"", &["\u{201c}", "\u{201d}"]), ("'", &["\u{2018}", "\u{2019}"]), ("!", &["\u{a1}"]), ("?", &["\u{bf}"]),
+    ("\u{2022}", &["\u{b7}"]), ("\u{3c0}", &["\u{3c4}"]), ("\u{a7}", &["\u{b6}"]), ("=", &["\u{2260}", "\u{2248}"]),
+];
+
 fn held_signs(letter: &str) -> Option<&'static [&'static str]> {
     let lower = letter.to_ascii_lowercase();
-    HELD.iter().find(|(l, _)| *l == lower).map(|(_, signs)| *signs)
+    HELD.iter().chain(HELD_SIGNS).find(|(l, _)| *l == lower).map(|(_, signs)| *signs)
 }
 
 /// What a letter key gives when it is held
