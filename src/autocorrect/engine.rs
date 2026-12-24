@@ -101,7 +101,7 @@ impl Lexicon {
     /// "behaviour" next to "behavior", as common: a slip in it is mended to
     /// the spelling the owner uses
     fn add_british(&mut self) {
-        let new: Vec<Entry> = words_in(SEEN).filter(|w| w.len() > 4 && self.get(w).is_none()).filter_map(|w|
+        let new: Vec<Entry> = seen_words().map(|w| w.0).filter(|w| w.len() > 4 && self.get(w).is_none()).filter_map(|w|
             american(w).iter().filter_map(|a| self.get(a)).filter(|e| e.written.is_none()).map(|e| e.freq).max().map(|f| Entry::new(w, f))).collect();
         self.entries.extend(new);
         self.sort();
@@ -144,14 +144,19 @@ impl Lexicon {
             let mut m = right;
             for ch in e.lower.chars().skip(right) {
                 m += 1;
-                if m >= MAXW { dead = m; break; }
+                // (nor one that is three letters longer)
+                if m > n + 2 || m >= MAXW { dead = m; break; }
                 c[m - 1] = ch;
                 // the first letter is right, a neighbour, swapped, missed or extra
                 if m <= 2 && c[0] != t[0] && !neighbours(t[0], c[0]) && t.get(1) != Some(&c[0]) && (m == 2 && c[1] != t[0]) { dead = 2; right = 1; break; }
-                let ins = if ch == '\'' { INDEL_APOS } else if m >= 2 && c[m - 2] == ch { INDEL_DOUBLE } else { INDEL };
+                let ins = if ch == '\'' { INDEL_APOS } else if m >= 2 && c[m - 2] == ch { INDEL_DOUBLE } else if m == 1 { INDEL } else { MISSED };
                 d[m][0] = d[m - 1][0] + ins;
-                let mut least = d[m][0];
-                for i in 1..=n {
+                let mut least = if m > SIDE { f32::MAX } else { d[m][0] };
+                // only where the two are about as far: three letters more or less cost too much
+                let (from, to) = (m.saturating_sub(SIDE).max(1), (m + SIDE).min(n));
+                if from > 1 { d[m][from - 1] = f32::MAX; }
+                if to < n { d[m][to + 1] = f32::MAX; }
+                for i in from..=to {
                     let mut v = (d[m - 1][i - 1] + costs.sub(t[i - 1], i - 1, ch)).min(d[m][i - 1] + costs.del[i - 1]).min(d[m - 1][i] + ins);
                     if i > 1 && m > 1 && t[i - 1] == c[m - 2] && t[i - 2] == ch && t[i - 1] != t[i - 2] { v = v.min(d[m - 2][i - 2] + TRANSPOSE); }
                     d[m][i] = v;
@@ -159,9 +164,9 @@ impl Lexicon {
                 }
                 right = m;
                 // (one row further: swapped letters reach back over one)
-                if least > max && d[m - 1][..=n].iter().all(|v| *v > max) { dead = m; break; }
+                if least > max && d[m - 1][(m - 1).saturating_sub(SIDE)..=(m - 1 + SIDE).min(n)].iter().all(|v| *v > max) { dead = m; break; }
             }
-            if dead == usize::MAX && d[m][n] <= max { found(e, d[m][n]); }
+            if dead == usize::MAX && m + SIDE >= n && d[m][n] <= max { found(e, d[m][n]); }
         }
     }
 
@@ -234,7 +239,11 @@ fn neighbours_geom(a: char, b: char) -> bool {
 
 const SUB_NEAR: f32 = 0.5;
 const SUB_FAR: f32 = 1.0;
+/// How far apart two words may run in between
+const SIDE: usize = 2;
 const INDEL: f32 = 1.0;
+/// A letter left out, not the first
+const MISSED: f32 = 0.55;
 const INDEL_DOUBLE: f32 = 0.4;
 const INDEL_APOS: f32 = 0.2;
 const TRANSPOSE: f32 = 0.4;
@@ -292,7 +301,8 @@ fn distance_taps(t: &[char], costs: &Costs, c: &[char], max: f32, d: &mut [[f32;
         let ch = c[j - 1];
         if ch == '\'' { INDEL_APOS }
         else if j >= 2 && c[j - 2] == ch { INDEL_DOUBLE }
-        else { INDEL }
+        else if j == 1 { INDEL }
+        else { MISSED }
     };
     d[0][0] = 0.0;
     for i in 1..=n { d[i][0] = d[i - 1][0] + del(i); }
@@ -327,6 +337,8 @@ pub const CHAT_WORDS: &[&str] = &[
 /// Words that are right although the word list does not have them: names,
 /// slang, British spelling (tools/gen-seen.py), and computing words and
 /// Indian names collected by hand. Never corrected, never offered.
+/// All the words that seen.txt was counted in
+const SEEN_OF: f32 = 7.2e8;
 const SEEN: &str = include_str!("../../data/words/seen.txt");
 const EXTRA: &str = include_str!("../../data/words/extra.txt");
 const PEOPLE: &str = include_str!("../../data/words/people.txt");
@@ -340,6 +352,15 @@ fn rude(word: &str) -> bool {
     WHOLE.contains(&word) || BEGIN.iter().any(|b| word.starts_with(b))
 }
 const MISSPELT: &str = include_str!("../../data/words/misspelt.txt");
+
+/// data/words/seen.txt: how often, then the words
+fn seen_words() -> impl Iterator<Item = (&'static str, u32)> {
+    SEEN.lines().filter(|l| !l.starts_with('#')).flat_map(|l| {
+        let (n, words) = l.split_once(' ').unwrap_or(("1", l));
+        let n = n.parse().unwrap_or(1);
+        words.split(' ').map(move |w| (w, n))
+    })
+}
 
 fn words_in(list: &'static str) -> impl Iterator<Item = &'static str> {
     list.lines().filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace)
@@ -373,15 +394,15 @@ fn tap_cost(t: char, tap: Tap, c: char) -> f32 {
 }
 
 /// A neighbouring key hit in its middle
-const MIDDLE: f32 = 0.7;
+const MIDDLE: f32 = 0.55;
 
 /// Largest distance considered for the suggestions, by typed length
 fn threshold(len: usize) -> f32 {
     match len {
         0..=1 => 0.0,
         2..=5 => 1.0,
-        6..=7 => 1.5,
-        _ => 2.0,
+        6..=7 => 1.3,
+        _ => 1.6,
     }
 }
 
@@ -414,7 +435,7 @@ pub struct Weights {
 }
 
 impl Default for Weights {
-    fn default() -> Weights { Weights { edit: 7.8, common: 0.79, before: 1.0, unknown: -12.8, letter: -0.87, seen: 2.0, again: 1.5, sure: 0.72, space: 6.0, pair: 0.63 } }
+    fn default() -> Weights { Weights { edit: 9.1, common: 0.81, before: 1.07, unknown: -11.7, letter: -0.97, seen: 0.5, again: 1.5, sure: 0.7, space: 7.7, pair: 0.48 } }
 }
 
 /// One of the owner's own words, next to all others that begin the same
@@ -432,6 +453,8 @@ const GAIN_MAX: f32 = 6.0;
 
 /// Both words of a lost space are among the first this many
 const COMMON: usize = 15000;
+/// ... and how much less likely two are that never stood side by side (natural log)
+const STRANGERS: f32 = 1.0;
 /// This far below the centre of its key a tap may have been for the space bar
 const LOW: f32 = 0.2;
 const LOW_SLIP: f32 = 0.3;
@@ -633,12 +656,14 @@ pub struct Engine {
     pub fix_i: bool,
     never: HashSet<&'static str>,
     /// ... of these only what others wrote, right or wrong (data/words/seen.txt)
-    seen: HashSet<&'static str>,
+    seen: HashMap<&'static str, u32>,
     /// Common misspellings, always corrected
     misspelt: HashMap<&'static str, &'static str>,
     cand_cache: RefCell<HashMap<String, Rc<Vec<Near>>>>,
     /// Which words follow which
     pub pairs: Pairs,
+    /// The same after two words (data/words/triples.txt), for the next word
+    pub triples: Pairs,
     /// ... in what the owner writes
     pub habits: Habits,
     /// Where the owner's thumbs land
@@ -672,9 +697,9 @@ impl<'a> Context<'a> {
 impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
-        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
+        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(EXTRA).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(), seen: seen_words().collect(),
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
-                 pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
+                 pairs: Pairs::default(), triples: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
     }
 
     /// The word is fine as typed
@@ -682,7 +707,7 @@ impl Engine {
         let lower = word.to_lowercase();
         if self.personal.contains(&lower) { return true; }
         if self.misspelt.contains_key(lower.as_str()) { return false; }
-        if CHAT_WORDS.contains(&lower.as_str()) || self.never.contains(lower.as_str()) { return true; }
+        if CHAT_WORDS.contains(&lower.as_str()) || self.never.contains(lower.as_str()) || self.seen.contains_key(lower.as_str()) { return true; }
         if let Some(e) = self.lex.get(&lower) {
             // "monday"/"i" are not right; "Monday", "MONDAY", "I" are
             let typed_cap = word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
@@ -693,12 +718,18 @@ impl Engine {
 
     /// Seen in texts, but in no dictionary
     pub fn only_seen(&self, lower: &str) -> bool {
-        self.seen.contains(lower) && !self.personal.contains(lower) && !CHAT_WORDS.contains(&lower) && self.lex.get(lower).is_none() && !self.spelled(lower) && !self.spelled(&capitalize(lower))
+        self.seen.contains_key(lower) && !self.never.contains(lower) && !self.personal.contains(lower) && !CHAT_WORDS.contains(&lower) && self.lex.get(lower).is_none() && !self.spelled(lower) && !self.spelled(&capitalize(lower))
     }
 
     fn spelled(&self, word: &str) -> bool { self.speller.as_ref().map(|s| s.spell(word)).unwrap_or(false) }
 
     /// Never-correct rules. `word` is the trailing word of `ctx.token`.
+    /// How common a word is that we only know from others' texts, right or wrong (natural log of its share)
+    pub fn seen_share(&self, lower: &str) -> Option<f32> {
+        if !self.only_seen(lower) { return None; }
+        self.seen.get(lower).map(|n| (*n as f32 / SEEN_OF).ln())
+    }
+
     pub fn may_correct(&self, word: &str, ctx: &Context) -> bool {
         let n = word.chars().count();
         if n == 0 { return false; }
@@ -846,8 +877,6 @@ impl Engine {
         let share = |c: &str| self.lex.get(&c.to_lowercase()).map(|e| e.freq as f32).unwrap_or(1.0) / self.lex.sum;
         let mut all: Vec<Evidence> = self.candidates_at(word, ctx.taps).into_iter()
             .map(|(word, slip, _)| Evidence { share: share(&word).ln(), gain: self.gain(after.as_deref(), &word), word, slip, two: false }).collect();
-        // ("alot" is in the list of words seen: two words it may be, another one not)
-        if self.only_seen(&word.to_lowercase()) { all.clear(); }
         all.extend(self.splits(word, ctx));
         all
     }
@@ -882,7 +911,11 @@ impl Engine {
     /// How likely it is that `word`, which we don't know, was meant (natural log)
     fn meant(&self, word: &str, lower: &str, ctx: &Context) -> f32 {
         let w = &self.weights;
-        w.unknown + w.letter * word.chars().count() as f32 + if self.only_seen(lower) { w.seen } else { 0.0 } + w.again * self.stands(lower, ctx) as f32
+        let alone = match self.seen_share(lower) {
+            Some(share) => w.seen + w.common * share,
+            None => w.unknown + w.letter * word.chars().count() as f32,
+        };
+        alone + w.again * self.stands(lower, ctx) as f32
     }
 
     /// "i" -> "I", "i'm" -> "I'm". Also used with autocorrect off.
@@ -923,13 +956,18 @@ impl Engine {
         if self.lex.get(&lower).is_some() { return None; }
         // a capital the owner typed inside a sentence is a name
         if ctx.own_capital { return None; }
+        // "yesss": meant so. ("willl": a key hit twice)
+        let mut end = lower.chars().rev();
+        if let (Some(a), Some(b), Some(c)) = (end.next(), end.next(), end.next()) {
+            if a == b && b == c && self.lex.get(&lower[..lower.len() - a.len_utf8()]).is_none() { return None; }
+        }
         let found = self.fitting(word, ctx);
         let (c, slip, best) = found.first()?;
         let words: f32 = found.iter().map(|f| (f.2 - best).exp()).sum();
         let all = words + (self.meant(word, &lower, ctx) - best).exp();
         let n = word.chars().count();
         // one slip in a word of some length, and only one common word it can be
-        let clear = n >= 5 && *slip <= MIDDLE && 1.0 / words >= 0.9 && self.stands(&lower, ctx) == 0
+        let clear = n >= 5 && *slip <= MIDDLE && 1.0 / words >= 0.9 && self.stands(&lower, ctx) == 0 && !self.only_seen(&lower)
             && self.lex.get(c).map(|e| (e.freq as f32 / self.lex.sum).ln() > CLEAR).unwrap_or(false);
         // (two letters can be too many words)
         let sure = if n == 2 { self.weights.sure.max(SURE_OF_TWO) } else { self.weights.sure };
@@ -957,8 +995,11 @@ impl Engine {
                 if ra.max(rb) >= if seen { 500 } else { COMMON } { continue; }
                 let share = eb.freq as f32 / self.lex.sum;
                 let (c, total) = self.after_word(a).map(|x| (x.words.get(b).copied().unwrap_or(0) as f32, x.total as f32)).unwrap_or((0.0, 0.0));
+                // a letter alone only where it was seen: "navya" is not "navy a"
+                if c == 0.0 && (a.len() == 1 || b.len() == 1) { continue; }
                 let follows = (c + PRIOR * share) / (total + PRIOR);
-                let p = (ea.freq as f32 / self.lex.sum).ln() + follows.ln();
+                // ("tuxmanager": never side by side in our texts)
+                let p = (ea.freq as f32 / self.lex.sum).ln() + follows.ln() - if c == 0.0 { STRANGERS } else { 0.0 };
                 all.push((p, i, j, self.gain(after.as_deref(), a)));
             }
         }
@@ -972,9 +1013,14 @@ impl Engine {
     }
 
     /// Up to three words that often come next, best first
-    pub fn next_words(&self, prev: &str) -> Vec<String> {
+    /// `two`: the last two words, as pairs::previous_two has them
+    pub fn next_words(&self, prev: &str, two: Option<&str>) -> Vec<String> {
         let ctx = Context { prev: Some(prev.to_string()), ..Context::bare("") };
-        match self.after(&ctx) {
+        let after = match (two.and_then(|t| self.triples.after(t)), self.pairs.after(prev)) {
+            (Some(t), Some(p)) => self.habits.merge(prev, Some(p.with_two(&t))).map(Rc::new),
+            _ => self.after(&ctx),
+        };
+        match after {
             Some(a) => a.order.iter().filter_map(|w| self.lex.get(w)).filter(|e| !self.own.hides(e.display())).map(|e| e.display().to_string()).take(3).collect(),
             None => Vec::new(),
         }
@@ -1102,6 +1148,7 @@ pub mod tests {
             for e in &l.entries {
                 let c: Vec<char> = e.lower.chars().collect();
                 if a != c[0] && !neighbours(a, c[0]) && c.get(1) != Some(&a) && chars.get(1) != Some(&c[0]) { continue; }
+                if c.len() > chars.len() + 2 { continue; }
                 let d = distance_chars(&chars, &c, max);
                 if d <= max { n += 1; assert!(got.get(&*e.lower).map(|g| (g - d).abs() < 1e-4).unwrap_or(false), "{} {} {} {:?}", t, e.lower, d, got.get(&*e.lower)); }
             }
@@ -1166,6 +1213,21 @@ pub mod tests {
         // a name is offered, but Space does not make it
         assert!(on("rmma").contains(&"Emma".to_string()), "{:?}", on("rmma"));
         assert_eq!(e.correction("rmma", &Context::bare("rmma")), None);
+    }
+
+    #[test]
+    fn a_letter_left_out() {
+        let mut lex = Lexicon::parse(include_str!("../../data/words/en.txt"));
+        lex.add_rarer(include_str!("../../data/words/more.txt"));
+        let mut e = Engine::new(lex, None, Personal::load(None));
+        for (typed, want) in [("gardn", "garden"), ("mornng", "morning"), ("windw", "window"), ("tomorow", "tomorrow"), ("brothr", "brother"), ("hosptal", "hospital"), ("hav", "have"), ("kitchn", "kitchen"), ("willl", "will")] {
+            let taps = vec![Some((0.0, 0.0)); typed.len()];
+            assert_eq!(e.correction(typed, &Context { taps: &taps, ..Context::bare(typed) }).as_deref(), Some(want));
+        }
+        // names, short forms, long drawn words: as typed
+        for w in "asap approx yesss brooo bjorn tetris grissom nvm jk imho".split(' ') { assert_eq!(e.correction(w, &Context::bare(w)), None, "{}", w); }
+        // what the owner writes
+        for w in ["gardn", "kitchn"] { e.personal.add(w); assert_eq!(e.correction(w, &Context::bare(w)), None, "{}", w); }
     }
 
     #[test]

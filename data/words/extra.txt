@@ -1,6 +1,6 @@
 # Words neither word list knows, written by hand for squeekboard-omamobile. Autocorrect never changes them.
 # computing
-async await npm npx yaml json toml regex mutex cron systemd systemctl journalctl dmesg sudo ssh sshd scp rsync grep awk sed tmux vim nvim emacs bash zsh bashrc zshrc
+wordpress async await npm npx yaml json toml regex mutex cron systemd systemctl journalctl dmesg sudo ssh sshd scp rsync grep awk sed tmux vim nvim emacs bash zsh bashrc zshrc
 env venv pip numpy scipy pandas pytorch python rust rustc golang typescript javascript nodejs jsx tsx css html http https url urls uri api apis sdk cli gui ui ux ci cd pr prs repo repos
 git github gitlab gitea rebase rebased rebasing changelog readme semver config configs dotfiles localhost kubectl kubernetes docker podman nginx postgres sqlite mysql redis graphql
 uuid guid utf ascii int bool enum struct stdin stdout stderr printf argv param params middleware frontend backend fullstack webhook webhooks oauth jwt cors dns dhcp ipv vpn lan wan wlan ssid
