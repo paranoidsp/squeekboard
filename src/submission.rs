@@ -292,6 +292,9 @@ impl AutoCorrect {
                     [None, None, None]
                 } else if let (true, Some((_, t))) = (sugg, &self.tapped) {
                     t.strip(&self.engine)
+                } else if let (true, Some((_, t))) = (short_forms_offered(im), self.tracker.short_form(&self.engine)) {
+                    // an address or a name: for a tap only
+                    [None, Some(Pick::Short(t)), None]
                 } else if sugg {
                     self.tracker.next_words = self.prose_field(im) && self.setting("next-word");
                     self.tracker.emoji = self.prose_field(im) && self.setting("emoji-suggestions");
@@ -302,9 +305,6 @@ impl AutoCorrect {
                             [p.commit.to_str().ok().map(|t| Pick::Rescue(t.to_string())), None, None],
                         _ => strip,
                     }
-                } else if short_forms_offered(im) {
-                    // an address box: nothing but the owner's own short forms
-                    [None, self.tracker.short_form(&self.engine).map(|(_, t)| Pick::Short(t)), None]
                 } else {
                     [None, None, None]
                 }
@@ -1560,6 +1560,9 @@ impl Submission {
             self.autocorrect_update_strip();
             return false;
         }
+        // (no Space goes first there, whose report would show that the focus is
+        // still here: ask before the word is taken out)
+        if matches!(pick, Pick::Short(_)) && !ac.tracker.short_forms { self.paused = true; }
         if let Pick::Rescue(_) = pick { self.parked = None; }
         if let Some(edit) = ac.tracker.pick(&pick, &mut ac.engine) {
             let time = self.last_time;
