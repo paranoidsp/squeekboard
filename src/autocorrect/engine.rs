@@ -1006,6 +1006,18 @@ pub mod tests {
     }
 
     #[test]
+    fn a_taught_word_can_be_forgotten() {
+        let p = std::env::temp_dir().join(format!("squeek-personal-{}", std::process::id()));
+        fs::write(&p, "Kubectl\nqwop\nzsh\n").unwrap();
+        let mut e = Engine::new(Lexicon::parse("the 900\n"), None, Personal::load(Some(p.clone())));
+        assert!(e.is_taught("qwop") && !e.is_taught("the"));
+        e.personal.remove("Qwop");
+        assert!(!e.is_taught("qwop") && e.is_taught("kubectl"));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "Kubectl\nzsh\n");
+        fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
     fn casing() {
         assert_eq!(apply_case("Teh", "the"), "The");
         assert_eq!(apply_case("teh", "the"), "the");
