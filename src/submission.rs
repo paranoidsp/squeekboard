@@ -849,26 +849,30 @@ const HELD: &[(&str, &[&str])] = &[
 ];
 
 /// The same for the signs on the pages of numbers and symbols, which have one
-/// place for several. (Not in the corner of a letter, so here again.)
+/// place for several. (Not in the corner of a letter, so here again.) Held and
+/// let go such a key gives its own sign: these come only to a finger that slides.
 const HELD_SIGNS: &[(&str, &[&str])] = &[
     ("$", &["\u{20b9}", "\u{20ac}", "\u{a3}", "\u{a2}", "\u{a5}"]), ("-", &["\u{2013}", "\u{2014}", "\u{b7}"]), ("+", &["\u{b1}"]), ("*", &["/", "\u{d7}", "\u{f7}"]),
     ("\"", &["\u{201c}", "\u{201d}"]), ("'", &["\u{2018}", "\u{2019}"]), ("!", &["\u{a1}"]), ("?", &["\u{bf}"]),
     ("\u{2022}", &["\u{b7}"]), ("\u{3c0}", &["\u{3c4}"]), ("\u{a7}", &["\u{b6}"]), ("=", &["\u{2260}", "\u{2248}"]),
 ];
 
-fn held_signs(letter: &str) -> Option<&'static [&'static str]> {
+/// What a letter key gives when it is held
+pub fn symbol_when_held(letter: &str) -> Option<&'static str> {
     let lower = letter.to_ascii_lowercase();
-    HELD.iter().chain(HELD_SIGNS).find(|(l, _)| *l == lower).map(|(_, signs)| *signs)
+    HELD.iter().find(|(l, _)| *l == lower).map(|(_, signs)| signs[0])
 }
 
-/// What a letter key gives when it is held
-pub fn symbol_when_held(letter: &str) -> Option<&'static str> { held_signs(letter).map(|s| s[0]) }
-
-/// All a held letter can become, the sign in its corner first
-pub fn choices_when_held(letter: &str) -> Vec<String> {
-    let capital = letter.chars().all(|c| c.is_uppercase());
+/// All a held key can become; the first one is what it gives unless the finger
+/// slides: the sign in a letter's corner, a sign itself
+pub fn choices_when_held(key: &str) -> Vec<String> {
+    if let Some((sign, more)) = HELD_SIGNS.iter().find(|(s, _)| *s == key) {
+        return std::iter::once(sign).chain(more.iter()).map(|s| s.to_string()).collect();
+    }
+    let lower = key.to_ascii_lowercase();
+    let capital = key.chars().all(|c| c.is_uppercase());
     let as_held = |m: &&str| if capital && !matches!(*m, "\u{df}" | "\u{b5}" | "\u{3c0}") { m.to_uppercase() } else { m.to_string() };
-    held_signs(letter).unwrap_or(&[]).iter().map(as_held).collect()
+    HELD.iter().find(|(l, _)| *l == lower).map(|(_, signs)| signs.iter().map(as_held).collect()).unwrap_or_default()
 }
 
 /// What a held full stop offers
@@ -1017,6 +1021,8 @@ impl Submission {
     }
 
     pub fn apply_choice(&mut self, c: Choices) {
+        // (a sign whose finger did not slide stays as it was typed)
+        if c.options[c.at] == c.letter { return; }
         if c.letter != "." { self.swap_letter(&c.letter, &c.options[c.at], c.field); return; }
         // the full stop itself was never typed
         let (key, here) = (self.comma.take().map(|k| k.key), self.field());
@@ -1042,7 +1048,7 @@ impl Submission {
     }
 
     fn held(&self, key: KeyStateId, letter: &str) -> Option<HeldLetter> {
-        if symbol_when_held(letter).is_none() || !self.holds_symbols() { return None; }
+        if choices_when_held(letter).is_empty() || !self.holds_symbols() { return None; }
         Some(HeldLetter { key, letter: letter.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false })
     }
 
@@ -2289,6 +2295,14 @@ mod pending_tests {
         let n = all.len(); all.sort(); all.dedup();
         assert_eq!(all.len(), n, "a sign stands there twice");
         assert_eq!(choices_when_held("N"), ["!", "\u{a1}", "\u{d1}"]);
+        // a sign held without sliding stays that sign, and has none in its corner
+        for (sign, more) in HELD_SIGNS {
+            assert_eq!(choices_when_held(sign)[0], *sign);
+            assert_eq!(choices_when_held(sign).len(), more.len() + 1);
+            assert_eq!(symbol_when_held(sign), None, "{}", sign);
+        }
+        assert_eq!(choices_when_held("$")[1], "\u{20b9}");
+        assert_eq!(choices_when_held("-"), ["-", "\u{2013}", "\u{2014}", "\u{b7}"]);
         assert_eq!(choices_when_held("M"), ["?", "/", "\u{bf}", "\u{b5}"]);
     }
 
