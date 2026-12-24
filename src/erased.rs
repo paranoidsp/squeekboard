@@ -66,6 +66,9 @@ impl Erased {
         if let Some(l) = self.left.strip_suffix(deleted) {
             let left = format!("{}{}", l, insert);
             self.was = Some(std::mem::replace(&mut self.left, left));
+        } else if let Some(l) = self.left.strip_suffix(insert) {
+            // (Qt 6 had not told of the correction either)
+            self.was = Some(format!("{}{}", l, deleted));
         }
     }
 }
@@ -145,6 +148,10 @@ mod tests {
         assert!(e.follows("ok one two becuase ", "") && e.follows("ok one two because ", "") && !e.follows("ok one two bec", " x"));
         assert_eq!(e.gone("ok one ", ""), Some("two because "), "it comes back mended");
         assert!(!e.told_before_edit("ok one two because ", 7), "not sent yet");
+        let mut silent = Erased { left: "ok one two becuase ".into(), was: None, right: "".into(), ..e };
+        silent.taken_back("because ", "becuase ");
+        assert_eq!((silent.left.as_str(), silent.was.as_deref()), ("ok one two becuase ", Some("ok one two because ")));
+        let mut e = silent;
         e.undone = Some(7);
         assert!(e.told_before_edit("ok one two because ", 7) && e.told_before_edit("ok one two because", 7) && !e.told_before_edit("ok one two becuase ", 7) && !e.told_before_edit("ok one two because ", 8));
     }
