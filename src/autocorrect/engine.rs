@@ -330,6 +330,8 @@ pub const CHAT_WORDS: &[&str] = &[
 const SEEN: &str = include_str!("../../data/words/seen.txt");
 const EXTRA: &str = include_str!("../../data/words/extra.txt");
 const PEOPLE: &str = include_str!("../../data/words/people.txt");
+/// Programs, commands, apps and sites
+const PROGRAMS: &str = include_str!("../../data/words/programs.txt");
 
 /// Nothing is ever changed into one of these; typed, they stay
 fn rude(word: &str) -> bool {
@@ -665,7 +667,7 @@ impl<'a> Context<'a> {
 impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
-        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).chain(words_in(PEOPLE)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).chain(words_in(PEOPLE)).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
+        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).chain(words_in(PEOPLE)).chain(words_in(PROGRAMS)).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
                  pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
     }
@@ -1110,7 +1112,7 @@ pub mod tests {
         lex.add_rarer(include_str!("../../data/words/more.txt"));
         let e = Engine::new(lex, None, Personal::load(None));
         let ctx = |w| Context { prev: Some("the".into()), ..Context::bare(w) };
-        for w in "bday yass thanx yeet stan welp tdy broo sumit parth aamir bua behen akka gaon sach padta sakte chakkar shillong dadar quickshell syncthing wireplumber reddy garg mishra chatterjee".split(' ') {
+        for w in "bday yass thanx yeet stan welp tdy broo sumit parth aamir bua behen akka gaon sach padta sakte chakkar shillong dadar quickshell syncthing wireplumber reddy garg mishra chatterjee kdeconnect gunicorn alacritty shellcheck kmail".split(' ') {
             assert_eq!(e.correction(w, &ctx(w)), None, "{}", w);
         }
         for w in "shti shjt fuxk fcuk bitvh asd dixk cuny shut duck ship".split(' ') {
