@@ -960,7 +960,6 @@ a_conference 42 in 21
 a_connection 23 between 11
 a_considerable 45 amount 12
 a_construction 56 worker 26 company 10
-a_control 20 freak 17
 a_convenience 47 store 46
 a_conversation 108 with 58 in 10
 a_cook 29 as 15
@@ -1479,7 +1478,6 @@ a_road 93 trip 52
 a_rock 161 and 31 at 19 star 13 in 12 band 12
 a_role 56 in 27 model 15
 a_roll 36 of 25
-a_roman 37 catholic 12
 a_romance 23 language 14
 a_romantic 118 relationship 20 dinner 16
 a_room 245 with 63 for 28 at 21 in 19 to 16
@@ -1572,7 +1570,7 @@ a_software 32 engineer 13
 a_solution 161 to 92 for 11
 a_son 159 of 29 and 26 named 14 who's 14 to 13
 a_song 209 in 36 for 31 about 28 that 11
-a_sore 86 throat 42 loser 12 thumb 11
+a_sore 86 throat 42 thumb 11
 a_sort 45 of 43
 a_source 93 of 89
 a_spade 27 a 22
@@ -1585,8 +1583,8 @@ a_speed 41 of 19
 a_spell 32 on 16
 a_spirit 24 of 14
 a_splinter 24 in 12
-a_spoiled 44 child 17 brat 16
-a_sports 87 car 38 bra 10
+a_spoiled 44 child 17
+a_sports 87 car 38
 a_spot 45 to 14
 a_square 54 knot 13
 a_stack 27 of 27
@@ -2303,7 +2301,7 @@ always_will 20 be 18
 always_willing 24 to 24
 always_wondered 25 what 12
 always_wore 118 a 75
-am_a 495 man 15 very 13 student 12 teacher 11 christian 10
+am_a 495 man 15 very 13 student 12 teacher 11
 am_able 23 to 23
 am_about 20 to 16
 am_afraid 116 of 40 that 16 i 10
@@ -7035,23 +7033,22 @@ drive_her 41 car 21
 drive_him 37 to 23 home 12
 drive_his 66 car 51
 drive_in 32 the 12
-drive_me 100 to 35 home 23 crazy 15
+drive_me 100 to 35 home 23
 drive_my 36 car 29
 drive_on 46 the 26
 drive_so 20 fast 16
 drive_the 53 car 20
 drive_to 88 the 29 work 27
 drive_too 22 fast 22
-drive_you 115 home 40 to 30 crazy 10
+drive_you 115 home 40 to 30
 drive_your 27 car 19
 driven_a 43 truck 13 car 11
 driver_to 29 take 14
 drives_a 101 black 11
-drives_me 37 crazy 18
 driving_a 107 car 37 truck 12 stolen 10
 driving_down 34 the 12 a 12
 driving_in 47 the 25
-driving_me 91 crazy 52 mad 12
+driving_me 91 mad 12
 driving_on 67 the 27 a 19
 driving_the 80 car 39 bus 10
 driving_to 31 the 17
@@ -13593,7 +13590,7 @@ know_exactly 395 what 240 how 56 where 47 when 30 who 10
 know_for 141 sure 70 certain 50 a 11
 know_has 40 been 16
 know_he 417 was 88 didn't 43 shouldn't 38 had 36 isn't 27
-know_he's 105 not 30 going 17 gay 16 supposed 11
+know_he's 105 not 30 going 17 supposed 11
 know_her 164 name 37
 know_him 129 well 22 very 13 by 12
 know_his 186 name 53 address 12
@@ -14681,7 +14678,7 @@ makes_sense 34 to 19
 makes_the 195 best 15 world 13 rules 11
 makes_us 91 stronger 13
 makes_you 670 think 395 feel 34 so 29 look 29 happy 27
-making_a 570 mistake 47 lot 45 big 44 fool 27 decision 24
+making_a 570 mistake 47 lot 45 big 44 decision 24 cake 11
 making_an 46 effort 15
 making_any 55 sense 16
 making_ends 22 meet 22
@@ -22489,7 +22486,7 @@ the_river 488 is 73 flows 33 to 30 and 24 was 22
 the_road 746 is 114 to 85 was 81 and 42 in 22
 the_roads 68 are 30
 the_role 75 of 62
-the_roman 143 empire 49 catholic 27
+the_roman 143 empire 49
 the_roof 239 of 88 is 25 was 13 and 12
 the_room 1198 was 184 is 91 with 87 and 80 to 47
 the_rooms 56 are 22
@@ -23367,7 +23364,7 @@ think_he's 284 a 55 the 10
 think_i 2800 can 408 should 278 have 188 know 177 need 144
 think_i'd 371 be 103 like 53 better 41 ever 30 do 20
 think_i'll 596 be 154 go 76 have 37 ever 35 do 22
-think_i'm 804 going 138 a 59 the 34 not 33 crazy 22
+think_i'm 804 going 138 a 59 the 34 not 33 ready 19
 think_i've 335 ever 78 seen 27 got 24 found 23 figured 15
 think_if 30 i 12
 think_is 220 the 73 going 33 right 23 better 14
