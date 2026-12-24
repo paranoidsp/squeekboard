@@ -1125,6 +1125,7 @@ impl Submission {
     /// BackSpace keys and the insertion held until they have landed
     fn send_edit(&mut self, edit: Edit, text: CString, atomic: bool, time: Timestamp) -> bool {
         self.note_sent();
+        if let Some(e) = self.erased.as_mut().filter(|e| e.was.is_some() && e.left.ends_with(&edit.insert)) { e.undone = true; }
         if !atomic {
             if let Some(kc) = self.erase_keycode.clone() {
                 self.select_keymap(kc.keymap_idx, time);
@@ -1702,7 +1703,7 @@ impl Submission {
         self.sliding = None;
         // (the finger slid from BackSpace and lifted a moment ago)
         if let Some(n) = self.slid.take() { if self.told_since_erase() { self.erase_words(n); } }
-        self.erased = if erase && !mods_are_on && self.erases_words() { self.text_at_erase(time).map(|(field, left, right)| Erased { field, left, right, since: std::time::Instant::now(), was: None, offered: false, ours: None, words: false, settled: None }) } else { None };
+        self.erased = if erase && !mods_are_on && self.erases_words() { self.text_at_erase(time).map(|(field, left, right)| Erased { field, left, right, since: std::time::Instant::now(), was: None, undone: false, offered: false, ours: None, words: false, settled: None }) } else { None };
         if let Some(ac) = &mut self.autocorrect { ac.tapped = None; }
         self.held_letter = match &data {
             SubmitData::Text(t) if !mods_are_on => t.to_str().ok().and_then(|t| self.held(key_id.clone(), t)),
@@ -1873,7 +1874,7 @@ impl Submission {
         let (field, left, right) = self.around()?;
         let silent = self.imservice.as_ref().map(|im| im.answers_at_once()).unwrap_or(false);
         match &self.erased {
-            Some(e) if silent && e.field == field && e.was.as_ref() == Some(&left) => Some((field, e.left.clone(), right)),
+            Some(e) if silent && e.field == field && e.told_before_edit(&left) => Some((field, e.left.clone(), right)),
             _ => Some((field, left, right)),
         }
     }
