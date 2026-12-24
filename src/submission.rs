@@ -350,6 +350,8 @@ pub struct Submission {
     erased: Option<Erased>,
     /// The finger slides left from BackSpace: how many words it takes
     sliding: Option<usize>,
+    /// It lifted: they go once the app has told its text
+    slid: Option<usize>,
     pressed: Vec<(KeyStateId, SubmittedAction)>,
     keymap_fds: Vec<vkeyboard::c::KeyMap>,
     keymap_idx: Option<usize>,
@@ -723,6 +725,10 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
 }
 
 /// Does something with the keyboard in a moment
+/// A rich text box may say that a line break follows its last line, or that
+/// there is one in it when it is empty
+fn after_cursor(text: &str) -> String { text.trim_end_matches('\n').replace('\u{a0}', " ") }
+
 fn later(wait: std::time::Duration, what: impl FnOnce(&mut Submission) + 'static) {
     glib::timeout_add_local_once(wait, move || {
         if let Some(k) = crate::sms_code::keyboard() { if let Ok(mut s) = k.try_borrow_mut() { what(&mut s); } }
@@ -908,6 +914,7 @@ impl Submission {
             modifiers_active: Vec::new(),
             erasing: None,
             erased: None,
+            slid: None,
             sliding: None,
             held_letter: None,
             comma: None,
@@ -1037,6 +1044,7 @@ impl Submission {
         match edit {
             Some(edit) => {
                 let (erase, typed) = match data { SubmitData::Text(t) => (false, t.to_str().unwrap_or("").to_string()), SubmitData::Erase => (true, String::new()), _ => (false, String::new()) };
+                if let Some(e) = self.erased.as_mut().filter(|_| erase) { e.taken_back(&edit.deleted, &edit.insert); }
                 self.apply_edit(edit, erase, typed, time)
             },
             None => {
@@ -1324,7 +1332,7 @@ impl Submission {
         let copied = if self.is_secret_field() { None } else { self.clip.pick(self.field()) };
         // what goes when the finger lifts stands alone; what went comes first
         let gone = match self.sliding {
-            Some(n) => Some(Pick::Deleting(self.around().map(|(_, left, _)| crate::erased::last_words(&left, n).to_string()).unwrap_or_default())),
+            Some(n) => Some(Pick::Deleting(self.around_erase().map(|(_, left, _)| crate::erased::last_words(&left, n).to_string()).unwrap_or_default())),
             None => {
                 if self.erased.as_ref().map(|e| e.since.elapsed() >= crate::erased::KEPT_FOR).unwrap_or(false) { self.erased = None; }
                 self.restorable()
@@ -1653,6 +1661,10 @@ impl Submission {
     ) {
         crate::comma_menu::hide();
         // its turn was before this key
+        // another key while the signs of the full stop are open: the one under the finger
+        if self.choices.as_ref().map(|c| c.letter == ".").unwrap_or(false) {
+            if let Some(c) = self.choices.take() { self.apply_choice(c); }
+        }
         self.type_comma(time);
         if let SubmitData::Text(t) = &data {
             let waits = match t.as_bytes() { b"," => !self.is_secret_field(), b"." => self.holds_symbols(), _ => false };
@@ -1688,7 +1700,9 @@ impl Submission {
         self.symbol_shown = None;
         self.choices = None;
         self.sliding = None;
-        self.erased = if erase && !mods_are_on && self.erases_words() { self.text_at_erase(time).map(|(field, left, right)| Erased { field, left, right, since: std::time::Instant::now(), offered: false, ours: None, words: false, settled: None }) } else { None };
+        // (the finger slid from BackSpace and lifted a moment ago)
+        if let Some(n) = self.slid.take() { if self.told_since_erase() { self.erase_words(n); } }
+        self.erased = if erase && !mods_are_on && self.erases_words() { self.text_at_erase(time).map(|(field, left, right)| Erased { field, left, right, since: std::time::Instant::now(), was: None, offered: false, ours: None, words: false, settled: None }) } else { None };
         if let Some(ac) = &mut self.autocorrect { ac.tapped = None; }
         self.held_letter = match &data {
             SubmitData::Text(t) if !mods_are_on => t.to_str().ok().and_then(|t| self.held(key_id.clone(), t)),
@@ -1850,7 +1864,23 @@ impl Submission {
     fn around(&self) -> Option<(u32, String, String)> {
         let im = self.imservice.as_ref().filter(|im| im.is_active())?;
         let (_, right) = im.text_both_sides()?;
-        Some((im.activations(), im.text_before_cursor()?, right.replace('\u{a0}', " ")))
+        Some((im.activations(), im.text_before_cursor()?, after_cursor(&right)))
+    }
+
+    /// ... once BackSpace is down. Qt 6 says nothing of a correction that was
+    /// taken back when the cursor is where it was.
+    fn around_erase(&self) -> Option<(u32, String, String)> {
+        let (field, left, right) = self.around()?;
+        let silent = self.imservice.as_ref().map(|im| im.answers_at_once()).unwrap_or(false);
+        match &self.erased {
+            Some(e) if silent && e.field == field && e.was.as_ref() == Some(&left) => Some((field, e.left.clone(), right)),
+            _ => Some((field, left, right)),
+        }
+    }
+
+    /// The app has told its text since BackSpace went down
+    fn told_since_erase(&self) -> bool {
+        match (&self.erased, self.around_erase()) { (Some(e), Some((_, left, _))) => left != e.left || e.was.is_some(), _ => false }
     }
 
     /// As around(), with what we typed and the app has not told of: Chromium is
@@ -1868,16 +1898,19 @@ impl Submission {
     }
 
     /// The finger has left BackSpace to the left. False: not in this app.
-    pub fn erase_slide_begins(&mut self, key: KeyStateId, time: Timestamp) -> bool {
+    /// None: not yet, an edit is on its way.
+    pub fn erase_slide_begins(&mut self, key: KeyStateId, time: Timestamp) -> Option<bool> {
         let here = self.around().map(|(f, _, _)| f);
-        if self.erased.is_none() || here.is_none() || self.erased.as_ref().map(|e| e.field) != here { return false; }
-        if self.waiting.is_some() || self.pending.is_held() { return false; }
+        if self.erased.is_none() || here.is_none() || self.erased.as_ref().map(|e| e.field) != here { return Some(false); }
+        if self.waiting.is_some() || self.pending.is_held() { return None; }
+        // a correction taken back on the way teaches nothing: the word is to go
+        if let (Some(_), Some(ac)) = (self.erased.as_ref().and_then(|e| e.was.as_ref()), &mut self.autocorrect) { ac.engine.personal.forget_newest(); }
         // let go of the key: the app must not repeat it
         self.erasing = None;
         self.handle_release(key.clone(), time);
         self.pressed.push((key, SubmittedAction::IMService));
         self.ask_app();
-        true
+        Some(true)
     }
 
     pub fn erase_slide(&mut self, words: usize) {
@@ -1891,9 +1924,10 @@ impl Submission {
         let since = match &self.erased { Some(e) if known => e.since, _ => { if words.is_some() { self.autocorrect_update_strip(); } return; } };
         if words.is_none() && since.elapsed().as_millis() < HOLD_MS { return; }
         let asked = self.ask_app();
+        self.slid = words.filter(|n| *n > 0);
         let go = move |s: &mut Submission| {
-            if s.erased.as_ref().map(|e| e.since) != Some(since) { return; }      // a key since
-            if let Some(n) = words.filter(|n| *n > 0) { s.erase_words(n); }
+            if s.erased.as_ref().map(|e| e.since) != Some(since) { return; }      // a key since: press() did it
+            if let Some(n) = s.slid.take() { s.erase_words(n); }
             if let Some(e) = &mut s.erased { e.offered = true; }
             s.ask_app();
             s.autocorrect_update_strip();
@@ -1916,10 +1950,12 @@ impl Submission {
 
     /// The words the finger slid over go, in one deletion
     fn erase_words(&mut self, words: usize) {
-        let (field, left, right) = match self.around() { Some(a) => a, None => return };
+        let (field, left, right) = match self.around_erase() { Some(a) => a, None => return };
         if !self.erased.as_ref().map(|e| e.field == field && e.follows(&left, &right)).unwrap_or(false) { return; }
         let gone = crate::erased::last_words(&left, words);
-        let bytes = match self.imservice.as_ref().and_then(|im| im.bytes_before_cursor(gone)) { Some(b) if b > 0 => b, _ => return };
+        // (what stands there but was not told is our own)
+        let told = self.around().map(|(_, l, _)| l == left).unwrap_or(false);
+        let bytes = match self.imservice.as_ref().and_then(|im| if told { im.bytes_before_cursor(gone) } else { Some(gone.len() as u32) }) { Some(b) if b > 0 => b, _ => return };
         self.note_sent();
         if let Some(im) = self.imservice.as_mut() {
             let _ = im.delete_surrounding_text(bytes, 0).and_then(|()| im.commit());
@@ -1935,7 +1971,7 @@ impl Submission {
         let im = self.imservice.as_ref().filter(|im| im.is_active())?;
         let field = im.activations();
         let (left, right) = if e.words { im.text_outside_selection()? } else { im.text_both_sides()? };
-        let (left, right) = match &e.ours { Some((serial, left)) if *serial == im.serial() => (left.clone(), e.right.clone()), _ => (left.replace('\u{a0}', " "), right.replace('\u{a0}', " ")) };
+        let (left, right) = match &e.ours { Some((serial, left)) if *serial == im.serial() => (left.clone(), e.right.clone()), _ => (left.replace('\u{a0}', " "), after_cursor(&right)) };
         if field != e.field || self.is_secret_field() { return None; }
         e.gone(&left, &right).map(|t| Pick::Restore(t.to_string()))
     }
