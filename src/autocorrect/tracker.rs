@@ -720,6 +720,9 @@ impl Tracker {
             }
         }
         // a letter tapped after a swiped word starts the next word
+        // (and what a Space or a stop ends is what the owner swiped or picked:
+        // never corrected)
+        let chosen = self.swiped.is_some();
         if self.swiped.take().is_some() && text.chars().count() == 1 && text.chars().all(char::is_alphabetic) {
             self.word = text.to_string();
             self.token = text.to_string();
@@ -764,7 +767,7 @@ impl Tracker {
             let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital, prev: self.previous() };
             // "i." may become "i.e." (earlier_word_edit decides at the space);
             // "i:" and "i;" are more likely a variable
-            let skip = self.word.is_empty() || self.is_declined(&self.word)
+            let skip = chosen || self.word.is_empty() || self.is_declined(&self.word)
                 || (self.word == "i" && matches!(text, "." | ":" | ";"));
             let change = if skip { None } else {
                 let c = if autocorrect { engine.correction(&self.word, &ctx) } else { engine.first_person(&self.word, &ctx) };
@@ -773,7 +776,7 @@ impl Tracker {
             let own = if self.short_forms { self.short_form(engine) } else { None };
             self.expanded = own.is_some();
             let change = match own.or(change) {
-                None if text == " " => self.earlier_word_edit(engine, autocorrect, surrounding_before),
+                None if text == " " && !chosen => self.earlier_word_edit(engine, autocorrect, surrounding_before),
                 c => c,
             };
             self.last = change.map(|(original, new)| {
@@ -1694,6 +1697,16 @@ mod tests {
         assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), (" yo", ""), "the whole word goes");
         assert!(t.on_erase(&mut e).is_none(), "the next one is a plain BackSpace");
         assert!(!e.personal.contains("yo"), "nothing is learned");
+        // whatever was picked stays, also if it is one we would correct
+        for (pick, end) in [("teh", " "), ("teh", "."), ("im", " "), ("dont", ",")] {
+            let mut t = Tracker::new();
+            t.adopt("ok ");
+            t.swipe(&w(&["the", pick]), false, None, None).unwrap();
+            assert_eq!(t.pick(&Pick::Word(pick.into()), &mut e).unwrap().insert, pick);
+            assert!(t.on_text(end, &e, true, None).is_none(), "{}{}", pick, end);
+            let _ = t.on_text(" ", &e, true, None);
+            assert_eq!(t.sent.text.trim_end(), format!("ok {}{}", pick, end).trim_end());
+        }
         // punctuation, then a sentence
         t.adopt("we ");
         assert_eq!(t.swipe(&w(&["help"]), false, None, None).unwrap().insert, "help");
