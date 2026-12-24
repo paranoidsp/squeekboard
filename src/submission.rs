@@ -435,8 +435,6 @@ const HELD_PICK_TICKS: u32 = 25;
 /// How many looks an edit waits for a report that shows the word it replaces
 /// before it is given up and the keys go out as typed
 const REPORT_TICKS: u32 = 40;
-/// A suggestion that was tapped waits as long as PICK_TOO_LATE
-const PICK_TICKS: u32 = 60;
 
 /// An edit that has not touched the app yet: its last report lags behind
 /// what we typed (Qt6 now and then, Chromium 159 always), so it is asked for
@@ -528,7 +526,7 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
 /// ahead of the tap in the app's queue, even if the app hangs next.
 const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(200);
 /// The same for a suggestion that was tapped: that one was asked for
-const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(600);
+const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn too_late(waited: std::time::Duration, new_report: bool, pick: bool) -> bool {
     new_report && waited > if pick { PICK_TOO_LATE } else { TOO_LATE }
@@ -1665,12 +1663,7 @@ impl Submission {
                     // (a held letter within a word is no word of its own)
                     let letter = w.expected.as_ref().map(|e| e.letter).unwrap_or(false);
                     if letter && shown.is_some() && im.serial() != w.serial { Wait::Send }
-                    else {
-                        match waiting_step(shown.as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks) {
-                            Wait::BackSpaces if w.pick && w.ticks < PICK_TICKS => Wait::Keep,
-                            step => step,
-                        }
-                    }
+                    else { waiting_step(shown.as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks) }
                 },
                 _ => Wait::BackSpaces,      // flush_waiting drops it
             };
