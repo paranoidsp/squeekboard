@@ -152,8 +152,9 @@ mod c {
                 _ => return,
             };
             if let Some((options, chosen)) = submission.choices() {
-                let (left, turned) = choices_place(offset.x, button.size.width, options.len(), width);
-                let size = Size { width: button.size.width, height: button.size.height * 1.1 };
+                let cell = choice_cell(button.size.width, options, width);
+                let (left, turned) = choices_place(offset.x, cell, options.len(), width);
+                let size = Size { width: cell, height: button.size.height * 1.1 };
                 let y = (offset.y - size.height).max(top);
                 // one ground for the whole row: no key shows between the choices
                 let ground = Button { size: Size { width: size.width * options.len() as f64, height: size.height }, label: Label::Text(Default::default()), outline_name: std::ffi::CString::new("popup").unwrap(), ..button.clone() };
@@ -256,6 +257,12 @@ pub fn choices_place(key: f64, cell: f64, count: usize, width: f64) -> (f64, boo
     ((key + cell - row).max(0.0), true)
 }
 
+/// How wide a choice is: as its key, or enough for ".com"
+pub fn choice_cell(key: f64, options: &[String], width: f64) -> f64 {
+    let wide = options.iter().any(|o| o.chars().count() > 2);
+    (if wide { key.max(68.0) } else { key }).min(width / options.len().max(1) as f64)
+}
+
 /// Which choice is under a finger at `x`
 pub fn choice_at(x: f64, key: f64, cell: f64, count: usize, width: f64) -> usize {
     let (left, turned) = choices_place(key, cell, count, width);
@@ -309,7 +316,7 @@ fn render_button_at_position(
     let hint = match &button.action {
         Action::Submit { text: Some(t), .. } if corner && hints_wanted() => t.to_str().ok()
             // (held, the comma opens a menu)
-            .and_then(|t| if t == "," { Some("\u{2699}\u{fe0e}") } else { crate::submission::symbol_when_held(t) })
+            .and_then(|t| if t == "," { Some("\u{2699}\u{fe0e}") } else if t == "." { Some("?") } else { crate::submission::symbol_when_held(t) })
             .and_then(|h| std::ffi::CString::new(h).ok()),
         _ => None,
     };

@@ -85,10 +85,11 @@
     </key>
     <key name='backspace-words' type='b'>
       <default>true</default>
-      <summary>Hold Backspace to delete words</summary>
+      <summary>Backspace takes whole words</summary>
       <description>
         squeekboard-omamobile: held for a second and a half, Backspace goes
-        on word by word. Letters only in terminals and password fields.
+        on word by word, and a slide to the left takes words when the finger
+        lifts. Letters only in terminals and password fields.
       </description>
     </key>
     <key name='hold-symbols' type='b'>
@@ -96,7 +97,8 @@
       <summary>Hold a letter for a number or symbol</summary>
       <description>
         squeekboard-omamobile: a letter key held for a moment gives the number
-        or symbol in its corner, or, slid to, an accent or another sign.
+        or symbol in its corner, or, slid to, an accent or another sign. The
+        full stop gives a question mark and other signs.
       </description>
     </key>
     <key name='copied-text' type='b'>

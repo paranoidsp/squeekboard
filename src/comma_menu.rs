@@ -72,7 +72,12 @@ pub fn watch(submission: &Rc<RefCell<Submission>>) {
     glib::timeout_add_local_once(Duration::from_millis(HOLD_MS), move || {
         let field = match submission.try_borrow_mut() {
             Ok(mut s) => match s.comma.as_mut() {
-                Some(k) if k.press == press => { k.held = true; s.field() },
+                Some(k) if k.press == press => {
+                    k.held = true;
+                    // (the full stop waits the same way, for its row of signs)
+                    if k.text.as_bytes() == b"." { s.open_signs(); return; }
+                    s.field()
+                },
                 _ => return,
             },
             Err(_) => return,

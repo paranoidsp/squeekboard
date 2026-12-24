@@ -237,6 +237,7 @@ pub mod c {
                 keyboard: ui_keyboard,
             };
 
+            let erase = layout.state.erase.take();
             // (a held letter: it is typed first, then gives way to what was chosen)
             let choice = submission.take_choice();
 
@@ -277,6 +278,7 @@ pub mod c {
                     button,
                 );
             }
+            submission.erase_lifted(erase.is_some());
             drawing::queue_redraw(ui_keyboard);
         }
 
@@ -287,6 +289,7 @@ pub mod c {
         fn squeek_layout_drop_swipe(layout: *mut Layout) {
             let layout = unsafe { &mut *layout };
             layout.state.drop_moving_swipe();
+            layout.state.erase = None;
         }
 
         /// Release all buttons but don't redraw
@@ -309,6 +312,7 @@ pub mod c {
             if let Some(space) = layout.state.space.take() {
                 layout.state.active_buttons.remove(&space.button);
             }
+            layout.state.erase = None;
             // The list must be copied,
             // because it will be mutated in the loop
             let pressed_buttons = layout.state.active_buttons.clone();
@@ -366,6 +370,9 @@ pub mod c {
                     drawing::queue_redraw(ui_keyboard);
                     unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
                     return;
+                }
+                if layout.shape.get_button(&button).map(|b| matches!(b.action, Action::Erase)).unwrap_or(false) && submission.erases_words() {
+                    layout.state.erase = Some((button.clone(), crate::erased::EraseSlide::new(point.x)));
                 }
                 let letter = layout.shape.get_button(&button).and_then(key_letter).is_some();
                 let keys = if letter && submission.swipe_wanted() { layout.swipe_keys() } else { None };
@@ -429,9 +436,23 @@ pub mod c {
                 return;
             }
 
+            if let Some((button, slide)) = &mut layout.state.erase {
+                let was = slide.sliding;
+                let other = slide.drag(point.x);
+                if slide.sliding && (was || submission.erase_slide_begins((&*button).into(), time)) {
+                    if other {
+                        submission.erase_slide(slide.words);
+                        unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
+                    }
+                    return;
+                }
+                // (an app that does not tell its text: as without it)
+                if slide.sliding { layout.state.erase = None; }
+            }
+
             // the choices of a held letter are open: the finger picks one
-            if let Some(count) = submission.choices().map(|(options, _)| options.len()) {
-                if let Some(at) = layout.choice_under(&point, count) { submission.choose(at); }
+            if let Some(at) = submission.choices().map(|(options, _)| layout.choice_under(&point, options)) {
+                if let Some(at) = at { submission.choose(at); }
                 drawing::queue_redraw(ui_keyboard);
                 drawing::redraw_last();
                 return;
@@ -804,6 +825,8 @@ pub struct LayoutState {
     swipe: Option<Swipe>,
     /// A finger on the space bar, while sliding moves the cursor
     space: Option<SpaceSlide>,
+    /// A finger on Backspace, while sliding takes words
+    erase: Option<(ButtonPosition, crate::erased::EraseSlide)>,
 }
 
 /// A touch on the space bar: a space when the finger lifts, unless it slid
@@ -1045,6 +1068,7 @@ impl Layout {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                erase: None,
             },
         }
     }
@@ -1142,13 +1166,17 @@ impl Layout {
         near
     }
 
-    /// Which of `count` choices of the held letter is under the finger
-    fn choice_under(&self, point: &c::Point, count: usize) -> Option<usize> {
+    /// Which of the choices of the held letter is under the finger
+    fn choice_under(&self, point: &c::Point, options: &[String]) -> Option<usize> {
         let (held, _) = self.state.active_buttons.iter_pressed().next()?;
         let width = self.shape.calculate_size().width;
         let mut at = None;
         self.foreach_visible_button(|offset, button, index| {
-            if index == (held.row, held.position_in_row) { at = Some(drawing::choice_at(point.x, offset.x, button.size.width, count, width)); }
+            if index == (held.row, held.position_in_row) { 
+                // over its own key: the first one
+                let over = point.x >= offset.x && point.x < offset.x + button.size.width;
+                at = Some(if over { 0 } else { drawing::choice_at(point.x, offset.x, drawing::choice_cell(button.size.width, options, width), options.len(), width) });
+            }
         });
         at
     }
@@ -1592,6 +1620,7 @@ mod test {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                erase: None,
             },
             shape: LayoutData {
                 keymaps: Vec::new(),
@@ -1674,6 +1703,7 @@ mod test {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                erase: None,
             },
             shape: LayoutData {
                 keymaps: Vec::new(),
@@ -1747,6 +1777,7 @@ mod test {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                erase: None,
             },
             shape: LayoutData {
                 keymaps: Vec::new(),
@@ -1840,7 +1871,7 @@ mod test {
     fn a_swipe_taken_over_types_nothing_rolling() {
         let button = ButtonPosition { view: "base".into(), row: 0, position_in_row: 0 };
         let keys = || crate::swipe::Keys::new(('a'..='z').enumerate().map(|(i, c)| (c, (i % 10) as f32 * 36.0, (i / 10) as f32 * 52.0)).collect::<Vec<_>>()).unwrap();
-        let state = |moving| LayoutState {
+        let state = |moving| LayoutState { erase: None,
             current_view: "base".into(), view_latched: LatchedState::Not, active_buttons: ActiveButtons(HashMap::new()),
             swipe: Some(Swipe { button: button.clone(), keys: keys(), tap: None, path: vec![(0.0, 0.0)], moving }),
             space: None,
@@ -1868,7 +1899,7 @@ mod test {
     fn a_rolling_finger_stays_on_its_key() {
         let key = |n: &str| Button { size: Size { width: 36.0, height: 52.0 }, ..make_button(n.into()) };
         let view = View::new(vec![(0.0, Row::new(vec![(0.0, key("i")), (40.0, key("o")), (80.0, key("p"))]))]);
-        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, swipe: None, space: None, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
+        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, swipe: None, space: None, erase: None, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
             keymaps: Vec::new(),
             kind: ArrangementKind::Base,
             margins: Margins { top: 0.0, left: 0.0, right: 0.0, bottom: 0.0 },
