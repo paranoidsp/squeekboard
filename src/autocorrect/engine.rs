@@ -453,6 +453,8 @@ const GAIN_MAX: f32 = 6.0;
 
 /// Both words of a lost space are among the first this many
 const COMMON: usize = 15000;
+/// ... and how much less likely two are that never stood side by side (natural log)
+const STRANGERS: f32 = 1.0;
 /// This far below the centre of its key a tap may have been for the space bar
 const LOW: f32 = 0.2;
 const LOW_SLIP: f32 = 0.3;
@@ -996,7 +998,8 @@ impl Engine {
                 // a letter alone only where it was seen: "navya" is not "navy a"
                 if c == 0.0 && (a.len() == 1 || b.len() == 1) { continue; }
                 let follows = (c + PRIOR * share) / (total + PRIOR);
-                let p = (ea.freq as f32 / self.lex.sum).ln() + follows.ln();
+                // ("tuxmanager": never side by side in our texts)
+                let p = (ea.freq as f32 / self.lex.sum).ln() + follows.ln() - if c == 0.0 { STRANGERS } else { 0.0 };
                 all.push((p, i, j, self.gain(after.as_deref(), a)));
             }
         }
