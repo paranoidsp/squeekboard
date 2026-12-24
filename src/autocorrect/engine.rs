@@ -31,46 +31,69 @@ impl Speller for super::hunspell::Hunspell {
 }
 
 struct Entry {
-    /// As it should be written ("I", "Monday", "don't")
-    display: String,
-    lower: String,
-    chars: Vec<char>,
+    /// As it should be written ("I", "Monday"), if that is not `lower`
+    written: Option<Box<str>>,
+    lower: Box<str>,
     freq: u32,
 }
 
+impl Entry {
+    fn new(word: &str, freq: u32) -> Entry {
+        let lower = word.to_lowercase().into_boxed_str();
+        Entry { written: Some(word).filter(|w| **w != *lower).map(Box::from), lower, freq: freq.max(1) }
+    }
+    fn display(&self) -> &str { self.written.as_deref().unwrap_or(&self.lower) }
+}
+
 pub struct Lexicon {
+    /// The most frequent first; the British spellings and the rarer words after them
     entries: Vec<Entry>,
     /// Indices into entries, sorted by `lower`
-    sorted: Vec<usize>,
-    by_lower: HashMap<String, usize>,
-    log_max: f32,
+    sorted: Vec<u32>,
+    /// With how many letters each begins as the one before does (in `sorted`)
+    same: Vec<u8>,
     /// All counts together
     sum: f32,
 }
 
 impl Lexicon {
+    /// "word count" lines
     pub fn parse(text: &str) -> Lexicon {
-        let mut entries = Vec::new();
-        let mut by_lower = HashMap::new();
+        let mut l = Lexicon { entries: Vec::new(), sorted: Vec::new(), same: Vec::new(), sum: 1.0 };
+        let mut seen = HashSet::new();
         for line in text.lines() {
             if line.starts_with('#') { continue; }
             let mut it = line.split_whitespace();
             let (w, f) = match (it.next(), it.next()) {
-                (Some(w), Some(f)) => (w, f.parse::<u32>().unwrap_or(1)),
-                (Some(w), None) => (w, 1),
+                (Some(w), f) => (w, f.and_then(|f| f.parse::<u32>().ok()).unwrap_or(1)),
                 _ => continue,
             };
-            let lower = w.to_lowercase();
-            if by_lower.contains_key(&lower) { continue; }
-            by_lower.insert(lower.clone(), entries.len());
-            let chars = lower.chars().collect();
-            entries.push(Entry { display: w.to_string(), lower, chars, freq: f.max(1) });
+            let e = Entry::new(w, f);
+            if seen.insert(e.lower.clone()) { l.entries.push(e); }
         }
-        let mut sorted: Vec<usize> = (0..entries.len()).collect();
-        sorted.sort_by(|a, b| entries[*a].lower.cmp(&entries[*b].lower));
-        let max = entries.iter().map(|e| e.freq).max().unwrap_or(1).max(2);
-        let sum = entries.iter().map(|e| e.freq as f32).sum::<f32>().max(1.0);
-        Lexicon { entries, sorted, by_lower, log_max: (max as f32).ln(), sum }
+        l.sort();
+        l
+    }
+
+    /// Rarer words, one line for each count: "count word word ..." (data/words/more.txt)
+    pub fn add_rarer(&mut self, text: &str) {
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            let mut it = line.split(' ');
+            let freq = match it.next().map(str::parse::<u32>) { Some(Ok(f)) => f, _ => continue };
+            let new: Vec<Entry> = it.filter(|w| self.get(w).is_none()).map(|w| Entry::new(w, freq)).collect();
+            self.entries.extend(new);
+        }
+        self.sort();
+    }
+
+    fn sort(&mut self) {
+        self.entries.shrink_to_fit();
+        let e = &self.entries;
+        self.sorted = (0..e.len() as u32).collect();
+        self.sorted.sort_by(|a, b| e[*a as usize].lower.cmp(&e[*b as usize].lower));
+        let word = |i: usize| e[self.sorted[i] as usize].lower.chars();
+        self.same = (0..e.len()).map(|i| if i == 0 { 0 } else { word(i - 1).zip(word(i)).take_while(|(a, b)| a == b).count().min(255) as u8 }).collect();
+        self.sum = e.iter().map(|e| e.freq as f32).sum::<f32>().max(1.0);
     }
 
     pub fn len(&self) -> usize { self.entries.len() }
@@ -78,46 +101,83 @@ impl Lexicon {
     /// "behaviour" next to "behavior", as common: a slip in it is mended to
     /// the spelling the owner uses
     fn add_british(&mut self) {
-        let new: Vec<(&str, u32)> = words_in(SEEN).filter(|w| w.len() > 4 && !self.by_lower.contains_key(*w)).filter_map(|w|
-            american(w).iter().filter_map(|a| self.get(a)).filter(|e| e.display == e.lower).map(|e| e.freq).max().map(|f| (w, f))).collect();
-        for (w, freq) in new {
-            self.by_lower.insert(w.to_string(), self.entries.len());
-            self.entries.push(Entry { display: w.to_string(), lower: w.to_string(), chars: w.chars().collect(), freq });
-        }
-        let e = &self.entries;
-        self.sorted = (0..e.len()).collect();
-        self.sorted.sort_by(|a, b| e[*a].lower.cmp(&e[*b].lower));
+        let new: Vec<Entry> = words_in(SEEN).filter(|w| w.len() > 4 && self.get(w).is_none()).filter_map(|w|
+            american(w).iter().filter_map(|a| self.get(a)).filter(|e| e.written.is_none()).map(|e| e.freq).max().map(|f| Entry::new(w, f))).collect();
+        self.entries.extend(new);
+        self.sort();
     }
+
+    fn from(&self, prefix: &str) -> usize { self.sorted.partition_point(|i| *self.entries[*i as usize].lower < *prefix) }
 
     fn get_ranked(&self, lower: &str) -> Option<(usize, &Entry)> {
-        self.by_lower.get(lower).map(|i| (*i, &self.entries[*i]))
+        let i = *self.sorted.get(self.from(lower))? as usize;
+        Some((i, &self.entries[i])).filter(|e| *e.1.lower == *lower)
     }
 
-    fn get(&self, lower: &str) -> Option<&Entry> {
-        self.by_lower.get(lower).map(|i| &self.entries[*i])
+    fn get(&self, lower: &str) -> Option<&Entry> { self.get_ranked(lower).map(|e| e.1) }
+
+    /// All words that begin with `prefix` (lowercase)
+    fn beginning(&self, prefix: &'_ str) -> impl Iterator<Item = &Entry> {
+        let start = self.from(prefix);
+        let n = self.sorted[start..].partition_point(|i| self.entries[*i as usize].lower.starts_with(prefix));
+        self.sorted[start..start + n].iter().map(|i| &self.entries[*i as usize])
+    }
+
+    /// Every word up to `max` away from what was typed (lowercase), as `distance`
+    /// has it. The words are in alphabetical order and those that begin the same
+    /// share that part of the sum: few of them are looked at to the end.
+    fn near<'a>(&'a self, t: &[char], costs: &Costs, max: f32, mut found: impl FnMut(&'a Entry, f32)) {
+        let n = t.len();
+        if n == 0 || n >= MAXW { return; }
+        // d[j][i]: from the first i typed letters to the first j of the word
+        let mut d = [[0f32; MAXW]; MAXW];
+        for i in 1..=n { d[0][i] = d[0][i - 1] + costs.del[i - 1]; }
+        let mut c = ['\0'; MAXW];
+        // d is right up to this row; no word that begins with the first `dead` letters of c is near
+        let (mut right, mut dead) = (0, usize::MAX);
+        for (k, i) in self.sorted.iter().enumerate() {
+            let same = self.same[k] as usize;
+            if same >= dead { continue; }
+            dead = usize::MAX;
+            right = right.min(same);
+            let e = &self.entries[*i as usize];
+            let mut m = right;
+            for ch in e.lower.chars().skip(right) {
+                m += 1;
+                if m >= MAXW { dead = m; break; }
+                c[m - 1] = ch;
+                // the first letter is right, a neighbour, swapped, missed or extra
+                if m <= 2 && c[0] != t[0] && !neighbours(t[0], c[0]) && t.get(1) != Some(&c[0]) && (m == 2 && c[1] != t[0]) { dead = 2; right = 1; break; }
+                let ins = if ch == '\'' { INDEL_APOS } else if m >= 2 && c[m - 2] == ch { INDEL_DOUBLE } else { INDEL };
+                d[m][0] = d[m - 1][0] + ins;
+                let mut least = d[m][0];
+                for i in 1..=n {
+                    let mut v = (d[m - 1][i - 1] + costs.sub(t[i - 1], i - 1, ch)).min(d[m][i - 1] + costs.del[i - 1]).min(d[m - 1][i] + ins);
+                    if i > 1 && m > 1 && t[i - 1] == c[m - 2] && t[i - 2] == ch && t[i - 1] != t[i - 2] { v = v.min(d[m - 2][i - 2] + TRANSPOSE); }
+                    d[m][i] = v;
+                    least = least.min(v);
+                }
+                right = m;
+                // (one row further: swapped letters reach back over one)
+                if least > max && d[m - 1][..=n].iter().all(|v| *v > max) { dead = m; break; }
+            }
+            if dead == usize::MAX && d[m][n] <= max { found(e, d[m][n]); }
+        }
     }
 
     /// How often each letter follows `prefix` (lowercase), as counts
     fn letters_after(&self, prefix: &str) -> aim::Next {
         let mut n = [0.0; 26];
-        let start = self.sorted.partition_point(|i| self.entries[*i].lower.as_str() < prefix);
-        for e in self.sorted[start..].iter().map(|i| &self.entries[*i]).take_while(|e| e.lower.starts_with(prefix)) {
+        for e in self.beginning(prefix) {
             if let Some(i) = letter_index(&e.lower, prefix) { n[i] += e.freq as f32; }
         }
         n
     }
 
-    fn freq_bonus(&self, freq: u32) -> f32 {
-        (freq as f32).ln().max(0.0) / self.log_max
-    }
-
     /// Entries starting with `prefix` (lowercase), the likeliest first:
     /// how common the word is, and how well it follows the one before.
     fn completions(&self, prefix: &str, after: Option<&After>, limit: usize) -> Vec<&Entry> {
-        let start = self.sorted.partition_point(|i| self.entries[*i].lower.as_str() < prefix);
-        let mut found: Vec<(f32, &Entry)> = self.sorted[start..].iter()
-            .map(|i| &self.entries[*i])
-            .take_while(|e| e.lower.starts_with(prefix))
+        let mut found: Vec<(f32, &Entry)> = self.beginning(prefix)
             .map(|e| ((e.freq as f32).ln() + after.map(|a| a.gain(&e.lower, e.freq as f32 / self.sum)).unwrap_or(0.0), e))
             .collect();
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -181,6 +241,7 @@ const TRANSPOSE: f32 = 0.4;
 
 /// Weighted optimal-string-alignment distance from what was typed
 /// to a candidate. Both lowercase. Returns > max if it exceeds max.
+#[cfg(test)]
 pub fn distance(typed: &str, cand: &str, max: f32) -> f32 {
     let t: Vec<char> = typed.chars().collect();
     let c: Vec<char> = cand.chars().collect();
@@ -190,6 +251,7 @@ pub fn distance(typed: &str, cand: &str, max: f32) -> f32 {
 const MAXW: usize = 40;
 
 /// `distance` on char slices, without allocating (words up to 39 chars)
+#[cfg(test)]
 pub fn distance_chars(t: &[char], c: &[char], max: f32) -> f32 { distance_taps(t, &Costs::new(t, &[]), c, max, &mut [[0f32; MAXW]; MAXW]) }
 
 /// What each typed letter costs to take for a-z, and to leave out: the same
@@ -217,7 +279,8 @@ impl Costs {
     }
 }
 
-/// `d` is scratch space: clearing 6 KB for each of 30,000 words took longer than the sums
+/// (what Lexicon::near has to agree with)
+#[cfg(test)]
 fn distance_taps(t: &[char], costs: &Costs, c: &[char], max: f32, d: &mut [[f32; MAXW]; MAXW]) -> f32 {
     let (n, m) = (t.len(), c.len());
     if n >= MAXW || m >= MAXW { return max + 1.0; }
@@ -352,12 +415,6 @@ const COMMON: usize = 15000;
 /// This far below the centre of its key a tap may have been for the space bar
 const LOW: f32 = 0.2;
 const LOW_SLIP: f32 = 0.3;
-
-const FREQ_WEIGHT: f32 = 0.8;
-
-/// Frequency bonus below which a word only takes cheap (neighbour/double/
-/// transposition) corrections; 0.5 is about 5000 in the subtitle counts
-const RARE_BONUS: f32 = 0.5;
 
 /// Only common names get their capital fixed ("monday" -> "Monday", "i" -> "I")
 const CASE_FIX_RANK: usize = 3000;
@@ -604,7 +661,7 @@ impl Engine {
         if let Some(e) = self.lex.get(&lower) {
             // "monday"/"i" are not right; "Monday", "MONDAY", "I" are
             let typed_cap = word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
-            if e.display == e.lower || typed_cap { return true; }
+            if e.written.is_none() || typed_cap { return true; }
         }
         self.spelled(word) || american(&lower).iter().any(|a| self.lex.get(a).is_some() || self.spelled(a))
     }
@@ -659,29 +716,20 @@ impl Engine {
         let tchars: Vec<char> = lower.chars().collect();
         let n = tchars.len();
         let max = threshold(n);
-        let mut out: Vec<(String, f32, f32)> = Vec::new();
-        let mut scratch = [[0f32; MAXW]; MAXW];
         let costs = Costs::new(&tchars, taps);
-        for e in &self.lex.entries {
-            let m = e.chars.len();
-            if m + 2 < n || m > n + 2 { continue; }
-            if e.lower == lower { continue; }
-            // the first letter is right, a neighbour, swapped, missed or extra
-            let (a, b) = (tchars[0], e.chars[0]);
-            if a != b && !neighbours(a, b) && e.chars.get(1) != Some(&a) && tchars.get(1) != Some(&b) { continue; }
+        let mut near: Vec<(&Entry, f32, f32)> = Vec::new();
+        let w = &self.weights;
+        self.lex.near(&tchars, &costs, max, |e, d| {
+            let m = e.lower.chars().count();
             // never turn a word into a name ("karvi" -> "Kari")
-            if e.display != e.lower { continue; }
-            let d = distance_taps(&tchars, &costs, &e.chars, max, &mut scratch);
-            let bonus = self.lex.freq_bonus(e.freq);
-            // a full-key edit only for a reasonably common word ("phoc" !-> "pho")
-            if d <= max && (d < 1.0 || bonus >= RARE_BONUS) {
-                out.push((e.display.clone(), d, d - FREQ_WEIGHT * bonus));
-            }
-        }
+            if m + 2 < n || m > n + 2 || e.written.is_some() || *e.lower == *lower { return; }
+            near.push((e, d, w.edit * d - w.common * (e.freq as f32 / self.lex.sum).ln()));
+        });
         // (No hunspell suggestions: they took 100-170 ms a key on a laptop for
         // every unknown prefix, 2026-12-22, and Space never applies them.)
-        out.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
-        out.truncate(24);
+        near.sort_by(|a, b| a.2.total_cmp(&b.2));
+        near.truncate(24);
+        let out: Vec<(String, f32, f32)> = near.into_iter().map(|(e, d, s)| (e.lower.to_string(), d, s)).collect();
         if !taps.is_empty() {
             *self.last_search.borrow_mut() = Some((lower, taps.to_vec(), out.clone()));
             return out;
@@ -729,7 +777,7 @@ impl Engine {
     pub fn hide(&mut self, word: &str) {
         let lower = word.to_lowercase();
         // ("The" at a sentence start is "the")
-        let word = self.lex.get(&lower).map(|e| e.display.clone()).unwrap_or(lower);
+        let word = self.lex.get(&lower).map(|e| e.display().to_string()).unwrap_or(lower);
         self.own.hide(&word);
     }
 
@@ -809,9 +857,9 @@ impl Engine {
         if contractions::is_first_person(&lower) { return self.first_person(word, ctx); }
         // known only in another case: "i" -> "I", "monday" -> "Monday"
         if let Some((rank, e)) = self.lex.get_ranked(&lower) {
-            if e.display != e.lower && word == lower && rank < CASE_FIX_RANK
+            if e.written.is_some() && word == lower && rank < CASE_FIX_RANK
                 && !self.personal.contains(&lower) {
-                return Some(e.display.clone());
+                return Some(e.display().to_string());
             }
         }
         if !self.personal.contains(&lower) {
@@ -864,8 +912,8 @@ impl Engine {
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.truncate(3);
         all.into_iter().filter_map(|(share, i, j, gain)| {
-            let second = self.lex.get(&lower[j..])?.display.clone();
-            let first = &self.lex.get(&lower[..i])?.display;
+            let second = self.lex.get(&lower[j..])?.display().to_string();
+            let first = self.lex.get(&lower[..i])?.display();
             Some(Evidence { word: format!("{} {}", apply_case(&word[..i], first), second), slip: if j > i { LOW_SLIP } else { 0.0 }, share, gain, two: true })
         }).collect()
     }
@@ -874,7 +922,7 @@ impl Engine {
     pub fn next_words(&self, prev: &str) -> Vec<String> {
         let ctx = Context { prev: Some(prev.to_string()), ..Context::bare("") };
         match self.after(&ctx) {
-            Some(a) => a.order.iter().filter_map(|w| self.lex.get(w)).filter(|e| !self.own.hides(&e.display)).map(|e| e.display.clone()).take(3).collect(),
+            Some(a) => a.order.iter().filter_map(|w| self.lex.get(w)).filter(|e| !self.own.hides(e.display())).map(|e| e.display().to_string()).take(3).collect(),
             None => Vec::new(),
         }
     }
@@ -903,8 +951,8 @@ impl Engine {
     fn completions(&self, word: &str, ctx: &Context, limit: usize) -> Vec<String> {
         let lower = word.to_lowercase();
         self.lex.completions(&lower, self.after(ctx).as_deref(), limit + 1 + self.own.hidden_like(&lower)).into_iter()
-            .filter(|e| e.lower != lower && !self.own.hides(&e.display))
-            .map(|e| apply_case(word, &e.display))
+            .filter(|e| *e.lower != *lower && !self.own.hides(e.display()))
+            .map(|e| apply_case(word, e.display()))
             .take(limit)
             .collect()
     }
@@ -980,6 +1028,25 @@ pub mod tests {
         assert_eq!(distance("hapy", "happy", 3.0), INDEL_DOUBLE);
         assert_eq!(distance("helllo", "hello", 3.0), INDEL_DOUBLE);
         assert!(distance("abcdef", "zzzzzz", 1.0) > 1.0);
+    }
+
+    #[test]
+    fn near_is_the_same_as_word_by_word() {
+        let l = Lexicon::parse(include_str!("../../data/words/en.txt"));
+        for t in ["teh", "rigt", "oncel", "amazig", "recieve", "xqwz", "ab", "accomodation", "don't", "iwll"] {
+            let chars: Vec<char> = t.chars().collect();
+            let (a, max) = (chars[0], threshold(chars.len()));
+            let mut got = HashMap::new();
+            l.near(&chars, &Costs::new(&chars, &[]), max, |e, d| { got.insert(e.lower.to_string(), d); });
+            let mut n = 0;
+            for e in &l.entries {
+                let c: Vec<char> = e.lower.chars().collect();
+                if a != c[0] && !neighbours(a, c[0]) && c.get(1) != Some(&a) && chars.get(1) != Some(&c[0]) { continue; }
+                let d = distance_chars(&chars, &c, max);
+                if d <= max { n += 1; assert!(got.get(&*e.lower).map(|g| (g - d).abs() < 1e-4).unwrap_or(false), "{} {} {} {:?}", t, e.lower, d, got.get(&*e.lower)); }
+            }
+            assert!(got.len() >= n);
+        }
     }
 
     #[test]
