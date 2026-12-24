@@ -476,6 +476,24 @@ impl Tracker {
         !self.declined.is_empty() && self.declined.contains(&text.to_lowercase())
     }
 
+    /// An "i" that stands alone so far, or "i." after a word, and what it is
+    /// if nothing is added to it
+    pub fn lone_i(&self, engine: &Engine, text: &str) -> Option<String> {
+        if self.is_declined("i") || self.is_declined("i.") || self.swiped.is_some() { return None; }
+        match self.token.as_str() {
+            "i" => engine.first_person("i", &Context::bare("i")),
+            "i." => self.lone_i_with_stop(engine, text),
+            _ => None,
+        }
+    }
+
+    /// "i." at the end of `text`, after a word: a list begins with it otherwise
+    pub fn lone_i_with_stop(&self, engine: &Engine, text: &str) -> Option<String> {
+        if self.is_declined("i") || self.is_declined("i.") { return None; }
+        engine.first_person("i", &Context::bare("i"))?;
+        contractions::with_next_word(text).filter(|(old, _)| old == "i.").map(|(_, new)| new)
+    }
+
     /// Space after the word that shows what the ambiguous one before it was
     /// ("its a" -> "it's a"). This edits a word finished earlier, so it needs
     /// the app's own text to end with both words: no text, no change.
