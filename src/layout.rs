@@ -292,6 +292,13 @@ pub mod c {
             layout.state.erase = None;
         }
 
+        /// The next finger is down, and the lift of the one before never came
+        #[no_mangle]
+        pub extern "C"
+        fn squeek_layout_finger_gone(submission: CSubmission) {
+            submission.clone_ref().borrow_mut().finger_gone();
+        }
+
         #[no_mangle]
         pub extern "C"
         fn squeek_layout_is_swiping(layout: *const Layout) -> glib::ffi::gboolean {

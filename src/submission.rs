@@ -363,8 +363,6 @@ pub struct Submission {
     /// The comma key is down: a tap, or a hold that opens the menu
     pub comma: Option<crate::comma_menu::HeldComma>,
     comma_presses: u32,
-    /// For the letter above the finger
-    symbol_shown: Option<&'static str>,
     /// A letter held long enough: what it can become
     choices: Option<Choices>,
     /// The text copied last
@@ -888,8 +886,6 @@ struct HeldLetter {
     field: Option<u32>,
     since: std::time::Instant,
     watched: bool,
-    /// False while swiping is on: the letter comes when the finger lifts
-    typed: bool,
 }
 
 const HOLD_MS: u128 = 420;
@@ -958,7 +954,6 @@ impl Submission {
             held_letter: None,
             comma: None,
             comma_presses: 0,
-            symbol_shown: None,
             choices: None,
             clip: Default::default(),
             swaps_letter: false,
@@ -1003,6 +998,13 @@ impl Submission {
     /// The finger lifts: apply_choice() once the letter itself is typed
     pub fn take_choice(&mut self) -> Option<Choices> { self.choices.take() }
 
+    /// The finger on the key is long gone, only nobody told: its letter stays
+    pub fn finger_gone(&mut self) {
+        self.choices = None;
+        self.held_letter = None;
+        self.erasing = None;
+    }
+
     pub fn apply_choice(&mut self, c: Choices) {
         if c.letter != "." { self.swap_letter(&c.letter, &c.options[c.at], c.field); return; }
         // the full stop itself was never typed
@@ -1025,15 +1027,13 @@ impl Submission {
     /// A letter key went down that types only when the finger lifts (swiping)
     pub fn letter_down(&mut self, key: KeyStateId, letter: &str) {
         self.choices = None;
-        self.held_letter = self.held(key, letter).map(|h| HeldLetter { typed: false, ..h });
+        self.held_letter = self.held(key, letter);
     }
 
     fn held(&self, key: KeyStateId, letter: &str) -> Option<HeldLetter> {
         if symbol_when_held(letter).is_none() || !self.holds_symbols() { return None; }
-        Some(HeldLetter { key, letter: letter.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false, typed: true })
+        Some(HeldLetter { key, letter: letter.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false })
     }
-
-    pub fn symbol_shown(&self) -> Option<&'static str> { self.symbol_shown }
 
     /// Is what is typed here not for others to see?
     pub fn is_secret_field(&self) -> bool {
@@ -1769,7 +1769,6 @@ impl Submission {
         let erase = matches!(data, SubmitData::Erase);
         // another key while BackSpace or a letter is down: that one is not held
         self.erasing = None;
-        self.symbol_shown = None;
         self.choices = None;
         self.sliding = None;
         // (the finger slid from BackSpace and lifted a moment ago)
@@ -1891,16 +1890,11 @@ impl Submission {
     fn letter_held(&mut self) {
         match &self.held_letter { Some(h) if h.since.elapsed().as_millis() >= HOLD_MS => {}, _ => return };
         let held = match self.held_letter.take() { Some(h) => h, None => return };
+        // (what it becomes is decided when the finger lifts, also with one
+        // symbol only: a finger whose lift got lost chooses nothing)
         let options = choices_when_held(&held.letter);
-        if options.len() > 1 || !held.typed {
-            self.choices = Some(Choices { letter: held.letter, field: held.field, options, at: 0 });
-            crate::drawing::redraw_last();
-            return;
-        }
-        if let Some(symbol) = symbol_when_held(&held.letter) {
-            if self.swap_letter(&held.letter, symbol, held.field) { self.symbol_shown = Some(symbol); }
-            crate::drawing::redraw_last();
-        }
+        self.choices = Some(Choices { letter: held.letter, field: held.field, options, at: 0 });
+        crate::drawing::redraw_last();
     }
 
     /// `with` takes the place of the letter just typed

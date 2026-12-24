@@ -167,7 +167,6 @@ mod c {
                 }
                 return;
             }
-            let label = submission.symbol_shown().and_then(|s| std::ffi::CString::new(s).ok()).unwrap_or(label);
             let (at, size) = popup_place(offset, &button.size, width, top);
             let popup = Button { size, label: Label::Text(label), outline_name: std::ffi::CString::new("popup").unwrap(), ..button.clone() };
             render_button_at_position(renderer, &cr, at, &popup, keyboard::PressType::Pressed, LockedStyle::Free, false);

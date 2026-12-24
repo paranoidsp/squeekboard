@@ -49,6 +49,10 @@
 /// More than a finger makes in TRAIL_US (240 events a second)
 #define TRAIL_POINTS 128
 
+/// A key held for a symbol while the next one goes down: long after the symbol
+/// showed up (420 ms), that finger is not there any more
+#define FINGER_GONE_US (1000 * 1000)
+
 typedef struct _EekGtkKeyboardPrivate
 {
     EekRenderer *renderer; // owned, nullable
@@ -62,6 +66,7 @@ typedef struct _EekGtkKeyboardPrivate
     Layout *keyboard; // unowned reference; it's kept in server-context
 
     GdkEventSequence *sequence; // unowned reference
+    gint64 sequence_since; // when it came down, monotonic, us
     LfbEvent *event;
 
     gulong kb_signal;
@@ -422,8 +427,17 @@ handle_touch_event (GtkWidget     *widget,
        sequence. */
     if (event->type == GDK_TOUCH_BEGIN) {
         drop_swipe(self);
+        // A finger that comes down twice has lifted in between, and the
+        // compositor told somebody else. So has, most likely, one that is
+        // "down" for this long while the next finger types.
+        gint64 now = g_get_monotonic_time ();
+        if (priv->sequence && (priv->sequence == event->sequence
+                || now - priv->sequence_since > FINGER_GONE_US)) {
+            squeek_layout_finger_gone (priv->submission);
+        }
         release(self, event->time);
         priv->sequence = event->sequence;
+        priv->sequence_since = now;
         depress(self, event->x, event->y, event->time);
         return TRUE;
     }
