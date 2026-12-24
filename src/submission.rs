@@ -1000,7 +1000,8 @@ impl Submission {
 
     /// The finger on the key is long gone, only nobody told: its letter stays
     pub fn finger_gone(&mut self) {
-        self.choices = None;
+        let choices = self.choices.take();
+        if let Some(k) = &mut self.comma { k.finger_gone(choices.as_ref().map(|c| &c.letter[..])); }
         self.held_letter = None;
         self.erasing = None;
     }
