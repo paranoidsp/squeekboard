@@ -496,7 +496,11 @@ pub mod c {
                 let (dx, up) = (point.x - waits.x, waits.y - point.y);
                 match waits.slides {
                     Some(options) => if dx.abs() > ROW_SLIDES {
-                        submission.open_choices(options.iter().map(|o| o.to_string()).collect());
+                        let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+                        // (a quick finger is over its choice already, and may not move again)
+                        let at = layout.choice_under(&point, &options);
+                        submission.open_choices(options);
+                        if let Some(at) = at { submission.choose(at); }
                         drawing::queue_redraw(ui_keyboard);
                     },
                     None => if !waits.repeats && up > REPEATS_UP && up > dx.abs() {
