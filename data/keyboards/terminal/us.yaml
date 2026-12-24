@@ -18,18 +18,20 @@ outlines:
     spaceline-symbols:   { width: 131.333, height: 52 }
     pad:                 { width: 80.820, height: 52 }
     pad-low:             { width: 57.728, height: 52 }
-    term-key:            { width: 42.094, height: 32 }
-    term-narrow:         { width: 33.675, height: 32 }
-    small-row:           { width: 39.287, height: 32 }
+    term-esc:            { width: 63.848, height: 32 }
+    term-ctrl:           { width: 43.037, height: 32 }
+    term-key:            { width: 36.369, height: 32 }
+    term-arrow:          { width: 39.501, height: 32 }
+    small-row:           { width: 37.413, height: 32 }
     action:              { width: 67.350, height: 52 }
     halfwidth:           { width: 20.205, height: 52 }
 
 views:
     base:
         - "Mic Paste Emoji Hide"
-        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
+        - "Esc-small Tab-small Ctrl Alt :-small /-small {-small |-small ↑ ↓"
         - "q w e r t y u i o p"
-        - ".-thin a s d f g h j k l --thin"
+        - "quote-thin a s d f g h j k l --thin"
         - "show_upper z x c v b n m BackSpace"
         - "show_numbers comma space-letters . Return-letters"
     upper:
@@ -41,21 +43,21 @@ views:
         - "show_numbers comma space-letters . Return-letters"
     numbers:
         - "Mic Paste Emoji Hide"
-        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
+        - "Esc-small Tab-small Ctrl Alt :-small /-small {-small |-small ↑ ↓"
         - "1 2 3 4 5 6 7 8 9 0"
         - "@ # $ _ & - + ( ) /"
         - "show_symbols * \" ' : ; ! ? BackSpace"
         - "show_letters comma show_numpad space-symbols . Return-letters"
     symbols:
         - "Mic Paste Emoji Hide"
-        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
+        - "Esc-small Tab-small Ctrl Alt :-small /-small {-small |-small ↑ ↓"
         - "~ ` | • √ π ÷ × § Δ"
         - "£ ¢ € ¥ ^ ° = { } \\"
         - "show_numbers_from_symbols % © ® ™ ✓ [ ] BackSpace"
         - "show_letters <-large show_numpad space-symbols >-large Return-letters"
     numpad:
         - "Mic Paste Emoji Hide"
-        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
+        - "Esc-small Tab-small Ctrl Alt :-small /-small {-small |-small ↑ ↓"
         - "+-pad 1-pad 2-pad 3-pad %-pad"
         - "--pad 4-pad 5-pad 6-pad space-pad"
         - "*-pad 7-pad 8-pad 9-pad BackSpace-pad"
@@ -266,7 +268,7 @@ buttons:
         outline: "action"
         keysym: "Escape"
     "Esc-small":
-        outline: "term-key"
+        outline: "term-esc"
         keysym: "Escape"
         label: "Esc"
     "Tab":
@@ -309,36 +311,30 @@ buttons:
         outline: "small-row"
         keysym: "Page_Down"
         label: "Pg↓"
-    "←":
-        outline: "term-narrow"
-        keysym: "Left"
     "Left":
         outline: "action"
         keysym: "Left"
         label: "←"
     "↑":
-        outline: "term-narrow"
+        outline: "term-arrow"
         keysym: "Up"
     "Up":
         outline: "action"
         keysym: "Up"
         label: "↑"
     "↓":
-        outline: "term-narrow"
+        outline: "term-arrow"
         keysym: "Down"
     "Down":
         outline: "action"
         keysym: "Down"
         label: "↓"
-    "→":
-        outline: "term-narrow"
-        keysym: "Right"
     "Right":
         outline: "action"
         keysym: "Right"
         label: "→"
     "Ctrl":
-        outline: "term-key"
+        outline: "term-ctrl"
         modifier: "Control"
         label: "Ctrl"
     "Alt":
@@ -358,18 +354,21 @@ buttons:
     "|-thin":
         outline: "halfwidth"
         text: "|"
-    ".-thin":
+    "quote-thin":
         outline: "halfwidth"
-        text: "."
-    "|-small":
-        outline: "term-narrow"
-        text: "|"
-    "~-small":
-        outline: "term-narrow"
-        text: "~"
+        text: "\""
+    ":-small":
+        outline: "term-key"
+        text: ":"
     "/-small":
-        outline: "term-narrow"
+        outline: "term-key"
         text: "/"
+    "{-small":
+        outline: "term-key"
+        text: "{"
+    "|-small":
+        outline: "term-key"
+        text: "|"
     show_actions:
         action:
             set_view: "actions"

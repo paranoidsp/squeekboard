@@ -381,6 +381,13 @@ pub struct Submission {
     imservice: Option<Box<IMService>>,
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
+    /// Those that stay on after the next key
+    modifiers_locked: HashSet<Modifier>,
+    modifiers_field: Option<u32>,
+    /// When a modifier was switched on: a second tap soon after locks it
+    modifier_tapped: Option<(Modifier, std::time::Instant)>,
+    /// A letter that is typed again and again while its finger stays above it
+    repeats: Option<Repeats>,
     held_letter: Option<HeldLetter>,
     /// The comma key is down: a tap, or a hold that opens the menu
     pub comma: Option<crate::comma_menu::HeldComma>,
@@ -908,6 +915,49 @@ fn signs_of_the_stop(purpose: imservice::ContentPurpose) -> &'static [&'static s
     }
 }
 
+/// What the keys of a terminal's extra row give to a finger that slides
+/// sideways, by the name of the key; the first one is the key itself
+const ROW_CHOICES: &[(&[u8], &[&str])] = &[
+    (b"Tab-small", &["\u{21e5}", BACKTAB]),
+    (b"Ctrl", &["^", "^C", "^R", "^D", "^U", "^W", "^Z"]),
+    (b":-small", &[":", "$", "*", "%", "^"]), (b"/-small", &["/", "?", "\\", "~", "`"]),
+    (b"{-small", &["{", "}", "[", "]"]), (b"|-small", &["|", "=", "<", ">"]),
+];
+/// Shift and Tab
+pub const BACKTAB: &str = "\u{21e4}";
+
+pub fn row_choices(name: &[u8]) -> Option<&'static [&'static str]> {
+    ROW_CHOICES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+}
+
+/// The letter of a choice like "^C"
+pub fn control_letter(choice: &str) -> Option<char> {
+    let mut c = choice.strip_prefix('^')?.chars();
+    c.next().filter(|_| c.next().is_none()).map(|l| l.to_ascii_lowercase())
+}
+
+struct Repeats { letter: CString, field: Option<u32>, watched: bool }
+
+/// As often as a keyboard with keys: 30 a second
+const REPEAT_MS: u64 = 33;
+
+fn watch_repeats(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
+    match submission.try_borrow_mut() {
+        Ok(mut s) => match s.repeats.as_mut() {
+            Some(r) if !r.watched => r.watched = true,
+            _ => return,
+        },
+        Err(_) => return,
+    }
+    let submission = submission.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(REPEAT_MS), move || {
+        match submission.try_borrow_mut() {
+            Ok(mut s) => glib::ControlFlow::from(s.repeat_letter()),
+            Err(_) => glib::ControlFlow::Continue,
+        }
+    });
+}
+
 /// The choices of a held letter are open until the finger lifts
 pub struct Choices {
     letter: String,
@@ -916,16 +966,24 @@ pub struct Choices {
     at: usize,
 }
 
+impl Choices {
+    pub fn chosen(&self) -> &str { &self.options[self.at] }
+    pub fn is_first(&self) -> bool { self.at == 0 }
+}
+
 /// A letter key that is down
 struct HeldLetter {
     key: KeyStateId,
     letter: String,
     /// The text field it was pressed in
     field: Option<u32>,
+    options: Vec<String>,
     since: std::time::Instant,
     watched: bool,
 }
 
+/// Two taps on Ctrl or Alt within this time keep it on
+const LOCK_MS: u128 = 400;
 const HOLD_MS: u128 = 420;
 
 fn watch_letter(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
@@ -953,6 +1011,7 @@ impl Drop for WatchHeldOnDrop {
         watch_cursor(&self.0);
         watch_erase(&self.0);
         watch_letter(&self.0);
+        watch_repeats(&self.0);
         crate::comma_menu::watch(&self.0);
     }
 }
@@ -985,6 +1044,10 @@ impl Submission {
         Submission {
             imservice,
             modifiers_active: Vec::new(),
+            modifiers_locked: HashSet::new(),
+            modifiers_field: None,
+            modifier_tapped: None,
+            repeats: None,
             erasing: None,
             erased: None,
             slid: None,
@@ -1043,6 +1106,7 @@ impl Submission {
         if let Some(k) = &mut self.comma { k.finger_gone(choices.as_ref().map(|c| &c.letter[..])); }
         self.held_letter = None;
         self.erasing = None;
+        self.repeats = None;
     }
 
     pub fn apply_choice(&mut self, c: Choices) {
@@ -1073,8 +1137,75 @@ impl Submission {
     }
 
     fn held(&self, key: KeyStateId, letter: &str) -> Option<HeldLetter> {
-        if choices_when_held(letter).is_empty() || !self.holds_symbols() { return None; }
-        Some(HeldLetter { key, letter: letter.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false })
+        let options = choices_when_held(letter);
+        if options.is_empty() || !self.holds_symbols() { return None; }
+        Some(HeldLetter { key, letter: letter.to_string(), options, field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false })
+    }
+
+    /// In a terminal a key that can become something else is typed when the
+    /// finger lifts: a letter typed first and taken back with a BackSpace is a
+    /// command in vim ("d", then "$"). A modifier makes no signs.
+    pub fn types_at_lift(&self) -> bool {
+        self.modifiers_active.is_empty() && self.in_terminal()
+    }
+
+    pub fn in_terminal(&self) -> bool {
+        self.imservice.as_ref().map(|im| im.is_active() && im.purpose() == imservice::ContentPurpose::Terminal).unwrap_or(false)
+    }
+
+    /// Such a key went down; held, it opens its choices
+    pub fn key_waits(&mut self, key: KeyStateId, options: Vec<String>) {
+        self.erasing = None;
+        self.choices = None;
+        self.repeats = None;
+        self.held_letter = None;
+        if options.is_empty() || !self.holds_symbols() { return; }
+        self.held_letter = Some(HeldLetter { key, letter: String::new(), options, field: self.field(), since: std::time::Instant::now(), watched: false });
+    }
+
+    /// The finger slid off a key of the terminal's extra row
+    pub fn open_choices(&mut self, options: Vec<String>) {
+        self.held_letter = None;
+        self.choices = Some(Choices { letter: String::new(), field: self.field(), options, at: 0 });
+    }
+
+    /// A finger that slid up from a letter stays there. (`letter`: as typed)
+    pub fn repeat(&mut self, letter: Option<&CString>) {
+        self.held_letter = None;
+        self.repeats = letter.map(|l| Repeats { letter: l.clone(), field: self.field(), watched: false });
+    }
+
+    /// Goes on until the finger lifts or the field is another one
+    fn repeat_letter(&mut self) -> bool {
+        let (letter, field) = match &self.repeats { Some(r) => (r.letter.clone(), r.field), None => return false };
+        let sent = field.is_some() && field == self.field()
+            && self.imservice.as_mut().map(|im| im.commit_string(&letter).and_then(|()| im.commit()).is_ok()).unwrap_or(false);
+        if !sent { self.repeats = None; }
+        sent
+    }
+
+    /// What a finger chose on a key that had typed nothing yet
+    pub fn type_choice(&mut self, key: KeyStateId, choice: &Choices, keycodes: &Vec<KeyCode>, modifier: Option<Modifier>, time: Timestamp) {
+        // (not into a field that came up under the finger)
+        if choice.field.is_none() || choice.field != self.field() { return; }
+        match modifier {
+            Some(m) => {
+                if keycodes.is_empty() { return; }
+                let (active, locked) = (self.modifiers_active.clone(), self.modifiers_locked.clone());
+                if !self.is_modifier_active(m) { self.modifiers_active.push((key.clone(), m)); }
+                self.update_modifiers();
+                self.press(key.clone(), SubmitData::Keycodes, keycodes, time);
+                self.handle_release(key, time);
+                self.modifiers_active = active;
+                self.modifiers_locked = locked;
+                self.update_modifiers();
+            },
+            None => if let Ok(sign) = CString::new(choice.chosen()) {
+                self.press(key.clone(), SubmitData::Text(&sign), &Vec::new(), time);
+                self.held_letter = None;
+                self.handle_release(key, time);
+            },
+        }
     }
 
     /// Is what is typed here not for others to see?
@@ -1432,6 +1563,8 @@ impl Submission {
     /// The code from an SMS came, went, or may be shown now
     pub fn show_code(&mut self) {
         let (field, secret) = (self.field(), self.is_secret_field());
+        // Ctrl was meant for the app it was tapped in
+        if self.modifiers_field != field { self.clear_all_modifiers(); }
         let code = self.codes.pick(field);
         let ac = match &mut self.autocorrect { Some(ac) => ac, None => return };
         ac.drop_old_strip(field, secret);
@@ -1936,8 +2069,7 @@ impl Submission {
         let held = match self.held_letter.take() { Some(h) => h, None => return };
         // (what it becomes is decided when the finger lifts, also with one
         // symbol only: a finger whose lift got lost chooses nothing)
-        let options = choices_when_held(&held.letter);
-        self.choices = Some(Choices { letter: held.letter, field: held.field, options, at: 0 });
+        self.choices = Some(Choices { letter: held.letter, field: held.field, options: held.options, at: 0 });
         crate::drawing::redraw_last();
     }
 
@@ -1968,6 +2100,7 @@ impl Submission {
         self.held_letter = None;
         self.choices = None;
         self.sliding = None;
+        self.repeats = None;
     }
 
     /// The field and its text on both sides of the cursor
@@ -2183,7 +2316,31 @@ impl Submission {
                 },
             }
         };
+        self.next_key_was();
     }
+
+    /// Ctrl and Alt are for one key, unless they are locked
+    fn next_key_was(&mut self) {
+        if self.modifiers_active.iter().all(|(_, m)| self.modifiers_locked.contains(m)) { return; }
+        let locked = &self.modifiers_locked;
+        self.modifiers_active.retain(|(_, m)| locked.contains(m));
+        self.update_modifiers();
+    }
+
+    /// Off, for the next key, or (tapped twice) until the next tap
+    pub fn tap_modifier(&mut self, key_id: KeyStateId, modifier: Modifier, time: Timestamp) {
+        let twice = self.modifier_tapped.take().map(|(m, at)| m == modifier && at.elapsed().as_millis() < LOCK_MS).unwrap_or(false);
+        if !self.is_modifier_active(modifier) {
+            self.handle_add_modifier(key_id, modifier, time);
+            self.modifier_tapped = Some((modifier, std::time::Instant::now()));
+        } else if twice {
+            self.modifiers_locked.insert(modifier);
+        } else {
+            self.handle_drop_modifier(key_id, modifier, time);
+        }
+    }
+
+    pub fn is_modifier_locked(&self, modifier: Modifier) -> bool { self.modifiers_locked.contains(&modifier) }
     
     pub fn handle_add_modifier(
         &mut self,
@@ -2191,6 +2348,7 @@ impl Submission {
         modifier: Modifier, _time: Timestamp,
     ) {
         self.modifiers_active.push((key_id, modifier));
+        self.modifiers_field = self.field();
         self.update_modifiers();
     }
 
@@ -2201,6 +2359,7 @@ impl Submission {
         _time: Timestamp,
     ) {
         vec_remove(&mut self.modifiers_active, |(_, m)| *m == modifier);
+        self.modifiers_locked.remove(&modifier);
         self.update_modifiers();
     }
 
@@ -2236,6 +2395,7 @@ impl Submission {
             return;
         }
         self.modifiers_active = Vec::new();
+        self.modifiers_locked.clear();
         self.virtual_keyboard.set_modifiers_state(Modifiers::empty())
     }
 
@@ -2266,12 +2426,13 @@ impl Submission {
     fn select_keymap(&mut self, idx: usize, time: Timestamp) {
         if self.keymap_idx != Some(idx) {
             self.keymap_idx = Some(idx);
-            let modifiers = self.modifiers_active.clone();
+            let (modifiers, locked) = (self.modifiers_active.clone(), self.modifiers_locked.clone());
             self.clear_all_modifiers();
             self.release_all_virtual_keys(time);
             let keymap = &self.keymap_fds[idx];
             self.virtual_keyboard.update_keymap(keymap);
             self.modifiers_active = modifiers;
+            self.modifiers_locked = locked;
             self.update_modifiers();
         }
     }
@@ -2331,6 +2492,14 @@ mod pending_tests {
         assert_eq!(choices_when_held("$")[1], "\u{20b9}");
         assert_eq!(choices_when_held("-"), ["-", "\u{2013}", "\u{2014}", "\u{b7}"]);
         assert_eq!(choices_when_held("M"), ["?", "/", "\u{bf}", "\u{b5}"]);
+    }
+
+    #[test]
+    fn the_extra_row_of_a_terminal() {
+        let all: String = [":-small", "/-small", "{-small", "|-small"].iter().flat_map(|k| row_choices(k.as_bytes()).unwrap().iter().copied()).collect();
+        assert_eq!(all, ":$*%^/?\\~`{}[]|=<>");
+        assert_eq!((row_choices(b"q"), control_letter("^R"), control_letter("^"), control_letter("^^x")), (None, Some('r'), None, None));
+        for (_, c) in ROW_CHOICES { assert!(c.len() > 1 && c.iter().all(|c| c.chars().count() <= 2)); }
     }
 
     #[test]

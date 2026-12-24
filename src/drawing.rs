@@ -92,6 +92,7 @@ mod c {
         let submission = submission.borrow();
         let cr = unsafe { cairo::Context::from_raw_none(cr) };
         let active_modifiers = submission.get_active_modifiers();
+        let locked = |a: &Action| matches!(a, Action::ApplyModifier(m) if submission.is_modifier_locked(*m));
         let hides_presses = submission.hides_presses();
 
         layout.foreach_visible_button(|offset, button, (row, position_in_row)| {
@@ -104,12 +105,13 @@ mod c {
                 position_in_row,
             });
 
-            let locked = LockedStyle::from_action(
+            let locked_style = LockedStyle::from_action(
                 &button.action,
                 &active_modifiers,
                 layout.get_view_latched(),
                 &layout.state.current_view,
             );
+            let locked = if locked(&button.action) { LockedStyle::Locked } else { locked_style };
             let pressed = if hides_presses { keyboard::PressType::Released } else { state.pressed };
             if pressed == keyboard::PressType::Pressed
                 || locked != LockedStyle::Free
@@ -148,6 +150,7 @@ mod c {
             let at = ButtonPosition { view: layout.state.current_view.clone(), row, position_in_row };
             if layout.state.active_buttons.get(&at).pressed != keyboard::PressType::Pressed { return; }
             let label = match (&button.action, &button.label) {
+                (_, Label::Text(l)) if submission.choices().is_some() => l.clone(),
                 (Action::Submit { text: Some(t), .. }, Label::Text(l)) if has_popup(t.to_str().unwrap_or("")) => l.clone(),
                 _ => return,
             };
@@ -238,8 +241,8 @@ impl LockedStyle {
             LatchedState::FromView(view) => !action.has_locked_appearance_from(view),
         };
         match (active_mod, active_view, latched_button) {
-            // Modifiers don't latch.
-            (true, _, _) => LockedStyle::Locked,
+            // (for the next key; the caller knows of those that are locked)
+            (true, _, _) => LockedStyle::Latched,
             (false, true, false) => LockedStyle::Locked,
             (false, true, true) => LockedStyle::Latched,
             _ => LockedStyle::Free,
@@ -330,6 +333,9 @@ fn render_button_at_position(
     };
 
     let hint = match &button.action {
+        // (a terminal's extra row: what the first step of a slide gives)
+        _ if corner && crate::submission::row_choices(button.name.to_bytes()).is_some() =>
+            crate::submission::row_choices(button.name.to_bytes()).and_then(|c| std::ffi::CString::new(c[1]).ok()),
         Action::Submit { text: Some(t), .. } if corner && hints_wanted() => t.to_str().ok()
             // (held, the comma opens a menu)
             .and_then(|t| if t == "," || crate::comma_menu::opens_menu(button.name.to_bytes()) { Some("\u{2699}\u{fe0e}") } else if t == "." { Some("?") } else { crate::submission::symbol_when_held(t) })
