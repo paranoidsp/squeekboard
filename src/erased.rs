@@ -26,8 +26,8 @@ pub struct Erased {
     /// Going down, Backspace took a correction back: `left` is from after that,
     /// this from before it
     pub was: Option<String>,
-    /// ... and that edit has gone out
-    pub undone: bool,
+    /// ... and that edit went out at this report of the app
+    pub undone: Option<u32>,
     /// The finger is up and the strip may offer it
     pub offered: bool,
     /// Our deletion went out, at this report of the app, and left this. (Qt 6
@@ -56,8 +56,8 @@ impl Erased {
 
     /// The app's last word is from before that edit, or from between its two
     /// halves (the key, then the word)
-    pub fn told_before_edit(&self, left: &str) -> bool {
-        self.undone && self.was.as_ref().and_then(|w| w.strip_prefix(left)).map(|rest| rest.chars().count() <= 1).unwrap_or(false)
+    pub fn told_before_edit(&self, left: &str, serial: u32) -> bool {
+        self.undone == Some(serial) && self.was.as_ref().and_then(|w| w.strip_prefix(left)).map(|rest| rest.chars().count() <= 1).unwrap_or(false)
     }
 
     /// Backspace took back a correction: `deleted` became `insert`
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn what_can_come_back() {
-        let mut e = Erased { field: 1, left: "ok so weird one".into(), right: " now".into(), since: Instant::now(), was: None, undone: false, offered: true, ours: None, words: false, settled: None };
+        let mut e = Erased { field: 1, left: "ok so weird one".into(), right: " now".into(), since: Instant::now(), was: None, undone: None, offered: true, ours: None, words: false, settled: None };
         assert_eq!(e.gone("ok so ", " now"), Some("weird one"));
         assert_eq!(e.gone("ok so weird on", " now"), None, "one letter");
         assert_eq!(e.gone("ok so ", ""), None, "the text after it is another");
@@ -140,12 +140,12 @@ mod tests {
 
     #[test]
     fn a_correction_taken_back_on_the_way() {
-        let mut e = Erased { field: 1, left: "ok one two because ".into(), right: "".into(), since: Instant::now(), was: None, undone: false, offered: true, ours: None, words: false, settled: None };
+        let mut e = Erased { field: 1, left: "ok one two because ".into(), right: "".into(), since: Instant::now(), was: None, undone: None, offered: true, ours: None, words: false, settled: None };
         e.taken_back("because ", "becuase ");
         assert!(e.follows("ok one two becuase ", "") && e.follows("ok one two because ", "") && !e.follows("ok one two bec", " x"));
         assert_eq!(e.gone("ok one ", ""), Some("two because "), "it comes back mended");
-        assert!(!e.told_before_edit("ok one two because "), "not sent yet");
-        e.undone = true;
-        assert!(e.told_before_edit("ok one two because ") && e.told_before_edit("ok one two because") && !e.told_before_edit("ok one two becuase "));
+        assert!(!e.told_before_edit("ok one two because ", 7), "not sent yet");
+        e.undone = Some(7);
+        assert!(e.told_before_edit("ok one two because ", 7) && e.told_before_edit("ok one two because", 7) && !e.told_before_edit("ok one two becuase ", 7) && !e.told_before_edit("ok one two because ", 8));
     }
 }
