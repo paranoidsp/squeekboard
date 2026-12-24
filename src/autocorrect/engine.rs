@@ -320,7 +320,7 @@ fn distance_taps(t: &[char], costs: &Costs, c: &[char], max: f32, d: &mut [[f32;
 /// "ok" -> "oi" on the 7T (2026-12-22, regression osk-autocorrect-ok-to-oi).
 /// Each was checked against data/words/en.txt and en_US.dic.
 pub const CHAT_WORDS: &[&str] = &[
-    "ok", "lol", "omg", "btw", "pls", "plz", "thx", "ty", "np", "idk", "imo", "brb", "tbh", "fyi",
+    "ok", "lol", "omg", "btw", "pls", "plz", "thx", "ty", "np", "idk", "imo", "brb", "tbh", "fyi", "stan",
     "hmm", "hmmm", "hmmmm", "ohh", "ahh", "aww", "umm", "ugh", "yay", "yep", "yup", "nope", "haha", "hahaha", "hehe",
 ];
 
@@ -329,6 +329,14 @@ pub const CHAT_WORDS: &[&str] = &[
 /// Indian names collected by hand. Never corrected, never offered.
 const SEEN: &str = include_str!("../../data/words/seen.txt");
 const EXTRA: &str = include_str!("../../data/words/extra.txt");
+const PEOPLE: &str = include_str!("../../data/words/people.txt");
+
+/// Nothing is ever changed into one of these; typed, they stay
+fn rude(word: &str) -> bool {
+    const BEGIN: &[&str] = &["fuck", "motherf", "shit", "bullsh", "bitch", "cunt", "whore", "slut", "nigg", "fagg", "wank", "twat", "asshole", "arsehole", "jackass", "dumbass", "cocksuck", "dickhead", "penis", "vagina", "porn", "blowjob", "handjob", "jizz", "dildo", "pussy", "pussies", "titties", "rapist", "bastard"];
+    const WHOLE: &[&str] = &["ass", "asses", "arse", "arses", "cock", "cocks", "dick", "dicks", "cum", "cums", "tit", "tits", "boob", "boobs", "fag", "fags", "piss", "pissed", "pissing", "prick", "pricks", "rape", "raped", "rapes", "raping", "horny", "anal", "anus", "boner", "retard", "retards", "retarded", "spic", "kike", "dyke", "dykes", "goddamn", "crap", "crappy"];
+    WHOLE.contains(&word) || BEGIN.iter().any(|b| word.starts_with(b))
+}
 const MISSPELT: &str = include_str!("../../data/words/misspelt.txt");
 
 fn words_in(list: &'static str) -> impl Iterator<Item = &'static str> {
@@ -657,7 +665,7 @@ impl<'a> Context<'a> {
 impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
-        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
+        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).chain(words_in(PEOPLE)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).chain(words_in(PEOPLE)).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
                  pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
     }
@@ -732,7 +740,7 @@ impl Engine {
         self.lex.near(&tchars, &costs, max, |e, d| {
             let m = e.lower.chars().count();
             // never turn a word into a name ("karvi" -> "Kari")
-            if m + 2 < n || m > n + 2 || e.written.is_some() || *e.lower == *lower { return; }
+            if m + 2 < n || m > n + 2 || e.written.is_some() || *e.lower == *lower || rude(&e.lower) { return; }
             near.push((e, d, w.edit * d - w.common * (e.freq as f32 / self.lex.sum).ln()));
         });
         // (No hunspell suggestions: they took 100-170 ms a key on a laptop for
@@ -869,7 +877,7 @@ impl Engine {
         if contractions::is_first_person(&lower) { return self.first_person(word, ctx); }
         // known only in another case: "i" -> "I", "monday" -> "Monday"
         if let Some((rank, e)) = self.lex.get_ranked(&lower) {
-            if e.written.is_some() && word == lower && rank < CASE_FIX_RANK
+            if e.written.is_some() && word == lower && rank < CASE_FIX_RANK && !CHAT_WORDS.contains(&word)
                 && !self.personal.contains(&lower) {
                 return Some(e.display().to_string());
             }
@@ -917,6 +925,7 @@ impl Engine {
                 if j >= lower.len() { continue; }
                 let (a, b) = (&lower[..i], &lower[j..]);
                 if (a.len() == 1 && !matches!(a, "a" | "i")) || (b.len() == 1 && !matches!(b, "a" | "i")) { continue; }
+                if rude(a) || rude(b) { continue; }
                 let ((ra, ea), (rb, eb)) = match (self.lex.get_ranked(a), self.lex.get_ranked(b)) { (Some(a), Some(b)) => (a, b), _ => continue };
                 if ra.max(rb) >= if seen { 500 } else { COMMON } { continue; }
                 let share = eb.freq as f32 / self.lex.sum;
@@ -1093,6 +1102,23 @@ pub mod tests {
         let after = |before: &str| e.correction("rigt", &Context { before: Some(before), ..Context::bare("rigt") });
         assert_eq!(after("a rigt ").as_deref(), Some("right"));
         assert_eq!(after("a rigt is no rigt but a "), None);
+    }
+
+    #[test]
+    fn names_stay_and_nothing_turns_rude() {
+        let mut lex = Lexicon::parse(include_str!("../../data/words/en.txt"));
+        lex.add_rarer(include_str!("../../data/words/more.txt"));
+        let e = Engine::new(lex, None, Personal::load(None));
+        let ctx = |w| Context { prev: Some("the".into()), ..Context::bare(w) };
+        for w in "bday yass thanx yeet stan welp tdy broo sumit parth aamir bua behen akka gaon sach padta sakte chakkar shillong dadar quickshell syncthing wireplumber reddy garg mishra chatterjee".split(' ') {
+            assert_eq!(e.correction(w, &ctx(w)), None, "{}", w);
+        }
+        for w in "shti shjt fuxk fcuk bitvh asd dixk cuny shut duck ship".split(' ') {
+            let c = e.correction(w, &ctx(w));
+            assert!(!c.iter().flat_map(|c| c.split(' ')).any(|c| rude(&c.to_lowercase())), "{} -> {:?}", w, c);
+        }
+        for w in ["shit", "fucking", "ass"] { assert_eq!(e.correction(w, &ctx(w)), None); }
+        for w in ["assist", "class", "cocktail", "title", "analysis", "scrape", "grape", "cumin"] { assert!(!rude(w), "{}", w); }
     }
 
     #[test]
