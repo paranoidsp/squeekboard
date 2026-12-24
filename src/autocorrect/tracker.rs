@@ -465,6 +465,13 @@ impl Tracker {
         self.last_commit = text.map(String::from);
     }
 
+    /// An "I" taken back with BackSpace stays "i", and so does the next one
+    /// right after it. With another word in between it is over: one BackSpace
+    /// too many must not leave every "i" small in a chat's box
+    fn forgive_i(&mut self) {
+        if !contractions::is_first_person(&self.word.to_lowercase()) { self.declined.retain(|d| !contractions::is_first_person(d)); }
+    }
+
     fn is_declined(&self, text: &str) -> bool {
         !self.declined.is_empty() && self.declined.contains(&text.to_lowercase())
     }
@@ -532,6 +539,7 @@ impl Tracker {
         if space { self.token.clear(); }
         self.token.push_str(&word);
         self.word = word;
+        self.forgive_i();
         self.last = None;
         self.pending_end = false;
         self.at_start = Some(false);
@@ -764,6 +772,7 @@ impl Tracker {
             }
             // another word since: BackSpaces from here on are not about ours
             if !self.word.is_empty() && self.corrected.as_ref().map(|(w, _)| *w != self.word.to_lowercase()).unwrap_or(false) { self.corrected = None; }
+            if !self.word.is_empty() { self.forgive_i(); }
             let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital, prev: self.previous() };
             // "i." may become "i.e." (earlier_word_edit decides at the space);
             // "i:" and "i;" are more likely a variable
@@ -2170,6 +2179,18 @@ mod tests {
         assert_eq!(app(e, Some(0), "its a <its a "), "its a its a ");
         // and back in the next one
         assert_eq!(app(e, Some(0), "i dont "), "I don't ");
+    }
+
+    #[test]
+    fn an_i_taken_back_once_is_over_with_the_next_word() {
+        let e = &mut contraction_engine();
+        for lag in [0, 1] {
+            assert_eq!(app(e, Some(lag), "ok i <so i think i can "), "ok i so I think I can ");
+            assert_eq!(app(e, Some(lag), "ok i'm <so i'm "), "ok i'm so I'm ");
+        }
+        // meant twice in a row, and other words stay declined for this field
+        assert_eq!(app(e, Some(0), "ok i <i "), "ok i i ");
+        assert_eq!(app(e, Some(0), "dont <so dont "), "dont so dont ");
     }
 
     #[test]
