@@ -21,6 +21,10 @@ use crate::submission::Submission;
 
 const HOLD_MS: u64 = 420;
 
+/// The keys of data/keyboards that open it: the comma, and what stands in its
+/// place for a web or an e-mail address
+pub fn opens_menu(key: &[u8]) -> bool { matches!(key, b"comma" | b"comma-pad" | b"comma-slash" | b"comma-at") }
+
 /// The comma key while it is down
 pub struct HeldComma {
     pub key: KeyStateId,

@@ -1395,6 +1395,7 @@ mod seat {
     ) {
         let button = shape.get_button(button_pos).unwrap();
         let action = button.action.clone();
+        submission.menu_key = crate::comma_menu::opens_menu(button.name.to_bytes());
         match action {
             Action::Submit {
                 text: Some(text),

@@ -1,33 +1,55 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Made by tools/gen-fields.py from us_wide.yaml: change that one.
 ---
 outlines:
     default:       { width: 53.76,  height: 42 }
     change-view:   { width: 80.64,  height: 42 }
     change-view-2: { width: 94.08,  height: 42 }
-    spaceline:     { width: 188.16, height: 42 }
+    large:         { width: 53.76,  height: 42 }
+    spaceline:     { width: 241.92, height: 42 }
     special:       { width: 53.76,  height: 42 }
-    special-2:     { width: 94.08,  height: 42 }
+    special-2:     { width: 80.64,  height: 42 }
+    special-3:     { width: 94.08,  height: 42 }
+    mic:           { width: 161.28, height: 32 }
+    paste:         { width: 161.28, height: 32 }
+    emoji:         { width: 107.52, height: 32 }
+    hide:          { width: 107.52, height: 32 }
+    spaceline-letters: { width: 268.8, height: 42 }
+    spaceline-symbols: { width: 215.04, height: 42 }
+    pad:           { width: 107.52, height: 42 }
+    pad-low:       { width: 76.8, height: 42 }
 
 views:
     base:
+        - "Mic Paste Emoji Hide"
         - "q w e r t y u i o p"
         - "a s d f g h j k l"
         - "show_upper z x c v b n m BackSpace"
-        - "show_numbers preferences space @ . Return"
+        - "show_numbers comma-at space-letters . Return-letters"
     upper:
+        - "Mic Paste Emoji Hide"
         - "Q W E R T Y U I O P"
         - "A S D F G H J K L"
         - "show_upper Z X C V B N M BackSpace"
-        - "show_numbers preferences space @ . Return"
+        - "show_numbers comma-at space-letters . Return-letters"
     numbers:
+        - "Mic Paste Emoji Hide"
         - "1 2 3 4 5 6 7 8 9 0"
-        - "@ # $ % & - _ + ( )"
-        - "show_symbols , \" ' : ; ! ? BackSpace"
-        - "show_letters preferences space @ . Return"
+        - "@ # $ _ & - + ( ) /"
+        - "show_symbols * \" ' : ; ! ? BackSpace"
+        - "show_letters comma show_numpad space-symbols . Return-letters"
     symbols:
-        - "~ ` | · √ π τ ÷ × ¶"
-        - "© ® £ € ¥ ^ ° * { }"
-        - "show_numbers_from_symbols \\ / < > = [ ] BackSpace"
-        - "show_letters preferences space @ . Return"
+        - "Mic Paste Emoji Hide"
+        - "~ ` | • √ π ÷ × § Δ"
+        - "£ ¢ € ¥ ^ ° = { } \\"
+        - "show_numbers_from_symbols % © ® ™ ✓ [ ] BackSpace"
+        - "show_letters <-large show_numpad space-symbols >-large Return-letters"
+    numpad:
+        - "Mic Paste Emoji Hide"
+        - "+-pad 1-pad 2-pad 3-pad %-pad"
+        - "--pad 4-pad 5-pad 6-pad space-pad"
+        - "*-pad 7-pad 8-pad 9-pad BackSpace-pad"
+        - "show_letters-pad comma-pad show_numbers-pad 0-pad =-pad .-pad Return-pad"
 
 buttons:
     show_upper:
@@ -41,34 +63,152 @@ buttons:
         outline: "special-2"
         icon: "edit-clear-symbolic"
         action: "erase"
-    preferences:
-        action: "show_prefs"
-        outline: "special"
-        icon: "keyboard-mode-symbolic"
     show_numbers:
         action:
             set_view: "numbers"
-        outline: "change-view-2"
-        label: "123"
+        outline: "change-view"
+        label: "?123"
     show_numbers_from_symbols:
         action:
             set_view: "numbers"
         outline: "change-view"
-        label: "123"
+        label: "?123"
     show_letters:
         action:
             set_view: "base"
-        outline: "change-view-2"
+        outline: "change-view"
         label: "ABC"
     show_symbols:
         action:
             set_view: "symbols"
         outline: "change-view"
-        label: "*/="
+        label: "=\\<"
+    .:
+        outline: "large"
     space:
         outline: "spaceline"
         text: " "
     Return:
-        outline: "special-2"
+        outline: "special-3"
         icon: "key-enter"
         keysym: "Return"
+    # The action row (hypr/phone.lua binds the keysyms)
+    Mic:
+        outline: "mic"
+        keysym: "XF86Dictate"
+        label: "󰍬 Mic"
+    Paste:
+        outline: "paste"
+        keysym: "XF86Paste"
+        label: "󰆒 Paste"
+    Emoji:
+        outline: "emoji"
+        keysym: "XF86EmojiPicker"
+        label: "󰞅 Emoji"
+    Hide:
+        outline: "hide"
+        keysym: "XF86Keyboard"
+        label: "󰌏 Hide"
+    # The comma, held, opens the menu of the settings
+    comma:
+        outline: "large"
+        text: ","
+    space-symbols:
+        outline: "spaceline-symbols"
+        text: " "
+    space-letters:
+        outline: "spaceline-letters"
+        text: " "
+    Return-letters:
+        outline: "change-view"
+        icon: "key-enter"
+        keysym: "Return"
+    show_numpad:
+        action:
+            set_view: "numpad"
+        outline: "large"
+        label: "1234"
+    # The number pad
+    1-pad:
+        outline: "pad"
+        text: "1"
+    2-pad:
+        outline: "pad"
+        text: "2"
+    3-pad:
+        outline: "pad"
+        text: "3"
+    4-pad:
+        outline: "pad"
+        text: "4"
+    5-pad:
+        outline: "pad"
+        text: "5"
+    6-pad:
+        outline: "pad"
+        text: "6"
+    7-pad:
+        outline: "pad"
+        text: "7"
+    8-pad:
+        outline: "pad"
+        text: "8"
+    9-pad:
+        outline: "pad"
+        text: "9"
+    0-pad:
+        outline: "pad-low"
+        text: "0"
+    comma-pad:
+        outline: "pad-low"
+        text: ","
+    .-pad:
+        outline: "pad-low"
+        text: "."
+    space-pad:
+        outline: "pad"
+        text: " "
+        label: "space"
+    BackSpace-pad:
+        outline: "pad"
+        icon: "edit-clear-symbolic"
+        action: "erase"
+    Return-pad:
+        outline: "pad-low"
+        icon: "key-enter"
+        keysym: "Return"
+    show_letters-pad:
+        action:
+            set_view: "base"
+        outline: "pad-low"
+        label: "ABC"
+    "<-large":
+        outline: "large"
+        text: "<"
+    ">-large":
+        outline: "large"
+        text: ">"
+    "+-pad":
+        outline: "pad"
+        text: "+"
+    "--pad":
+        outline: "pad"
+        text: "-"
+    "*-pad":
+        outline: "pad"
+        text: "*"
+    "%-pad":
+        outline: "pad"
+        text: "%"
+    "=-pad":
+        outline: "pad-low"
+        text: "="
+    show_numbers-pad:
+        action:
+            set_view: "numbers"
+        outline: "pad-low"
+        label: "!?#"
+    # Held, it opens the menu of the settings, as the comma does
+    comma-at:
+        outline: "large"
+        text: "@"

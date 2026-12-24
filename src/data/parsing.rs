@@ -618,13 +618,15 @@ mod tests {
     /// Key by key as on Android; all rows as wide as the keyboard
     #[test]
     fn the_pages_of_the_english_keyboard() {
-        for name in ["us", "us_wide"] {
+        for (name, sign, top) in [("us", ",", 1), ("us_wide", ",", 1), ("url/us", "/", 1), ("url/us_wide", "/", 1), ("email/us", "@", 1), ("email/us_wide", "@", 1), ("terminal/us", ",", 2), ("terminal/us_wide", ",", 2)] {
             let l = Layout::from_resource(name).unwrap();
-            let shown = |view: &str| l.views[view][1..].iter().map(|row| row.split_ascii_whitespace().map(|b| {
+            let shown = |view: &str| l.views[view][top..].iter().map(|row| row.split_ascii_whitespace().map(|b| {
                 let m = l.buttons.get(b);
                 m.and_then(|m| m.label.clone().or(m.text.clone()).or(m.icon.clone())).unwrap_or(b.to_string())
             }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
             let (back, enter) = ("edit-clear-symbolic", "key-enter");
+            // the bottom row is the same in every field
+            for view in ["base", "upper"] { assert_eq!(shown(view).last().unwrap(), &format!("?123 {}   . {}", sign, enter), "{}", name); }
             assert_eq!(shown("numbers"), ["1 2 3 4 5 6 7 8 9 0".to_string(), "@ # $ _ & - + ( ) /".into(),
                 format!("=\\< * \" ' : ; ! ? {}", back), format!("ABC , 1234   . {}", enter)]);
             assert_eq!(shown("symbols"), ["~ ` | \u{2022} \u{221a} \u{3c0} \u{f7} \u{d7} \u{a7} \u{394}".to_string(), "\u{a3} \u{a2} \u{20ac} \u{a5} ^ \u{b0} = { } \\".into(),
@@ -636,7 +638,7 @@ mod tests {
                 }).sum()).collect();
                 let most = widths.iter().cloned().fold(0.0, f64::max);
                 // (the letters' second row has nine keys)
-                assert!(widths.iter().filter(|w| (most - **w).abs() > 0.1).count() <= if view == "base" || view == "upper" { 1 } else { 0 }, "{} {} {:?}", name, view, widths);
+                assert!(widths.iter().filter(|w| (most - **w).abs() > 0.1).count() <= if top == 1 && (view == "base" || view == "upper") { 1 } else { 0 }, "{} {} {:?}", name, view, widths);
             }
             l.build(ProblemPanic).0.unwrap();
         }
