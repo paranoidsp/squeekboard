@@ -936,10 +936,15 @@ pub fn control_letter(choice: &str) -> Option<char> {
     c.next().filter(|_| c.next().is_none()).map(|l| l.to_ascii_lowercase())
 }
 
-struct Repeats { letter: CString, field: Option<u32>, watched: bool }
+struct Repeats { letter: CString, field: Option<u32>, watched: bool, sent: u32, since: std::time::Instant }
 
 /// As often as a keyboard with keys: 30 a second
 const REPEAT_MS: u64 = 33;
+const REPEAT_LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The lift of a finger can get lost, and nobody is there to end it: a letter
+/// that moves the cursor in vim ends by itself late, any other (x, u, p) early
+fn most_repeats(letter: &[u8]) -> u32 { if matches!(letter, [l] if b"hjklwbeWBEnN".contains(l)) { 100 } else { 40 } }
 
 fn watch_repeats(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     match submission.try_borrow_mut() {
@@ -1172,12 +1177,15 @@ impl Submission {
     /// A finger that slid up from a letter stays there. (`letter`: as typed)
     pub fn repeat(&mut self, letter: Option<&CString>) {
         self.held_letter = None;
-        self.repeats = letter.map(|l| Repeats { letter: l.clone(), field: self.field(), watched: false });
+        self.repeats = letter.map(|l| Repeats { letter: l.clone(), field: self.field(), watched: false, sent: 0, since: std::time::Instant::now() });
     }
 
     /// Goes on until the finger lifts or the field is another one
     fn repeat_letter(&mut self) -> bool {
-        let (letter, field) = match &self.repeats { Some(r) => (r.letter.clone(), r.field), None => return false };
+        let (letter, field) = match &mut self.repeats {
+            Some(r) if r.sent < most_repeats(r.letter.as_bytes()) && r.since.elapsed() < REPEAT_LONGEST => { r.sent += 1; (r.letter.clone(), r.field) },
+            _ => { self.repeats = None; return false; },
+        };
         let sent = field.is_some() && field == self.field()
             && self.imservice.as_mut().map(|im| im.commit_string(&letter).and_then(|()| im.commit()).is_ok()).unwrap_or(false);
         if !sent { self.repeats = None; }
@@ -2499,6 +2507,7 @@ mod pending_tests {
         let all: String = [":-small", "/-small", "{-small", "|-small"].iter().flat_map(|k| row_choices(k.as_bytes()).unwrap().iter().copied()).collect();
         assert_eq!(all, ":$*%^/?\\~`{}[]|=<>");
         assert_eq!((row_choices(b"q"), control_letter("^R"), control_letter("^"), control_letter("^^x")), (None, Some('r'), None, None));
+        assert_eq!((most_repeats(b"j"), most_repeats(b"x"), most_repeats("é".as_bytes())), (100, 40, 40));
         for (_, c) in ROW_CHOICES { assert!(c.len() > 1 && c.iter().all(|c| c.chars().count() <= 2)); }
     }
 

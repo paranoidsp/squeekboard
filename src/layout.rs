@@ -298,6 +298,20 @@ pub mod c {
             layout.state.erase = None;
         }
 
+        /// The system took the finger over: what it was choosing in a terminal
+        /// (^C, ^D) is not typed. One still on its key is a tap.
+        #[no_mangle]
+        pub extern "C"
+        fn squeek_layout_touch_cancelled(layout: *mut Layout, submission: CSubmission) {
+            let layout = unsafe { &mut *layout };
+            let submission = submission.clone_ref();
+            let mut submission = submission.borrow_mut();
+            let choosing = layout.state.waits.as_ref().map(|w| w.slid || (!w.repeats && submission.choices().is_some())).unwrap_or(false);
+            if !choosing { return; }
+            submission.take_choice();
+            if let Some(waits) = layout.state.waits.take() { layout.state.active_buttons.remove(&waits.button); }
+        }
+
         /// The next finger is down, and the lift of the one before never came
         #[no_mangle]
         pub extern "C"
@@ -400,7 +414,7 @@ pub mod c {
                     layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
                     submission.note_tap(tap);
                     submission.key_waits((&button).into(), options);
-                    layout.state.waits = Some(Waits { button, x: point.x, y: point.y, slides, repeats: false });
+                    layout.state.waits = Some(Waits { button, x: point.x, y: point.y, slides, repeats: false, slid: false });
                     drawing::queue_redraw(ui_keyboard);
                     unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
                     return;
@@ -496,6 +510,7 @@ pub mod c {
                 let (dx, up) = (point.x - waits.x, waits.y - point.y);
                 match waits.slides {
                     Some(options) => if dx.abs() > ROW_SLIDES {
+                        waits.slid = true;
                         let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
                         // (a quick finger is over its choice already, and may not move again)
                         let at = layout.choice_under(&point, &options);
@@ -948,6 +963,8 @@ struct Waits {
     /// What it can become without being held
     slides: Option<&'static [&'static str]>,
     repeats: bool,
+    /// Its choices came up under a sliding finger
+    slid: bool,
 }
 
 /// This far sideways the extra row's choices open, this far up a letter repeats
@@ -1266,6 +1283,9 @@ impl Layout {
     fn type_waiting(&mut self, submission: &mut Submission, waits: Waits, choice: Option<crate::submission::Choices>, time: Timestamp) {
         // (typed when the finger went up; released with the other keys)
         if waits.repeats { return; }
+        // (the lift got lost and its choice went with it, finger_gone(): not a
+        // tap, Ctrl would stay on for the next letter)
+        if waits.slid && choice.is_none() { self.state.active_buttons.remove(&waits.button); return; }
         // (its own key in the extra row: a tap)
         let choice = choice.filter(|c| waits.slides.is_none() || !c.is_first());
         let choice = match choice {
