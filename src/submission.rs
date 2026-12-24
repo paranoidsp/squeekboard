@@ -131,6 +131,8 @@ struct AutoCorrect {
     /// This field answers a commit with the text from before it (Chromium 159)
     late_reports: bool,
     strip: Strip,
+    /// The field the strip was made for
+    strip_field: Option<u32>,
     /// A suggestion was held: the question shown in the place of this strip
     asking: Option<(Pick, Strip, std::time::Instant)>,
     /// When a question went away by itself: a tap on its way was meant for it
@@ -164,6 +166,7 @@ impl AutoCorrect {
             last_commit: None,
             late_reports: false,
             strip: [None, None, None],
+            strip_field: None,
             asking: None,
             asked: None,
             tapped: None,
@@ -328,6 +331,7 @@ impl AutoCorrect {
             Some(_) => { self.asked = Some(std::time::Instant::now()); strip },
             None => strip,
         };
+        self.strip_field = imservice.filter(|im| im.is_active()).map(|im| im.activations());
         if strip == self.strip {
             return;
         }
@@ -342,6 +346,24 @@ impl AutoCorrect {
         }
         self.strip = strip;
     }
+
+    /// Words of another field, or from before this one hid its text, go at
+    /// once: they stood above the keys on a locked phone until the first key
+    /// (elrond, 2026-12-24)
+    fn drop_old_strip(&mut self, field: Option<u32>, secret: bool) {
+        if !outlived(&self.strip, self.strip_field, field, secret) { return; }
+        unsafe { c::squeek_suggestions_set(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0); }
+        self.strip = [None, None, None];
+        self.strip_field = field;
+        self.asking = None;
+    }
+}
+
+/// Must the strip be emptied? In a field that hides its text only a code from
+/// an SMS may stand.
+fn outlived(strip: &Strip, of: Option<u32>, field: Option<u32>, secret: bool) -> bool {
+    strip.iter().any(|p| p.is_some())
+        && (of != field || (secret && !strip.iter().flatten().any(|p| matches!(p, Pick::Code(_)))))
 }
 
 
@@ -811,7 +833,7 @@ fn erase_step(held_ms: u128, since_word: Option<(u128, bool)>, words: u32, befor
     }
 }
 
-fn is_secret(hint: imservice::ContentHint, purpose: imservice::ContentPurpose) -> bool {
+pub(crate) fn is_secret(hint: imservice::ContentHint, purpose: imservice::ContentPurpose) -> bool {
     use imservice::{ContentHint, ContentPurpose};
     hint.intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) || matches!(purpose, ContentPurpose::Password | ContentPurpose::Pin)
 }
@@ -1409,6 +1431,7 @@ impl Submission {
         let (field, secret) = (self.field(), self.is_secret_field());
         let code = self.codes.pick(field);
         let ac = match &mut self.autocorrect { Some(ac) => ac, None => return };
+        ac.drop_old_strip(field, secret);
         let copied = if secret { None } else { self.clip.pick(field) };
         if code.is_none() && copied.is_none() && !matches!(ac.strip[0], Some(Pick::Code(_)) | Some(Pick::Copied(_))) { return; }
         // (nothing of the field before this one next to it)
@@ -2418,6 +2441,19 @@ mod pending_tests {
         assert!(!silent(Some(7), 7, 9, short), "perhaps it only hangs");
         assert!(!silent(Some(7), 8, 9, SILENT_FOR), "it reported since");
         assert!(!silent(None, 7, 0, SILENT_FOR));
+    }
+
+    #[test]
+    fn the_strip_never_outlives_its_field() {
+        let words: Strip = [Some(Pick::Word("one".into())), Some(Pick::Word("two".into())), None];
+        assert!(outlived(&words, Some(7), Some(8), false), "another field");
+        assert!(outlived(&words, Some(7), Some(8), true), "a password field, the lock");
+        assert!(outlived(&words, Some(7), None, false), "no field: the phone locks");
+        assert!(outlived(&words, Some(7), Some(7), true), "the same field hides its text now");
+        assert!(!outlived(&words, Some(7), Some(7), false), "it is being typed in");
+        assert!(!outlived(&[None, None, None], Some(7), Some(8), true), "nothing to take away");
+        let code: Strip = [Some(Pick::Code(crate::sms_code::Code::made_up())), None, None];
+        assert!(!outlived(&code, Some(7), Some(7), true) && outlived(&code, Some(7), Some(8), true));
     }
 
     #[test]

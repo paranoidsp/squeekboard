@@ -46,6 +46,9 @@ impl fmt::Debug for Code {
 }
 
 impl Code {
+    #[cfg(test)]
+    pub fn made_up() -> Code { Code { text: "1".into(), id: 1, filmed: false } }
+
     pub fn label(&self) -> String {
         if self.filmed { "Code from SMS".into() } else { format!("Code {}", self.text) }
     }
