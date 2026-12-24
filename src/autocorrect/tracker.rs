@@ -2005,7 +2005,7 @@ mod tests {
         let e = engine();
         let mut t = Tracker::new();
         type_str(&mut t, &e, "teh");
-        assert_eq!(t.on_text(" ", &e, true, Some("I said teh and teh")), None);
+        assert_eq!(t.on_text(" ", &e, true, Some("teh is not teh but teh")), None);
     }
 
     #[test]

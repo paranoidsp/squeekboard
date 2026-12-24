@@ -76,7 +76,8 @@ fn read_lexicon_path(lang: &str) -> Option<PathBuf> {
 
 /// Loads the English engine. None if the word list is missing.
 pub fn load_engine() -> Option<Engine> {
-    let lex = Lexicon::parse(&read_lexicon("en")?);
+    let mut lex = Lexicon::parse(&read_lexicon("en")?);
+    lex.add_rarer(&read_lexicon("more").unwrap_or_default());
     let speller = hunspell::Hunspell::find("en_US").map(|h| Box::new(h) as Box<dyn Speller>);
     if speller.is_none() {
         eprintln!("squeekboard: autocorrect: no hunspell en_US dictionary, using the word list only");
@@ -140,7 +141,8 @@ mod tests {
         if std::env::var_os("SQUEEKBOARD_WORDS_DIR").is_none() {
             std::env::set_var("SQUEEKBOARD_WORDS_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/data/words"));
         }
-        let lex = Lexicon::parse(&read_lexicon("en")?);
+        let mut lex = Lexicon::parse(&read_lexicon("en")?);
+        lex.add_rarer(&read_lexicon("more").unwrap_or_default());
         let sp = hunspell::Hunspell::find("en_US")?;
         let mut e = Engine::new(lex, Some(Box::new(sp)), Personal::load(None));
         e.pairs = load_pairs();
