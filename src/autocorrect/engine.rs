@@ -321,6 +321,7 @@ fn distance_taps(t: &[char], costs: &Costs, c: &[char], max: f32, d: &mut [[f32;
 /// Each was checked against data/words/en.txt and en_US.dic.
 pub const CHAT_WORDS: &[&str] = &[
     "ok", "lol", "omg", "btw", "pls", "plz", "thx", "ty", "np", "idk", "imo", "brb", "tbh", "fyi",
+    "hmm", "hmmm", "hmmmm", "ohh", "ahh", "aww", "umm", "ugh", "yay", "yep", "yup", "nope", "haha", "hahaha", "hehe",
 ];
 
 /// Words that are right although the word list does not have them: names,
@@ -348,17 +349,21 @@ fn american(lower: &str) -> Vec<String> {
 pub type Tap = (f32, f32);
 
 /// The cost of taking key `t`, hit at `tap`, for key `c`: next to nothing at
-/// the edge between the two, more than a whole edit from the middle of `t`
+/// the edge between the two. A neighbour may be hit in its middle too, by a
+/// finger that went to the wrong key: that says little more than no tap at all.
 fn tap_cost(t: char, tap: Tap, c: char) -> f32 {
     match (key_pos(t), key_pos(c)) {
         (Some((tx, ty)), Some((cx, cy))) => {
             let (px, py) = (tx + tap.0, ty + tap.1);
             let far = |x: f32, y: f32| (px - x).powi(2) + (py - y).powi(2);
-            (0.12 + 1.1 * (far(cx, cy) - far(tx, ty)).max(0.0)).min(1.6)
+            (0.12 + 1.1 * (far(cx, cy) - far(tx, ty)).max(0.0)).min(if neighbours(t, c) { MIDDLE } else { 1.6 })
         }
         _ => SUB_FAR,
     }
 }
+
+/// A neighbouring key hit in its middle
+const MIDDLE: f32 = 0.7;
 
 /// Largest distance considered for the suggestions, by typed length
 fn threshold(len: usize) -> f32 {
@@ -399,7 +404,7 @@ pub struct Weights {
 }
 
 impl Default for Weights {
-    fn default() -> Weights { Weights { edit: 7.8, common: 0.79, before: 1.0, unknown: -13.3, letter: -0.87, seen: 2.0, again: 1.5, sure: 0.72, space: 4.4, pair: 0.63 } }
+    fn default() -> Weights { Weights { edit: 7.8, common: 0.79, before: 1.0, unknown: -12.8, letter: -0.87, seen: 2.0, again: 1.5, sure: 0.72, space: 6.0, pair: 0.63 } }
 }
 
 /// One of the owner's own words, next to all others that begin the same
@@ -407,7 +412,8 @@ const OWN_SHARE: f32 = 0.3;
 
 const SURE_OF_TWO: f32 = 0.9;
 
-const GAIN_MIN: f32 = -3.0;
+// (a word that never came after this one says little: the list of pairs is short)
+const GAIN_MIN: f32 = -1.0;
 const GAIN_MAX: f32 = 6.0;
 
 /// Both words of a lost space are among the first this many
@@ -609,6 +615,8 @@ pub struct Engine {
     pub fix_contractions: bool,
     pub fix_i: bool,
     never: HashSet<&'static str>,
+    /// ... of these only what others wrote, right or wrong (data/words/seen.txt)
+    seen: HashSet<&'static str>,
     /// Common misspellings, always corrected
     misspelt: HashMap<&'static str, &'static str>,
     cand_cache: RefCell<HashMap<String, Vec<(String, f32, f32)>>>,
@@ -647,7 +655,7 @@ impl<'a> Context<'a> {
 impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
-        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
+        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(), seen: { let sure: HashSet<_> = words_in(EXTRA).collect(); words_in(SEEN).filter(|w| !sure.contains(w)).collect() },
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
                  pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: Weights::default() }
     }
@@ -668,7 +676,7 @@ impl Engine {
 
     /// Seen in texts, but in no dictionary
     pub fn only_seen(&self, lower: &str) -> bool {
-        self.never.contains(lower) && !self.personal.contains(lower) && !CHAT_WORDS.contains(&lower) && self.lex.get(lower).is_none() && !self.spelled(lower) && !self.spelled(&capitalize(lower))
+        self.seen.contains(lower) && !self.personal.contains(lower) && !CHAT_WORDS.contains(&lower) && self.lex.get(lower).is_none() && !self.spelled(lower) && !self.spelled(&capitalize(lower))
     }
 
     fn spelled(&self, word: &str) -> bool { self.speller.as_ref().map(|s| s.spell(word)).unwrap_or(false) }
@@ -815,6 +823,8 @@ impl Engine {
         let share = |c: &str| self.lex.get(&c.to_lowercase()).map(|e| e.freq as f32).unwrap_or(1.0) / self.lex.sum;
         let mut all: Vec<Evidence> = self.candidates_at(word, ctx.taps).into_iter()
             .map(|(word, slip, _)| Evidence { share: share(&word).ln(), gain: self.gain(after.as_deref(), &word), word, slip, two: false }).collect();
+        // ("alot" is in the list of words seen: two words it may be, another one not)
+        if self.only_seen(&word.to_lowercase()) { all.clear(); }
         all.extend(self.splits(word, ctx));
         all
     }
@@ -891,7 +901,7 @@ impl Engine {
     fn splits(&self, word: &str, ctx: &Context) -> Vec<Evidence> {
         let lower = word.to_lowercase();
         if !lower.is_ascii() || !lower.bytes().all(|b| b.is_ascii_lowercase()) || lower.len() < 4 || ctx.token != word { return Vec::new(); }
-        let after = self.after(ctx);
+        let (after, seen) = (self.after(ctx), self.only_seen(&lower));
         let mut all: Vec<(f32, usize, usize, f32)> = Vec::new();
         for i in 1..lower.len() {
             let low = ctx.taps.len() == lower.len() && "cvbnm".contains(&lower[i..=i])
@@ -901,7 +911,7 @@ impl Engine {
                 let (a, b) = (&lower[..i], &lower[j..]);
                 if (a.len() == 1 && !matches!(a, "a" | "i")) || (b.len() == 1 && !matches!(b, "a" | "i")) { continue; }
                 let ((ra, ea), (rb, eb)) = match (self.lex.get_ranked(a), self.lex.get_ranked(b)) { (Some(a), Some(b)) => (a, b), _ => continue };
-                if ra.max(rb) >= COMMON { continue; }
+                if ra.max(rb) >= if seen { 500 } else { COMMON } { continue; }
                 let share = eb.freq as f32 / self.lex.sum;
                 let (c, total) = self.after_word(a).map(|x| (x.words.get(b).copied().unwrap_or(0) as f32, x.total as f32)).unwrap_or((0.0, 0.0));
                 let follows = (c + PRIOR * share) / (total + PRIOR);
@@ -1076,6 +1086,27 @@ pub mod tests {
         let after = |before: &str| e.correction("rigt", &Context { before: Some(before), ..Context::bare("rigt") });
         assert_eq!(after("a rigt ").as_deref(), Some("right"));
         assert_eq!(after("a rigt is no rigt but a "), None);
+    }
+
+    #[test]
+    fn a_wrong_key_hit_in_its_middle() {
+        let mut e = Engine::new(Lexicon::parse("the 90000\nwinter 900\nletter 900\ngarden 900\n"), None, Personal::load(None));
+        for (typed, want) in [("qinter", "winter"), ("lettwr", "letter"), ("gardeb", "garden"), ("harden", "garden")] {
+            let taps = vec![Some((0.0, 0.0)); typed.len()];
+            assert_eq!(e.correction(typed, &Context { taps: &taps, ..Context::bare(typed) }).as_deref(), Some(want));
+        }
+        e.personal.add("harden");
+        assert_eq!(e.correction("harden", &Context::bare("harden")), None);
+    }
+
+    #[test]
+    fn hindi_in_english_letters_stays() {
+        let mut lex = Lexicon::parse(include_str!("../../data/words/en.txt"));
+        lex.add_rarer(include_str!("../../data/words/more.txt"));
+        let e = Engine::new(lex, None, Personal::load(None));
+        for w in "theek thik amma appa suno beti haan arre hain nahin nahi accha acha kya kaise yaar bhai didi chalo bas matlab hmmm ohh alag bahut thoda jaldi kal aaj".split(' ') {
+            assert_eq!(e.correction(w, &Context { prev: Some("the".into()), ..Context::bare(w) }), None, "{}", w);
+        }
     }
 
     #[test]
