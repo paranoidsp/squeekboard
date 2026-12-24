@@ -52,6 +52,7 @@ on_surface_configure(struct squeek_panel_manager *self, PhoshLayerSurface *surfa
 /// Defined in Rust: logical height of the strip, 0 when it is off
 uint32_t squeek_suggestions_strip_height(void);
 void submission_pick_suggestion(struct submission *submission, uint32_t index);
+void submission_hold_suggestion(struct submission *submission, uint32_t index);
 
 static GtkWidget *suggestion_buttons[3];
 static struct submission *suggestion_submission;
@@ -70,10 +71,48 @@ static const char SUGGESTIONS_CSS[] =
     "#squeek-suggestions button.bold { font-weight: bold; }"
     "#squeek-suggestions separator { background: alpha(@theme_fg_color, 0.15); margin: 8px 0; min-width: 1px; }";
 
+/// A held suggestion: the time still runs, or it is over and the tap is void
+#define SUGGESTION_HOLD_MS 500
+static guint suggestion_hold_timer;
+static gboolean suggestion_was_held;
+
+static gboolean
+on_suggestion_held (gpointer data)
+{
+    suggestion_hold_timer = 0;
+    suggestion_was_held = TRUE;
+    if (suggestion_submission) {
+        submission_hold_suggestion(suggestion_submission, GPOINTER_TO_UINT(data));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_suggestion_let_go (GtkButton *button, gpointer data)
+{
+    (void)button; (void)data;
+    if (suggestion_hold_timer) {
+        g_source_remove (suggestion_hold_timer);
+        suggestion_hold_timer = 0;
+    }
+}
+
+static void
+on_suggestion_pressed (GtkButton *button, gpointer data)
+{
+    on_suggestion_let_go (button, data);
+    suggestion_was_held = FALSE;
+    suggestion_hold_timer = g_timeout_add (SUGGESTION_HOLD_MS, on_suggestion_held, data);
+}
+
 static void
 on_suggestion_clicked (GtkButton *button, gpointer data)
 {
-    (void)button;
+    on_suggestion_let_go (button, data);
+    if (suggestion_was_held) {
+        suggestion_was_held = FALSE;
+        return;
+    }
     if (suggestion_submission) {
         submission_pick_suggestion(suggestion_submission, GPOINTER_TO_UINT(data));
     }
@@ -130,6 +169,9 @@ make_suggestions (struct submission *submission, uint32_t height)
         gtk_widget_set_can_focus (b, FALSE);
         gtk_button_set_relief (GTK_BUTTON(b), GTK_RELIEF_NONE);
         gtk_widget_set_sensitive (b, FALSE);
+        g_signal_connect (b, "pressed", G_CALLBACK(on_suggestion_pressed), GUINT_TO_POINTER(i));
+        g_signal_connect (b, "released", G_CALLBACK(on_suggestion_let_go), NULL);
+        g_signal_connect (b, "leave", G_CALLBACK(on_suggestion_let_go), NULL);
         g_signal_connect (b, "clicked", G_CALLBACK(on_suggestion_clicked), GUINT_TO_POINTER(i));
         gtk_box_pack_start (GTK_BOX(box), b, TRUE, TRUE, 0);
         gtk_box_set_homogeneous (GTK_BOX(box), FALSE);

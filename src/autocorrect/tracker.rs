@@ -242,6 +242,10 @@ pub struct Tracker {
     pub next_words: bool,
     /// Offer the picture for a word that has one
     pub emoji: bool,
+    /// The owner's short forms give way to what they stand for
+    pub short_forms: bool,
+    /// The key just typed made one do so
+    expanded: bool,
     /// Setting: two spaces after a word make a full stop
     pub two_spaces_stop: bool,
     /// When the last space was typed, if nothing came after it
@@ -476,7 +480,13 @@ impl Tracker {
             let c = self.last_commit.as_deref().filter(|c| c.chars().count() == 1)?;
             Some(format!("{}{}", report, c)).filter(|t| self.agrees_with(t))?
         };
-        contractions::with_next_word(&text).filter(|(old, _)| !self.is_declined(old))
+        contractions::with_next_word(&text).filter(|(old, new)| !self.is_declined(old) && !engine.own.hides(new))
+    }
+
+    /// The short form before the cursor, and what it stands for
+    pub fn short_form(&self, engine: &Engine) -> Option<(String, String)> {
+        if self.swiped.is_some() { return None; }
+        engine.own.expand(&self.token).filter(|(typed, _)| !self.is_declined(typed))
     }
 
     /// The whole text before the cursor is a few letters we have just typed,
@@ -609,8 +619,11 @@ impl Tracker {
             None => self.sent.replace("", text),
         }
         self.resync();
+        let short = std::mem::take(&mut self.expanded);
         if ends {
             let word = match &edit {
+                // (what a short form stands for is not learned)
+                _ if short => String::new(),
                 // ("its a" made "it's a": the word before was another one)
                 Some(e) if e.deleted == typed => e.insert.trim_end_matches(|c: char| !is_word_char(c)).to_string(),
                 Some(_) => String::new(),
@@ -729,14 +742,16 @@ impl Tracker {
                 let c = if autocorrect { engine.correction(&self.word, &ctx) } else { engine.first_person(&self.word, &ctx) };
                 c.map(|c| (self.word.clone(), c))
             };
-            let change = match change {
+            let own = if self.short_forms { self.short_form(engine) } else { None };
+            self.expanded = own.is_some();
+            let change = match own.or(change) {
                 None if text == " " => self.earlier_word_edit(engine, autocorrect, surrounding_before),
                 c => c,
             };
             self.last = change.map(|(original, new)| {
                 let committed = format!("{}{}", new, text);
                 edit = Some(Edit { delete_bytes: original.len() as u32, insert: committed.clone(), deleted: original.clone() });
-                let learn = !original.contains([' ', '.']) && !contractions::is_ours(&original.to_lowercase());
+                let learn = !self.expanded && !original.contains([' ', '.']) && !contractions::is_ours(&original.to_lowercase());
                 if learn { self.corrected = Some((original.to_lowercase(), 0)); }
                 LastCorrection { original, committed, sep: text.to_string(), learn }
             });
@@ -881,7 +896,25 @@ impl Tracker {
     pub fn pick(&mut self, pick: &Pick, engine: &mut Engine) -> Option<Edit> {
         match pick {
             Pick::Undo(_) => self.on_erase(engine),
-            Pick::Code(_) | Pick::Copied(_) | Pick::Restore(_) | Pick::Deleting(_) | Pick::Whole(_) => None,      // submission.rs sends these
+            Pick::Code(_) | Pick::Copied(_) | Pick::Restore(_) | Pick::Deleting(_) | Pick::Whole(_) | Pick::Hide(_) | Pick::Unlearn(_) | Pick::Keep => None,      // submission.rs sends these
+            Pick::Short(_) | Pick::AsTyped(_) => {
+                let (typed, text) = self.short_form(engine)?;
+                // (no space after an address in its own box)
+                let space = if self.short_forms { " " } else { "" };
+                let e = match pick {
+                    Pick::Short(_) => Edit { delete_bytes: typed.len() as u32, insert: format!("{}{}", text, space), deleted: typed },
+                    _ => Edit { delete_bytes: 0, insert: " ".into(), deleted: String::new() },
+                };
+                let word = if let Pick::Short(_) = pick { text } else { self.token.clone() };
+                self.finished(None, String::new());
+                self.word.clear();
+                self.token.clear();
+                self.last = None;
+                self.auto_space = if e.insert.ends_with(' ') { word.rsplit(' ').next().map(String::from) } else { None };
+                self.sent.replace(&e.deleted, &e.insert);
+                self.resync();
+                Some(e)
+            }
             Pick::Rescue(w) => {
                 self.word.clear();
                 self.token.clear();
@@ -953,18 +986,19 @@ impl Tracker {
 
     pub fn strip(&self, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Strip {
         if let Some(s) = &self.swiped {
-            let other = |i: usize| s.others.get(i).cloned().map(Pick::Word);
-            return [other(0), Some(Pick::Word(self.word.clone())), other(1)];
+            let mut other = s.others.iter().filter(|w| !engine.own.hides(w)).cloned().map(Pick::Word);
+            return [other.next(), Some(Pick::Word(self.word.clone())), other.next()];
         }
         if let Some(l) = &self.last {
             let [_, best, second] = self.next_strip(engine);
             return if l.original == " " { self.next_strip(engine) } else { [Some(Pick::Undo(l.original.clone())), best, second] };
         }
         if self.token.is_empty() { return self.next_strip(engine); }
+        if let (true, Some((typed, text))) = (self.short_forms, self.short_form(engine)) { return [Some(Pick::AsTyped(typed)), Some(Pick::Short(text)), None]; }
         let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital, prev: self.previous() };
         let mut strip = engine.strip(&self.word, &ctx, autocorrect && !self.is_declined(&self.word));
         // (not in an address or the like, where the word is only a part)
-        if let (true, Some(e)) = (self.emoji && self.token == self.word, super::emoji::for_word(&self.word)) { strip[2] = Some(Pick::Emoji(e)); }
+        if let (true, Some(e)) = (self.emoji && self.token == self.word, super::emoji::for_word(&self.word).filter(|e| !engine.own.hides(e))) { strip[2] = Some(Pick::Emoji(e)); }
         strip
     }
 }
@@ -979,6 +1013,51 @@ mod tests {
         s.restart(Some(""));
         for c in text.chars() { s.replace("", &c.to_string()); }
         s
+    }
+
+    #[test]
+    fn a_short_form_gives_way_to_what_it_stands_for() {
+        let mut e = engine();
+        e.own = crate::autocorrect::own::Own::of(&[], &[("omw", "on my way"), ("gr8", "great"), ("k", "s3cret")]);
+        let mut t = Tracker::new();
+        t.adopt("");
+        t.short_forms = true;
+        let typed = |t: &mut Tracker, s: &str, e: &Engine| s.chars().map(|c| t.on_text(&c.to_string(), e, false, None)).last().unwrap();
+        assert_eq!(typed(&mut t, "ok omw", &e), None);
+        assert_eq!(t.strip(&e, true, None), [Some(Pick::AsTyped("omw".into())), Some(Pick::Short("on my way".into())), None]);
+        let ed = typed(&mut t, ",", &e).unwrap();
+        assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), ("omw", "on my way,"));
+        let ed = t.on_erase(&mut e).unwrap();
+        assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), ("on my way,", "omw,"));
+        assert!(!e.personal.contains("omw"), "nothing is learned of it");
+        assert_eq!(typed(&mut t, " omw ", &e), None, "left alone in this field from now on");
+        assert_eq!(typed(&mut t, "gr8 ", &e).unwrap().insert, "great ");
+        let ed = typed(&mut t, "k ", &e).unwrap();
+        assert_eq!(ed.insert, "s3cret ");
+        let _ = typed(&mut t, "ok ok ", &e);
+        assert!(t.take_written().iter().all(|(_, w)| !["s3cret", "great", "k"].contains(&w.as_str())));
+        assert_eq!(typed(&mut t, "gr8", &e), None);
+        assert_eq!(t.pick(&Pick::Short("great".into()), &mut e).unwrap().insert, "great ");
+        // in a box for an address: only for a tap, and no space
+        t.short_forms = false;
+        assert_eq!(typed(&mut t, "gr8 ", &e), None);
+        assert_eq!(typed(&mut t, "gr8", &e), None);
+        assert_eq!(t.pick(&Pick::Short("great".into()), &mut e).unwrap().insert, "great");
+    }
+
+    #[test]
+    fn a_hidden_word_is_never_offered() {
+        let mut e = engine();
+        let shown = |t: &Tracker, e: &Engine| t.strip(e, true, None).iter().flatten().map(|p| p.label()).collect::<Vec<_>>();
+        let mut t = Tracker::new();
+        t.adopt("");
+        for c in "ok teh".chars() { let _ = t.on_text(&c.to_string(), &e, true, None); }
+        assert!(shown(&t, &e).contains(&"the".to_string()));
+        e.own = crate::autocorrect::own::Own::of(&["the"], &[]);
+        assert!(!shown(&t, &e).contains(&"the".to_string()));
+        assert_eq!(t.on_text(" ", &e, true, None), None, "nor put in");
+        for c in "the".chars() { assert_eq!(t.on_text(&c.to_string(), &e, true, None), None); }
+        assert_eq!(t.on_text(" ", &e, true, None), None, "typed, it stays");
     }
 
     #[test]

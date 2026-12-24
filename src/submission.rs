@@ -84,6 +84,13 @@ pub mod c {
         super::watch_held(&submission);
     }
 
+    /// A suggestion was held (panel.c); its tap does not come
+    #[no_mangle]
+    pub extern "C"
+    fn submission_hold_suggestion(submission: Submission, index: u32) {
+        submission.clone_ref().borrow_mut().hold_suggestion(index as usize);
+    }
+
     #[cfg(not(test))]
     extern "C" {
         /// panel.c: NULL hides a slot; middle_kind 0 plain, 1 bold (Space commits it)
@@ -124,6 +131,8 @@ struct AutoCorrect {
     /// This field answers a commit with the text from before it (Chromium 159)
     late_reports: bool,
     strip: Strip,
+    /// A suggestion was held: the question shown in the place of this strip
+    asking: Option<(Pick, Strip, std::time::Instant)>,
     /// A word in the text that was tapped, and its field
     tapped: Option<(u32, Tapped)>,
     settings: Option<gio::Settings>,
@@ -153,6 +162,7 @@ impl AutoCorrect {
             last_commit: None,
             late_reports: false,
             strip: [None, None, None],
+            asking: None,
             tapped: None,
             settings,
             swiper: None,
@@ -245,6 +255,8 @@ impl AutoCorrect {
                 self.engine.forget();
                 let _ = gio::prelude::SettingsExt::set_boolean(s, "forget-learned", false);
             }
+            self.engine.own.refresh();
+            self.asking = None;
             self.tracker.new_field();
             self.our_serial = None;
             self.unreported = 0;
@@ -272,6 +284,7 @@ impl AutoCorrect {
         let strip = match imservice {
             Some(im) => {
                 let (ac, sugg) = self.wanted(im);
+                self.tracker.short_forms = self.prose_field(im);
                 let here = |f: u32, t: &Tapped| f == im.activations() && im.text_both_sides().map(|(l, r)| t.stands(&l, &r)).unwrap_or(false);
                 if !self.tapped.as_ref().map(|(f, t)| here(*f, t)).unwrap_or(false) { self.tapped = None; }
                 if im.has_selection() {
@@ -289,6 +302,9 @@ impl AutoCorrect {
                             [p.commit.to_str().ok().map(|t| Pick::Rescue(t.to_string())), None, None],
                         _ => strip,
                     }
+                } else if short_forms_offered(im) {
+                    // an address box: nothing but the owner's own short forms
+                    [None, self.tracker.short_form(&self.engine).map(|(_, t)| Pick::Short(t)), None]
                 } else {
                     [None, None, None]
                 }
@@ -301,6 +317,13 @@ impl AutoCorrect {
             (Some(undo), [left, middle, right]) => [Some(undo), middle, left.or(right)],
             (None, strip) => strip,
         };
+        let strip = match self.asking.take() {
+            Some((q, under, since)) if under == strip && since.elapsed() < ASKS_FOR => {
+                self.asking = Some((q.clone(), under, since));
+                [Some(q), None, Some(Pick::Keep)]
+            },
+            _ => strip,
+        };
         if strip == self.strip {
             return;
         }
@@ -309,7 +332,7 @@ impl AutoCorrect {
             .collect();
         let ptr = |c: &Option<CString>| c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
         // bold middle when Space will replace the word with it
-        let bold = matches!(&strip, [Some(Pick::Verbatim(_)), Some(Pick::Word(_)), _] | [Some(Pick::Code(_)), Some(Pick::Word(_)), Some(Pick::Verbatim(_))]);
+        let bold = matches!(&strip, [Some(Pick::Verbatim(_)), Some(Pick::Word(_)), _] | [Some(Pick::AsTyped(_)), Some(Pick::Short(_)), _] | [Some(Pick::Code(_)), Some(Pick::Word(_)), Some(Pick::Verbatim(_))]);
         unsafe {
             c::squeek_suggestions_set(ptr(&labels[0]), ptr(&labels[1]), ptr(&labels[2]), bold as u32);
         }
@@ -723,6 +746,16 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
 }
 
 /// Does something with the keyboard in a moment
+/// "Hide this word?" goes away by itself
+const ASKS_FOR: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// A box for an address, a number or the like, where words are not corrected
+/// but a short form may stand for one's own address. Never a private one.
+fn short_forms_offered(im: &IMService) -> bool {
+    use imservice::ContentPurpose::*;
+    im.is_active() && !is_secret(im.hint(), im.purpose()) && matches!(im.purpose(), Email | Url | Phone | Name)
+}
+
 fn later(wait: std::time::Duration, what: impl FnOnce(&mut Submission) + 'static) {
     glib::timeout_add_local_once(wait, move || {
         if let Some(k) = crate::sms_code::keyboard() { if let Ok(mut s) = k.try_borrow_mut() { what(&mut s); } }
@@ -1007,6 +1040,7 @@ impl Submission {
         };
         let (cap_first, cap_after) = ac.caps_wanted(imservice);
         ac.tracker.set_caps(cap_first, cap_after);
+        ac.tracker.short_forms = ac.prose_field(imservice);
         ac.tracker.two_spaces_stop = ac.prose_field(imservice) && ac.setting("double-space-stop");
         ac.sync(imservice, Some(time));
         let (want_ac, want_strip) = ac.wanted(imservice);
@@ -1025,7 +1059,7 @@ impl Submission {
                 Err(_) => { ac.tracker.reset(); None },
             },
             SubmitData::Erase => {
-                if want_ac || want_i { ac.tracker.on_erase(&mut ac.engine) }
+                if want_ac || want_i || ac.tracker.can_undo() { ac.tracker.on_erase(&mut ac.engine) }
                 else { let e = ac.tracker.erase_swiped(); if e.is_none() { ac.tracker.on_erase_plain(); } e }
             },
             SubmitData::Keycodes => { ac.tracker.reset(); None },
@@ -1441,7 +1475,7 @@ impl Submission {
         };
         let after = ac.tracker.previous_for_swipe().and_then(|p| ac.engine.after_word(&p));
         let swiper = ac.swiper.get_or_insert_with(autocorrect::load_swiper);
-        let words: Vec<String> = swiper.decode(keys, path, after.as_deref(), 3).into_iter().map(|(w, _)| w.to_string()).collect();
+        let words: Vec<String> = swiper.decode(keys, path, after.as_deref(), 8).into_iter().map(|(w, _)| w.to_string()).filter(|w| !ac.engine.own.hides(w)).take(3).collect();
         let (first, after) = ac.caps_wanted(im);
         ac.tracker.set_caps(first, after);
         ac.sync(im, Some(time));
@@ -1450,6 +1484,20 @@ impl Submission {
             self.apply_edit(edit, false, String::new(), time);
         }
         self.autocorrect_update_strip();
+    }
+
+    /// A suggestion is held: ask whether to hide it for good
+    pub fn hold_suggestion(&mut self, index: usize) {
+        let ac = match &mut self.autocorrect { Some(ac) if ac.asking.is_none() => ac, _ => return };
+        let question = match ac.strip.get(index).cloned().flatten() {
+            Some(Pick::Word(w)) if ac.engine.is_taught(&w) => Pick::Unlearn(w),
+            Some(Pick::Word(w)) | Some(Pick::Next(w)) | Some(Pick::Whole(w)) => Pick::Hide(w),
+            Some(Pick::Emoji(e)) => Pick::Hide(e.to_string()),
+            _ => return,
+        };
+        ac.asking = Some((question, ac.strip.clone(), std::time::Instant::now()));
+        self.autocorrect_update_strip();
+        later(ASKS_FOR + std::time::Duration::from_millis(50), |s| s.autocorrect_update_strip());
     }
 
     /// A tap on the strip. True if its commit is held behind BackSpace
@@ -1469,6 +1517,12 @@ impl Submission {
         if let Pick::Code(code) = &pick { self.type_code(code); return false; }
         if let Pick::Copied(c) = &pick { self.type_copied(c); return false; }
         if let Pick::Deleting(_) = &pick { return false; }
+        if let Pick::Hide(_) | Pick::Unlearn(_) | Pick::Keep = &pick {
+            match &pick { Pick::Hide(w) => ac.engine.hide(w), Pick::Unlearn(w) => ac.engine.personal.remove(w), _ => {} }
+            ac.asking = None;
+            self.autocorrect_update_strip();
+            return false;
+        }
         if let Pick::Restore(text) = pick {
             if self.ask_app() { later(PICK_ANSWER, move |s| s.restore(&text)); } else { self.restore(&text); }
             return false;

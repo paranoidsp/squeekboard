@@ -435,6 +435,16 @@ pub enum Pick {
     Whole(String),
     /// Replace the current word with its picture
     Emoji(&'static str),
+    /// Put this in the place of the owner's short form for it
+    Short(String),
+    /// Leave a short form as typed
+    AsTyped(String),
+    /// A held suggestion: never offer this again
+    Hide(String),
+    /// ... or, for a word the owner taught us: forget it
+    Unlearn(String),
+    /// ... or leave it all as it is
+    Keep,
 }
 
 impl Pick {
@@ -451,6 +461,11 @@ impl Pick {
                 format!("\u{232b} {}{}", t.chars().take(18).collect::<String>(), if t.chars().count() > 18 { "\u{2026}" } else { "" })
             },
             Pick::Emoji(e) => e.to_string(),
+            Pick::Short(t) => t.clone(),
+            Pick::AsTyped(t) => format!("\u{201c}{}\u{201d}", t),
+            Pick::Hide(w) => format!("Hide \u{201c}{}\u{201d}", w),
+            Pick::Unlearn(w) => format!("Forget \u{201c}{}\u{201d}", w),
+            Pick::Keep => "Cancel".to_string(),
         }
     }
 }
@@ -488,6 +503,19 @@ impl Personal {
         }
     }
 
+    /// Take one word out again. The others are safe if the disk is full.
+    pub fn remove(&mut self, w: &str) {
+        let l = w.to_lowercase();
+        if !self.words.remove(&l) { return; }
+        self.newest = None;
+        if let Some(p) = &self.path {
+            let rest = |t: String| t.lines().filter(|x| x.trim().to_lowercase() != l).map(|x| format!("{}\n", x)).collect::<String>();
+            let new = p.with_extension("new");
+            let done = fs::read_to_string(p).and_then(|t| fs::write(&new, rest(t))).and_then(|_| fs::rename(&new, p));
+            if done.is_err() { let _ = fs::remove_file(&new); eprintln!("squeekboard: cannot forget a learned word"); }
+        }
+    }
+
     pub fn forget(&mut self) {
         if let Some(p) = &self.path { let _ = fs::remove_file(p); }
         self.words.clear();
@@ -517,6 +545,8 @@ pub struct Engine {
     lex: Lexicon,
     speller: Option<Box<dyn Speller>>,
     pub personal: Personal,
+    /// Words never to offer, short forms
+    pub own: super::own::Own,
     /// Settings: correct contractions; capitalise a standalone "i"
     pub fix_contractions: bool,
     pub fix_i: bool,
@@ -559,7 +589,7 @@ impl<'a> Context<'a> {
 impl Engine {
     pub fn new(mut lex: Lexicon, speller: Option<Box<dyn Speller>>, personal: Personal) -> Engine {
         lex.add_british();
-        Engine { lex, speller, personal, fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
+        Engine { lex, speller, personal, own: Default::default(), fix_contractions: true, fix_i: true, never: words_in(SEEN).chain(words_in(EXTRA)).collect(),
                  misspelt: MISSPELT.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(' ')).collect(), cand_cache: RefCell::new(HashMap::new()), last_search: RefCell::new(None),
                  pairs: Pairs::default(), habits: Habits::default(), thumb: Default::default(), after_cache: RefCell::new(None), first_letters: Default::default(), weights: ContextWeights::default() }
     }
@@ -685,6 +715,20 @@ impl Engine {
         if self.is_known(&t.meant) { self.thumb.note(&t.typed, &t.meant, &t.taps); }
     }
 
+    /// Never offer this word again
+    pub fn hide(&mut self, word: &str) {
+        let lower = word.to_lowercase();
+        // ("The" at a sentence start is "the")
+        let word = self.lex.get(&lower).map(|e| e.display.clone()).unwrap_or(lower);
+        self.own.hide(&word);
+    }
+
+    /// The owner taught us this word; no list has it
+    pub fn is_taught(&self, word: &str) -> bool {
+        let lower = word.to_lowercase();
+        self.personal.contains(&lower) && self.lex.get(&lower).is_none() && !self.spelled(word)
+    }
+
     /// Forget all that was learned
     pub fn forget(&mut self) {
         self.habits.forget();
@@ -725,8 +769,13 @@ impl Engine {
         Some(capitalize(word))
     }
 
-    /// What Space should turn `word` into, if anything
+    /// What Space should turn `word` into, if anything. (Hidden: then nothing,
+    /// the next best is not sure enough.)
     pub fn correction(&self, word: &str, ctx: &Context) -> Option<String> {
+        self.mended(word, ctx).filter(|c| !self.own.hides(c))
+    }
+
+    fn mended(&self, word: &str, ctx: &Context) -> Option<String> {
         if !self.may_correct(word, ctx) { return None; }
         let lower = word.to_lowercase();
         if contractions::is_first_person(&lower) { return self.first_person(word, ctx); }
@@ -803,7 +852,7 @@ impl Engine {
     pub fn next_words(&self, prev: &str) -> Vec<String> {
         let ctx = Context { prev: Some(prev.to_string()), ..Context::bare("") };
         match self.after(&ctx) {
-            Some(a) => a.order.iter().filter_map(|w| self.lex.get(w)).map(|e| e.display.clone()).take(3).collect(),
+            Some(a) => a.order.iter().filter_map(|w| self.lex.get(w)).filter(|e| !self.own.hides(&e.display)).map(|e| e.display.clone()).take(3).collect(),
             None => Vec::new(),
         }
     }
@@ -831,8 +880,8 @@ impl Engine {
 
     fn completions(&self, word: &str, ctx: &Context, limit: usize) -> Vec<String> {
         let lower = word.to_lowercase();
-        self.lex.completions(&lower, self.after(ctx).as_deref(), limit + 1).into_iter()
-            .filter(|e| e.lower != lower)
+        self.lex.completions(&lower, self.after(ctx).as_deref(), limit + 1 + self.own.hidden_like(&lower)).into_iter()
+            .filter(|e| e.lower != lower && !self.own.hides(&e.display))
             .map(|e| apply_case(word, &e.display))
             .take(limit)
             .collect()
@@ -844,7 +893,7 @@ impl Engine {
         all.extend(contractions::other_form(word));
         all.extend(self.fitting(word, ctx).into_iter().map(|(w, ..)| apply_case(word, &w)));
         let mut out: Vec<String> = Vec::new();
-        for w in all { if w != word && !out.contains(&w) { out.push(w); } }
+        for w in all { if w != word && !self.own.hides(&w) && !out.contains(&w) { out.push(w); } }
         out.truncate(3);
         out
     }
@@ -860,7 +909,7 @@ impl Engine {
                 if right.is_none() {
                     right = self.candidates(word).into_iter()
                         .map(|(w, _, _)| apply_case(word, &w))
-                        .find(|w| *w != c);
+                        .find(|w| *w != c && !self.own.hides(w));
                 }
                 [Some(Pick::Verbatim(word.to_string())), Some(Pick::Word(c)), right.map(Pick::Word)]
             }
@@ -873,11 +922,11 @@ impl Engine {
                 };
                 // not sure enough to change it: offer the word we would have picked
                 let guess = if self.is_known(word) || !autocorrect { None } else {
-                    self.fitting(word, ctx).into_iter().next().map(|(w, ..)| apply_case(word, &w))
+                    self.fitting(word, ctx).into_iter().map(|(w, ..)| apply_case(word, &w)).find(|w| !self.own.hides(w))
                 };
                 let left = guess.or_else(|| comps.next());
                 // "its": offer "it's", and the other way round
-                let right = contractions::other_form(word).or_else(|| comps.next());
+                let right = contractions::other_form(word).filter(|w| !self.own.hides(w)).or_else(|| comps.next());
                 [left.map(Pick::Word), Some(middle), right.map(Pick::Word)]
             }
         }

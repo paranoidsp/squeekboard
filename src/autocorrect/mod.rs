@@ -10,6 +10,7 @@ pub mod emoji;
 pub mod engine;
 pub mod habits;
 pub mod hunspell;
+pub mod own;
 pub mod pairs;
 pub mod thumb;
 pub mod tapped;
@@ -84,6 +85,7 @@ pub fn load_engine() -> Option<Engine> {
     e.pairs = load_pairs();
     e.habits = habits::Habits::load(data_file("habits.txt"));
     e.thumb = thumb::Thumb::load(data_file("thumb.txt"));
+    e.own = own::Own::load(data_file("hidden-words.txt"), data_file("short-forms.txt"));
     Some(e)
 }
 
