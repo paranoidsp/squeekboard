@@ -128,6 +128,8 @@ struct AutoCorrect {
     replaced: bool,
     /// The text of our last commit, to recognise the app's report of it
     last_commit: Option<String>,
+    /// Offer only what needs no deletion (other text comes in)
+    adds_only: bool,
     /// This field answers a commit with the text from before it (Chromium 159)
     late_reports: bool,
     strip: Strip,
@@ -164,6 +166,7 @@ impl AutoCorrect {
             unreported_since: std::time::Instant::now(),
             replaced: false,
             last_commit: None,
+            adds_only: false,
             late_reports: false,
             strip: [None, None, None],
             strip_field: None,
@@ -323,6 +326,7 @@ impl AutoCorrect {
             (Some(undo), [left, middle, right]) => [Some(undo), middle, left.or(right)],
             (None, strip) => strip,
         };
+        let strip = if self.adds_only { strip.map(|p| p.filter(|p| adds_only(p, self.tracker.word()))) } else { strip };
         let strip = match self.asking.take() {
             Some((q, under, since)) if under == strip && since.elapsed() < ASKS_FOR => {
                 self.asking = Some((q.clone(), under, since));
@@ -375,6 +379,23 @@ enum SubmittedAction {
     /// A collection of keycodes that were pressed
     VirtualKeyboard(Vec<KeyCode>),
     IMService,
+}
+
+/// A suggestion that can go in without a deletion
+fn adds_only(pick: &Pick, word: &str) -> bool {
+    match pick {
+        Pick::Word(w) | Pick::Verbatim(w) => w.starts_with(word),
+        Pick::Short(_) | Pick::Emoji(_) | Pick::Undo(_) | Pick::Whole(_) => false,
+        _ => true,
+    }
+}
+
+/// An edit that may delete nothing: what of it still goes in. The key or the
+/// swiped word it began with, or the rest of a word that a suggestion completes.
+fn without_deleting(edit: &Edit, typed: &str, report: Option<&str>) -> Option<String> {
+    if !typed.is_empty() { return Some(typed.to_string()); }
+    let rest = edit.insert.strip_prefix(edit.deleted.as_str()).filter(|r| !r.is_empty())?;
+    if report.map(|b| b.ends_with(&edit.deleted)).unwrap_or(false) { Some(rest.to_string()) } else { None }
 }
 
 /// The end of a text from outside never told: then after this
@@ -432,6 +453,9 @@ pub struct Submission {
     /// The same moment on our clock: a tap on the strip has no event time
     /// Voice typing or a paste writes: no edits until then
     outside_until: Option<std::time::Instant>,
+    /// A suggestion that went in meanwhile brought its own space (the field):
+    /// a Space right after it is that one
+    spaced: Option<u32>,
     last_key: std::time::Instant,
     /// When a text field last got the focus
     focus_since: std::time::Instant,
@@ -1090,6 +1114,7 @@ impl Submission {
             erase_keycode: None,
             last_time: Timestamp(0),
             outside_until: None,
+            spaced: None,
             last_key: std::time::Instant::now(),
             focus_since: std::time::Instant::now(),
             asking: false,
@@ -1248,8 +1273,12 @@ impl Submission {
     /// Autocorrect's look at a key before it goes out. True if it sent
     /// something else in its place (a correction, an undo).
     fn autocorrect_press(&mut self, data: &SubmitData, time: Timestamp) -> bool {
+        let there = self.imservice.as_ref().and_then(|im| im.text_before_cursor()).map(|t| t.ends_with([' ', '\u{a0}'])).unwrap_or(false);
+        if self.spaced.take().filter(|f| there && Some(*f) == self.field()).is_some() && matches!(data, SubmitData::Text(t) if t.as_bytes() == b" ") { return true; }
         if self.outside_writes() {
             if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+            // (once this key is with the app)
+            later(std::time::Duration::from_millis(30), |s| s.look_again_soon());
             return false;
         }
         let (ac, imservice) = match (&mut self.autocorrect, &mut self.imservice) {
@@ -1334,9 +1363,15 @@ impl Submission {
     fn apply_edit(&mut self, edit: Edit, erase: bool, typed: String, time: Timestamp) -> bool {
         // a key the tracker swallowed (Space after a word that brought its own)
         if edit.deleted.is_empty() && edit.insert.is_empty() { return true; }
+        if self.outside_writes() && !erase && typed.is_empty() && edit.insert.ends_with(' ') {
+            self.spaced = self.field();
+            later(std::time::Duration::from_millis(30), |s| s.look_again_soon());
+        }
         if self.outside_writes() && !edit.deleted.is_empty() {
+            let report = self.imservice.as_ref().filter(|im| im.is_active()).and_then(|im| im.text_before_cursor());
+            let rest = without_deleting(&edit, &typed, report.as_deref());
             if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
-            return false;
+            return match rest.and_then(|t| CString::new(t).ok()) { Some(t) => { self.commit_text(t); true }, None => { self.spaced = None; false } };
         }
         let text = match CString::new(edit.insert.clone()) {
             Ok(t) => t,
@@ -1452,7 +1487,28 @@ impl Submission {
         self.flush_pending();
         if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
         self.autocorrect_update_strip();
+        if !coming {
+            self.look_again_soon();
+            later(OUTSIDE_AFTER + std::time::Duration::from_millis(20), |s| { s.ask_app(); s.look_again_soon(); });
+        }
     }
+
+    /// The words above the keys, from the app's own text: the tracker forgot
+    /// it when other text came in, and forgets every key until that is over
+    fn look_again_soon(&mut self) {
+        self.ask_app();
+        later(PICK_ANSWER, |s| {
+            if s.outside_comes() || s.last_key.elapsed() < PICK_ANSWER || s.waiting.is_some() || s.pending.is_held() { return; }
+            if let (Some(ac), Some(im)) = (&mut s.autocorrect, s.imservice.as_ref().filter(|im| im.is_active() && !im.has_selection())) {
+                // (a word swiped or typed since is followed already)
+                if ac.tracker.word().is_empty() && ac.wanted(im) != (false, false) { if let Some(before) = im.text_before_cursor() { ac.tracker.adopt(&before); } }
+            }
+            s.autocorrect_update_strip();
+        });
+    }
+
+    /// ... and has not told of its end yet
+    fn outside_comes(&self) -> bool { self.outside_until.map(|t| t.saturating_duration_since(std::time::Instant::now()) > OUTSIDE_AFTER).unwrap_or(false) }
 
     fn outside_writes(&self) -> bool { self.outside_until.map(|t| std::time::Instant::now() < t).unwrap_or(false) }
 
@@ -1626,7 +1682,9 @@ impl Submission {
                 self.restorable()
             },
         };
+        let outside = self.outside_writes();
         if let Some(ac) = &mut self.autocorrect {
+            ac.adds_only = outside;
             ac.update_strip(self.imservice.as_deref(), self.parked.as_ref(), code, copied, gone);
         }
     }
@@ -1664,6 +1722,7 @@ impl Submission {
     }
 
     fn type_unlearned(&mut self, text: Option<String>) {
+        self.spaced = None;
         if let Some(text) = text.and_then(|t| CString::new(t).ok()) {
             self.text_from_outside(false);
             self.note_sent();
@@ -1735,6 +1794,8 @@ impl Submission {
         self.flush_waiting();
         self.flush_pending();
         self.deliver_parked();
+        let outside = self.outside_writes();
+        self.spaced = None;
         let (ac, im) = match (&mut self.autocorrect, &self.imservice) {
             (Some(ac), Some(im)) if ac.swipe_wanted(im) => (ac, im),
             _ => return,
@@ -1747,7 +1808,8 @@ impl Submission {
         ac.sync(im, Some(time));
         ac.tracker.on_key_time(time.0, im.text_before_cursor().is_some());
         ac.engine.fix_i = ac.i_wanted(im);
-        let (prose, want_ac) = (ac.prose_field(im), ac.wanted(im).0);
+        // (while other text comes in, an "i" before the word stays as it is)
+        let (prose, want_ac) = (ac.prose_field(im) && !outside, ac.wanted(im).0);
         ac.engine.fix_contractions = ac.setting("contractions");
         let before = im.text_before_cursor();
         if let Some(edit) = ac.tracker.swipe(&words, shifted, if prose { Some((&ac.engine, want_ac)) } else { None }, before.as_deref()) {
@@ -1856,6 +1918,7 @@ impl Submission {
     /// The word under the cursor gives way as a whole, in one edit. Only while
     /// the app still shows the text the offer was made for, with nothing selected.
     fn replace_tapped(&mut self, word: &str, offered: &(u32, Tapped)) {
+        if self.outside_writes() { return; }
         let (ac, im) = match (&mut self.autocorrect, &mut self.imservice) {
             (Some(ac), Some(im)) if ac.prose_field(im) => (ac, im),
             _ => return,
@@ -2270,6 +2333,7 @@ impl Submission {
 
     /// The words the finger slid over go, in one deletion
     fn erase_words(&mut self, words: usize) {
+        if self.outside_comes() { return; }
         let (field, left, right) = match self.around_erase() { Some(a) => a, None => return };
         if !self.erased.as_ref().map(|e| e.field == field && e.follows(&left, &right)).unwrap_or(false) { return; }
         let gone = crate::erased::last_words(&left, words);
@@ -2811,5 +2875,22 @@ mod pending_tests {
         assert!(p.is_held());
         p.take();
         assert!(!p.is_held());
+    }
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_edit_keeps_what_was_typed() {
+        let rest = |d: &str, i: &str, typed: &str, report: Option<&str>| without_deleting(&Edit { delete_bytes: d.len() as u32, insert: i.into(), deleted: d.into() }, typed, report);
+        assert_eq!(rest("i", "I weather", " weather", Some("so do i")).as_deref(), Some(" weather"));
+        assert_eq!(rest("hel", "hello ", "", Some("ok hel")).as_deref(), Some("lo "));
+        assert_eq!(rest("hel", "hello ", "", Some("ok hel want")), None);
+        assert_eq!(rest("hel", "hello ", "", None), None);
+        assert_eq!(rest("wierd", "weird ", "", Some("ok wierd")), None);
+        assert_eq!(rest("wierd", "weird ", " ", Some("ok wierd")).as_deref(), Some(" "));
+        assert!(adds_only(&Pick::Word("hello".into()), "hel") && !adds_only(&Pick::Word("weird".into()), "wierd"));
     }
 }
