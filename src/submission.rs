@@ -1255,6 +1255,11 @@ impl Submission {
         };
         let sent = field.is_some() && field == self.field()
             && self.imservice.as_mut().map(|im| im.commit_string(&letter).and_then(|()| im.commit()).is_ok()).unwrap_or(false);
+        if sent && !self.repeated {
+            // (Backspace is for these letters now, not for a word swiped before)
+            if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+            self.note_sent();
+        }
         if sent { self.repeated = true; } else { self.repeats = None; }
         sent
     }
