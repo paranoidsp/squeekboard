@@ -238,6 +238,7 @@ pub mod c {
             };
 
             let erase = layout.state.erase.take();
+            let repeated = submission.has_repeated();
             submission.repeat(None);
             // (a held letter: it is typed first, then gives way to what was chosen)
             let choice = submission.take_choice();
@@ -250,7 +251,9 @@ pub mod c {
 
             if let Some(swipe) = layout.state.swipe.take() {
                 layout.state.active_buttons.remove(&swipe.button);
-                if swipe.moving {
+                if repeated {
+                    // (the finger rested above its letter: that was the repeat)
+                } else if swipe.moving {
                     let action = layout.shape.get_button(&swipe.button).map(|b| b.action.clone());
                     let shifted = layout.shape.get_button(&swipe.button).and_then(key_letter).map(|l| l.is_uppercase()).unwrap_or(false);
                     submission.submit_swipe(&swipe.keys, &swipe.path, shifted, time);
@@ -427,7 +430,7 @@ pub mod c {
                         layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
                         let letter = layout.shape.get_button(&button).and_then(key_letter).map(|l| l.to_string());
                         if let Some(l) = letter { submission.letter_down((&button).into(), &l); }
-                        layout.state.swipe = Some(Swipe { button, keys, path: vec![start], moving: false, tap });
+                        layout.state.swipe = Some(Swipe { button, keys, path: vec![start], moving: false, tap, rest: start });
                     },
                     None => {
                         submission.note_tap(tap);
@@ -506,6 +509,14 @@ pub mod c {
                 return;
             }
 
+            // a finger that leaves a terminal's letter begins a word
+            if layout.state.leaves_for_a_swipe((point.x as f32, point.y as f32)) {
+                submission.swipe_begins();
+                layout.rest_to_repeat(&mut submission);
+                drawing::queue_redraw(ui_keyboard);
+                return;
+            }
+
             if let Some(waits) = &mut layout.state.waits {
                 let (dx, up) = (point.x - waits.x, waits.y - point.y);
                 match waits.slides {
@@ -518,7 +529,7 @@ pub mod c {
                         if let Some(at) = at { submission.choose(at); }
                         drawing::queue_redraw(ui_keyboard);
                     },
-                    None => if !waits.repeats && up > REPEATS_UP && up > dx.abs() {
+                    None => if waits.swipe.is_none() && !waits.repeats && up > REPEATS_UP && up > dx.abs() {
                         let button = waits.button.clone();
                         let letter = layout.shape.get_button(&button).filter(|b| key_letter(b).is_some()).map(|b| b.action.clone());
                         if let Some(Action::Submit { text: Some(t), .. }) = letter {
@@ -541,6 +552,7 @@ pub mod c {
                     layout.state.active_buttons.remove(&button);
                     drawing::queue_redraw(ui_keyboard);
                 }
+                if submission.in_terminal() { layout.rest_to_repeat(&mut submission); }
                 return;
             }
 
@@ -936,6 +948,21 @@ impl SpaceSlide {
 }
 
 impl LayoutState {
+    /// The finger is far enough from a letter that waits to be swiping: the
+    /// letter gives way to the swipe. True if it just did.
+    fn leaves_for_a_swipe(&mut self, p: (f32, f32)) -> bool {
+        let moving = match self.waits.as_mut().and_then(|w| w.swipe.as_mut()) {
+            Some(swipe) => { swipe.drag(p); swipe.moving },
+            None => false,
+        };
+        if !moving { return false; }
+        if let Some(waits) = self.waits.take() {
+            self.active_buttons.remove(&waits.button);
+            self.swipe = waits.swipe;
+        }
+        true
+    }
+
     fn drop_moving_swipe(&mut self) {
         if self.swipe.as_ref().map(|s| s.moving).unwrap_or(false) {
             if let Some(s) = self.swipe.take() { self.active_buttons.remove(&s.button); }
@@ -953,7 +980,13 @@ struct Swipe {
     tap: Option<(f32, f32)>,
     path: Vec<(f32, f32)>,
     moving: bool,
+    /// Where the finger last came to rest, about
+    rest: (f32, f32),
 }
+
+/// A resting finger trembles; this far, in key widths, it has moved on
+const REST_WITHIN: f32 = 0.25;
+
 
 /// A key of a terminal that is typed when the finger lifts
 struct Waits {
@@ -965,6 +998,8 @@ struct Waits {
     repeats: bool,
     /// Its choices came up under a sliding finger
     slid: bool,
+    /// The word this letter may begin, while swiping is on
+    swipe: Option<Swipe>,
 }
 
 /// This far sideways the extra row's choices open, this far up a letter repeats
@@ -981,6 +1016,20 @@ impl Swipe {
         if self.path.last().map(|l| far(*l) < 0.03).unwrap_or(false) { return; }
         self.moving = self.moving || far(self.path[0]) > SWIPE_STARTS;
         self.path.push(p);
+    }
+
+    /// Has the finger moved on since it was last asked?
+    fn moved_on(&mut self) -> bool {
+        let (x, y) = match self.path.last() { Some(p) => *p, None => return false };
+        let far = ((x - self.rest.0).powi(2) + (y - self.rest.1).powi(2)).sqrt() / self.keys.unit();
+        if far > REST_WITHIN { self.rest = (x, y); }
+        far > REST_WITHIN
+    }
+
+    /// The finger has only gone up from its key so far
+    fn only_up(&self) -> bool {
+        let ((x0, y0), (x, y)) = match (self.path.first(), self.path.last()) { (Some(a), Some(b)) => (*a, *b), _ => return false };
+        y0 - y > (x - x0).abs() && (y0 - y) as f64 > REPEATS_UP
     }
 }
 
@@ -1304,6 +1353,18 @@ impl Layout {
         submission.type_choice((&waits.button).into(), &choice, &keycodes, modifier, time);
         // as after a key: a latched shift lets go
         if !matches!(button.action, Action::ApplyModifier(_)) { self.apply_view_transition(&button.action); }
+    }
+
+    /// With swiping on in a terminal, up from a letter is the way into a word
+    /// as well: the letter repeats once the finger rests there
+    fn rest_to_repeat(&mut self, submission: &mut Submission) {
+        let swipe = match &mut self.state.swipe { Some(s) if s.moving => s, _ => return };
+        if submission.has_repeated() || !swipe.moved_on() { return; }
+        let letter = if swipe.only_up() { self.shape.get_button(&swipe.button).map(|b| b.action.clone()) } else { None };
+        match letter {
+            Some(Action::Submit { text: Some(t), .. }) => submission.repeat_after_rest(&t),
+            _ => submission.repeat(None),
+        }
     }
 
     /// Which of the choices of the held letter is under the finger
@@ -2009,7 +2070,7 @@ mod test {
         let keys = || crate::swipe::Keys::new(('a'..='z').enumerate().map(|(i, c)| (c, (i % 10) as f32 * 36.0, (i / 10) as f32 * 52.0)).collect::<Vec<_>>()).unwrap();
         let state = |moving| LayoutState { waits: None, erase: None,
             current_view: "base".into(), view_latched: LatchedState::Not, active_buttons: ActiveButtons(HashMap::new()),
-            swipe: Some(Swipe { button: button.clone(), keys: keys(), tap: None, path: vec![(0.0, 0.0)], moving }),
+            swipe: Some(Swipe { button: button.clone(), keys: keys(), tap: None, path: vec![(0.0, 0.0)], moving, rest: (0.0, 0.0) }),
             space: None,
         };
         let mut s = state(true);
@@ -2018,6 +2079,37 @@ mod test {
         let mut s = state(false);
         s.drop_moving_swipe();
         assert!(s.swipe.is_some(), "a tap is typed when the next finger lands");
+    }
+
+    #[test]
+    fn a_letter_of_a_terminal_begins_a_word() {
+        let button = ButtonPosition { view: "base".into(), row: 0, position_in_row: 0 };
+        let keys = || crate::swipe::Keys::new(('a'..='z').enumerate().map(|(i, c)| (c, (i % 10) as f32 * 36.0, (i / 10) as f32 * 52.0)).collect::<Vec<_>>()).unwrap();
+        let state = |swipes: bool| {
+            let swipe = if swipes { Some(Swipe { button: button.clone(), keys: keys(), tap: None, path: vec![(0.0, 0.0)], moving: false, rest: (0.0, 0.0) }) } else { None };
+            LayoutState {
+                waits: Some(Waits { button: button.clone(), x: 0.0, y: 0.0, slides: None, repeats: false, slid: false, swipe }), erase: None,
+                current_view: "base".into(), view_latched: LatchedState::Not, active_buttons: ActiveButtons(HashMap::new()), swipe: None, space: None,
+            }
+        };
+        let mut s = state(true);
+        assert!(!s.leaves_for_a_swipe((10.0, 5.0)) && s.waits.is_some() && s.swipe.is_none(), "a rolling thumb: still a tap");
+        assert!(s.leaves_for_a_swipe((40.0, 5.0)) && s.waits.is_none());
+        let swipe = s.swipe.as_ref().unwrap();
+        assert!(swipe.moving && swipe.path.len() == 3 && !swipe.only_up());
+        assert!(!s.leaves_for_a_swipe((80.0, 5.0)), "once");
+        let mut s = state(true);
+        assert!(s.leaves_for_a_swipe((4.0, -40.0)) && s.swipe.as_ref().unwrap().only_up(), "up: a word, or a repeat when it rests");
+        let up = s.swipe.as_mut().unwrap();
+        assert!(up.moved_on() && !up.moved_on());
+        up.drag((5.0, -44.0));
+        assert!(!up.moved_on(), "a trembling finger rests");
+        up.drag((40.0, -44.0));
+        assert!(up.moved_on() && up.only_up());
+        up.drag((60.0, -44.0));
+        assert!(!up.only_up(), "on to the next letter");
+        let mut s = state(false);
+        assert!(!s.leaves_for_a_swipe((40.0, 5.0)) && s.waits.is_some(), "swiping is off");
     }
 
     #[test]

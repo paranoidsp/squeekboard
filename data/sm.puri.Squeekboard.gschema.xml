@@ -186,8 +186,9 @@
         squeekboard-omamobile, experimental: slide from letter to letter
         without lifting the finger. The strip offers other readings; Backspace
         right after takes the word back. While this is on, a letter is typed
-        when the finger lifts. English only; never in password, URL, email,
-        number or terminal fields.
+        when the finger lifts. English only; never in password, URL, email or
+        number fields. In a terminal a letter repeats when the finger slides up
+        and rests there.
       </description>
     </key>
     <key name='suggestions' type='b'>

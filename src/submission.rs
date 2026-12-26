@@ -191,7 +191,7 @@ impl AutoCorrect {
         has_key && self.settings.as_ref().map(|s| s.boolean("swipe-typing")).unwrap_or(false)
             && imservice.is_active()
             && !imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
-            && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha)
+            && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha | ContentPurpose::Terminal)
     }
 
     /// (autocorrect, suggestions) for this text field
@@ -423,6 +423,8 @@ pub struct Submission {
     modifier_tapped: Option<(Modifier, std::time::Instant)>,
     /// A letter that is typed again and again while its finger stays above it
     repeats: Option<Repeats>,
+    /// ... and has it, since the finger went down? (it may have ended by itself)
+    repeated: bool,
     held_letter: Option<HeldLetter>,
     /// The comma key is down: a tap, or a hold that opens the menu
     pub comma: Option<crate::comma_menu::HeldComma>,
@@ -981,6 +983,8 @@ struct Repeats { letter: CString, field: Option<u32>, watched: bool, sent: u32, 
 /// As often as a keyboard with keys: 30 a second
 const REPEAT_MS: u64 = 33;
 const REPEAT_LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a finger rests above its letter before it repeats, with swiping on
+const REPEAT_RESTS: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// The lift of a finger can get lost, and nobody is there to end it: a letter
 /// that moves the cursor in vim ends by itself late, any other (x, u, p) early
@@ -1096,6 +1100,7 @@ impl Submission {
             modifiers_field: None,
             modifier_tapped: None,
             repeats: None,
+            repeated: false,
             erasing: None,
             erased: None,
             slid: None,
@@ -1222,18 +1227,35 @@ impl Submission {
     /// A finger that slid up from a letter stays there. (`letter`: as typed)
     pub fn repeat(&mut self, letter: Option<&CString>) {
         self.held_letter = None;
+        self.repeated = false;
         self.repeats = letter.map(|l| Repeats { letter: l.clone(), field: self.field(), watched: false, sent: 0, since: std::time::Instant::now() });
     }
 
+    /// The same with swiping on: only once the finger has rested above its
+    /// letter. Each move of the finger begins the wait again.
+    pub fn repeat_after_rest(&mut self, letter: &CString) {
+        self.held_letter = None;
+        let since = std::time::Instant::now() + REPEAT_RESTS;
+        let field = self.field();
+        match &mut self.repeats {
+            Some(r) if r.sent == 0 && r.letter == *letter && r.field == field => r.since = since,
+            _ => self.repeats = Some(Repeats { letter: letter.clone(), field, watched: false, sent: 0, since }),
+        }
+    }
+
+    /// Has the letter under the finger repeated already?
+    pub fn has_repeated(&self) -> bool { self.repeated }
+
     /// Goes on until the finger lifts or the field is another one
     fn repeat_letter(&mut self) -> bool {
+        if self.repeats.as_ref().map(|r| std::time::Instant::now() < r.since).unwrap_or(false) { return true; }
         let (letter, field) = match &mut self.repeats {
             Some(r) if r.sent < most_repeats(r.letter.as_bytes()) && r.since.elapsed() < REPEAT_LONGEST => { r.sent += 1; (r.letter.clone(), r.field) },
             _ => { self.repeats = None; return false; },
         };
         let sent = field.is_some() && field == self.field()
             && self.imservice.as_mut().map(|im| im.commit_string(&letter).and_then(|()| im.commit()).is_ok()).unwrap_or(false);
-        if !sent { self.repeats = None; }
+        if sent { self.repeated = true; } else { self.repeats = None; }
         sent
     }
 
@@ -1291,7 +1313,10 @@ impl Submission {
         ac.tracker.two_spaces_stop = ac.prose_field(imservice) && ac.setting("double-space-stop");
         ac.sync(imservice, Some(time));
         let (want_ac, want_strip) = ac.wanted(imservice);
-        if !want_ac && !want_strip && !ac.swipe_wanted(imservice) { ac.tracker.private_key(); }      // a private field: every key is meant
+        // a private field, a terminal: every key is meant
+        let terminal = imservice.purpose() == imservice::ContentPurpose::Terminal;
+        if terminal { ac.tracker.terminal_key(); }
+        else if !want_ac && !want_strip && !ac.swipe_wanted(imservice) { ac.tracker.private_key(); }
         let want_i = ac.i_wanted(imservice);
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
@@ -1806,7 +1831,10 @@ impl Submission {
         let (first, after) = ac.caps_wanted(im);
         ac.tracker.set_caps(first, after);
         ac.sync(im, Some(time));
-        ac.tracker.on_key_time(time.0, im.text_before_cursor().is_some());
+        // (a terminal tells nothing of its text: after a pause the word before
+        // is still a word, and this one gets its space)
+        let terminal = im.purpose() == imservice::ContentPurpose::Terminal;
+        ac.tracker.on_key_time(time.0, terminal || im.text_before_cursor().is_some());
         ac.engine.fix_i = ac.i_wanted(im);
         // (while other text comes in, an "i" before the word stays as it is)
         let (prose, want_ac) = (ac.prose_field(im) && !outside, ac.wanted(im).0);

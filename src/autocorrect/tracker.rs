@@ -366,6 +366,14 @@ impl Tracker {
         self.private = true;
     }
 
+    /// A key in a terminal: nothing is learned there either, but Backspace
+    /// still takes a swiped word back
+    pub fn terminal_key(&mut self) {
+        let swiped = self.swiped.take();
+        self.private_key();
+        self.swiped = swiped;
+    }
+
     /// Something of ours went out: a key, a tap on the strip, an edit that waited
     pub fn note_sent(&mut self, now_ms: u32) { self.last_sent_ms = Some(now_ms); }
 
@@ -1705,6 +1713,37 @@ mod tests {
         assert_eq!(run(&mut e, 150, false, "hello  you"), "Hello  you", "switched off");
         assert_eq!(run(&mut e, 150, true, "hello  <you  "), "Hello  you  ", "taken back, not made again");
         assert_eq!(run(&mut e, 150, true, "hello <  "), "Hello. ", "after a BackSpace");
+    }
+
+    #[test]
+    fn swiped_words_in_a_terminal() {
+        let w = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let e = engine();
+        let mut t = Tracker::default();
+        t.new_field();
+        t.set_caps(false, false);
+        // (the application is told that the text is known: a pause keeps the word)
+        t.on_key_time(1000, true);
+        assert_eq!(t.swipe(&w(&["list"]), false, None, None).unwrap().insert, "list", "no capital");
+        t.on_key_time(9000, true);
+        assert_eq!(t.swipe(&w(&["files"]), false, None, None).unwrap().insert, " files", "a space, also after a pause");
+        // Backspace soon after takes the word; much later only a letter
+        t.terminal_key();
+        t.on_key_time(9500, false);
+        assert_eq!(t.erase_swiped().unwrap().deleted, " files");
+        t.on_key_time(10000, true);
+        t.swipe(&w(&["again"]), false, None, None).unwrap();
+        t.terminal_key();
+        t.on_key_time(20000, false);
+        assert!(t.erase_swiped().is_none());
+        // Ctrl+C, Enter: the next word stands alone
+        t.swipe(&w(&["make"]), false, None, None).unwrap();
+        t.terminal_key();
+        t.reset();
+        assert_eq!(t.swipe(&w(&["install"]), false, None, None).unwrap().insert, "install");
+        t.terminal_key();
+        t.on_text("/", &e, false, None);
+        assert!(t.take_learned().is_empty() && t.take_written().is_empty(), "nothing is learned in a terminal");
     }
 
     #[test]
