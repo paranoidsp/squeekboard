@@ -184,6 +184,8 @@ static KEYBOARDS: &[(&'static str, &'static str)] = &[
     // Overlays
     ("emoji/us", include_str!("../data/keyboards/emoji/us.yaml")),
     ("emoji/us_wide", include_str!("../data/keyboards/emoji/us_wide.yaml")),
+    ("compact/us", include_str!("../data/keyboards/compact/us.yaml")),
+    ("compact-terminal/us", include_str!("../data/keyboards/compact-terminal/us.yaml")),
 
     // Workaround: Fallback to more appropriate layouts than US-English.
     // TODO: Consider creating layouts for these, if these are supposed to be different.

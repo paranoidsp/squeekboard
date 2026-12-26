@@ -417,7 +417,19 @@ pub mod c {
                     layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
                     submission.note_tap(tap);
                     submission.key_waits((&button).into(), options);
-                    layout.state.waits = Some(Waits { button, x: point.x, y: point.y, slides, repeats: false, slid: false });
+                    // a letter can also be the start of a swiped word
+                    let letter = layout.shape.get_button(&button).and_then(key_letter).is_some();
+                    let swipe = if letter && submission.swipe_wanted() { layout.swipe_keys() } else { None }
+                        .map(|keys| Swipe { button: button.clone(), keys, path: vec![start], moving: false, tap, rest: start });
+                    layout.state.waits = Some(Waits { button, x: point.x, y: point.y, slides, repeats: false, slid: false, swipe });
+                    drawing::queue_redraw(ui_keyboard);
+                    unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
+                    return;
+                }
+                if layout.shape.get_button(&button).map(|b| b.name.to_bytes() == crate::compact::MIC).unwrap_or(false) { crate::compact::pressed(); }
+                if let Some(keycodes) = layout.shape.get_button(&button).filter(|b| b.name.to_bytes() == crate::compact::INTERRUPT).map(|b| b.keycodes.clone()) {
+                    submission.press_with_control((&button).into(), &keycodes, Timestamp(time));
+                    layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
                     drawing::queue_redraw(ui_keyboard);
                     unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
                     return;
@@ -1660,6 +1672,11 @@ mod seat {
                 // FIXME: key id is unneeded with stateless locks
                 submission.tap_modifier(button_pos.into(), modifier, time);
             }
+            // (not from a password field, or with no field: nothing would change
+            // there now, and the next field would come as a surprise)
+            Action::Compact(compact) => if ui.is_some() && (!compact || submission.compact_fits()) {
+                crate::compact::choose(compact);
+            },
             // only show when UI is present
             Action::ShowPreferences => if let Some(ui) = &ui {
                 // only show when layout manager is available

@@ -324,7 +324,12 @@ fn render_button_at_position(
         c::eek_renderer_get_scale_factor(renderer)
     };
     let bounds = button.get_bounds();
+    // the dictation key of the compact keyboard says how far it is
+    let mic = if button.name.to_bytes() == crate::compact::MIC { Some(crate::compact::mic()) } else { None };
+    let locked = if mic == Some(crate::compact::Mic::Listening) { LockedStyle::Locked } else { locked };
+    let mic = mic.and_then(|m| std::ffi::CString::new(m.label()).ok());
     let (label_c, icon_name_c) = match &button.label {
+        Label::Text(_) if mic.is_some() => (mic.as_ref().unwrap().as_ptr(), ptr::null()),
         Label::Text(text) => (text.as_ptr(), ptr::null()),
         Label::IconName(name) => {
             let l = unsafe {

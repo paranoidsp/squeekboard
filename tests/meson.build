@@ -120,6 +120,7 @@ foreach layout : [
     
     # Block: Not languages.
     'emoji/us', 'emoji/us_wide',
+    'compact/us', 'compact-terminal/us',
     'number/us', 'number/us_wide',
     'pin/us', 'pin/us_wide',
 ]

@@ -221,6 +221,13 @@ pub struct Application {
     pub layout_choice: LayoutChoice,
     /// Manual override of the system layout
     pub overlay_layout: Option<popover::LayoutId>,
+    /// The keyboard to use if the compact one is chosen: Some for a text field
+    /// it may be used in, and until the keyboard has gone after it
+    pub compact_for: Option<ContentPurpose>,
+    /// The owner's switches that change the keys. Kept here, as the outcome of
+    /// the state before is worked out again to see whether the keys change.
+    pub compact_chosen: bool,
+    pub number_row_chosen: bool,
 }
 
 impl Application {
@@ -244,6 +251,9 @@ impl Application {
                 source: LayoutSource::Xkb,
             },
             overlay_layout: None,
+            compact_for: None,
+            compact_chosen: crate::compact::chosen(),
+            number_row_chosen: number_row_wanted(),
         }
     }
 
@@ -356,6 +366,18 @@ impl Application {
                 overlay_layout: Some(overlay_layout),
                 ..self
             },
+        };
+
+        let state = Self {
+            compact_for: match &state.im {
+                InputMethod::Active(im) => if crate::compact::fits(im.hint, im.purpose) { Some(im.purpose) } else { None },
+                // (it stays as it is while it goes away)
+                InputMethod::InactiveSince(_) if state.visibility_override == visibility::State::NotForced => state.compact_for,
+                InputMethod::InactiveSince(_) => None,
+            },
+            compact_chosen: crate::compact::chosen(),
+            number_row_chosen: number_row_wanted(),
+            ..state
         };
 
         if state.debug_mode_enabled {
@@ -518,6 +540,10 @@ fn with_number_row(height: PixelSize, output: Option<&OutputState>) -> PixelSize
     PixelSize { pixels: strip + cmp::min((keys as f64 * crate::layout::NUMBER_ROW_GROWTH) as u32, cmp::max(most, keys)), ..height }
 }
 
+fn compact_height(full: PixelSize) -> PixelSize {
+    PixelSize { pixels: cmp::min(crate::compact::HEIGHT * full.scale_factor, full.pixels), ..full }
+}
+
 impl ActorState for Application {
     type Event = Event;
     type Outcome = Outcome;
@@ -543,8 +569,10 @@ impl ActorState for Application {
                         InputMethod::Active(InputMethodDetails { purpose, .. }) => purpose,
                         InputMethod::InactiveSince(_) => ContentPurpose::Normal,
                     };
-                    let number_row = has_number_row(arrangement, purpose) && number_row_wanted();
-                    let height = if number_row { with_number_row(height, Some(&screen)) } else { height };
+                    let compact = self.compact_for.filter(|_| overlay.is_none() && self.compact_chosen);
+                    let purpose = compact.unwrap_or(purpose);
+                    let number_row = compact.is_none() && has_number_row(arrangement, purpose) && self.number_row_chosen;
+                    let height = if compact.is_some() { compact_height(height) } else if number_row { with_number_row(height, Some(&screen)) } else { height };
         
                     // TODO: Instead of setting size to 0 when the output is invalid,
                     // simply go invisible.
@@ -557,6 +585,7 @@ impl ActorState for Application {
                             overlay_name: overlay,
                             purpose,
                             number_row,
+                            compact: compact.is_some(),
                         }
                     };
 
@@ -704,6 +733,38 @@ pub mod test {
         }
     }
     
+    #[test]
+    fn the_compact_keyboard_changes_keys_and_height() {
+        use crate::event_loop::Outcome as _;
+        let now = Instant::now();
+        let mut outputs = HashMap::new();
+        outputs.insert(fake_output_id(1), OutputState {
+            current_mode: Some(crate::outputs::Mode { width: 1080, height: 2400 }),
+            geometry: Some(crate::outputs::Geometry {
+                transform: crate::outputs::c::Transform::Normal,
+                phys_size: crate::outputs::Size { width: Some(Millimeter(68)), height: Some(Millimeter(151)) },
+            }),
+            scale: 3,
+        });
+        let full = Application {
+            outputs,
+            im: InputMethod::Active(imdetails_new()),
+            physical_keyboard: Presence::Missing,
+            compact_for: Some(ContentPurpose::Normal),
+            ..application_with_fake_output(now)
+        };
+        let compact = Application { compact_chosen: true, ..full.clone() };
+        let height = |s: &Application| match s.get_outcome(now).panel { animation::Outcome::Visible { height, .. } => height.as_scaled_ceiling(), _ => panic!() };
+        assert!(height(&compact) == crate::compact::HEIGHT && height(&full) > 100);
+        let to = |a: &Application, b: &Application| a.get_outcome(now).get_commands_to_reach(&b.get_outcome(now)).layout_selection.map(|l| l.description.compact);
+        assert_eq!((to(&full, &compact), to(&compact, &full), to(&full, &full)), (Some(true), Some(false), None));
+        // on to a password
+        let secret = InputMethodDetails { purpose: ContentPurpose::Password, ..imdetails_new() };
+        let password = Application { compact_chosen: true, ..compact.apply_event(Event::InputMethod(InputMethod::Active(secret)), now) };
+        assert_eq!(password.compact_for, None);
+        assert_eq!(height(&password), height(&full));
+    }
+
     /// Check against the false showing bug.
     /// Expectation: it will get hidden and not appear again
     #[test]

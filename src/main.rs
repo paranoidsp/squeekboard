@@ -91,6 +91,7 @@ mod c {
         fn eekboard_context_service_set_layout(service: HintManager, name: *const c_char, layout: *const layout::Layout, timestamp: u32);
         // This should probably only get called from the gtk main loop,
         // given that dbus handler is using glib.
+        fn squeek_suggestions_show(shown: u32);
         fn dbus_handler_set_visible(dbus: *const DBusHandler, visible: u8);
     }
     
@@ -186,6 +187,7 @@ mod c {
         }
 
         if let Some(visible) = msg.dbus_visible_set {
+            if !visible { crate::compact::shown(false); }
             if dbus_handler != std::ptr::null() {
                 unsafe { dbus_handler_set_visible(dbus_handler, visible as u8) };
             }
@@ -198,9 +200,12 @@ mod c {
                 overlay_name,
                 purpose,
                 number_row,
+                compact,
             } = description;
             popover.send(popover::Event::Overlay(overlay_name.clone()));
-            let layout = loading::load_layout(&name, kind, purpose, &overlay_name, number_row);
+            // (its own folder of keyboards; the owner's choice of another one is not touched)
+            let folder = if compact { Some(crate::compact::keyboard(purpose).to_string()) } else { overlay_name.clone() };
+            let layout = loading::load_layout(&name, kind, purpose, &folder, number_row);
             let layout = Box::into_raw(Box::new(layout));
             // CSS can't express "+" in the class
             let name = overlay_name.unwrap_or(name).replace('+', "_");
@@ -211,7 +216,9 @@ mod c {
                 // Take out the pointer to a temp variable so that it outlives the set_layout call.
                 let name = name.as_ptr();
                 eekboard_context_service_set_layout(hint_manager, name, layout, 0);
+                squeek_suggestions_show((!compact) as u32);
             }
+            crate::compact::shown(compact);
         }
     }
     

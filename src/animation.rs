@@ -23,6 +23,8 @@ pub struct Contents {
     pub purpose: ContentPurpose,
     /// A row of digits above the letters
     pub number_row: bool,
+    /// One low row for dictation instead of the keyboard
+    pub compact: bool,
 }
 
 /// The outwardly visible state of visibility

@@ -108,7 +108,7 @@ pub fn watch_settings(state: crate::main::EventLoop) {
     use gio::prelude::SettingsExt;
     let schema = match gio::SettingsSchemaSource::default().and_then(|s| s.lookup("sm.puri.Squeekboard", true)) { Some(s) => s, None => return };
     let settings = gio::Settings::new("sm.puri.Squeekboard");
-    for key in ["key-height", "number-row"] {
+    for key in ["key-height", "number-row", "compact"] {
         if !schema.has_key(key) { continue; }
         let state = state.clone();
         settings.connect_changed(Some(key), move |s, k| {
