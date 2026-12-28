@@ -241,7 +241,7 @@ pub mod c {
             let repeated = submission.has_repeated();
             submission.repeat(None);
             // (a held letter: it is typed first, then gives way to what was chosen)
-            let choice = submission.take_choice();
+            let mut choice = submission.take_choice();
 
             if let Some(space) = layout.state.space.take() {
                 layout.state.active_buttons.remove(&space.button);
@@ -258,6 +258,11 @@ pub mod c {
                     let shifted = layout.shape.get_button(&swipe.button).and_then(key_letter).map(|l| l.is_uppercase()).unwrap_or(false);
                     submission.submit_swipe(&swipe.keys, &swipe.path, shifted, time);
                     // as after a key: a latched shift lets go
+                    if let Some(action) = action { layout.apply_view_transition(&action); }
+                } else if choice.as_ref().map(|c| submission.type_held(c)).unwrap_or(false) {
+                    // (held: the sign went out, the letter never did)
+                    choice = None;
+                    let action = layout.shape.get_button(&swipe.button).map(|b| b.action.clone());
                     if let Some(action) = action { layout.apply_view_transition(&action); }
                 } else {
                     // a tap: pressed now, released below

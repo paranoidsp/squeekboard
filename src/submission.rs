@@ -2264,6 +2264,27 @@ impl Submission {
     }
 
     /// `with` takes the place of the letter just typed
+    /// Swiping: the finger lifts from a letter that was held and nothing was
+    /// typed yet, so what was chosen is typed, and not the letter first and
+    /// then another in its place (Qt 6 had not reported the letter by then,
+    /// and the sign was lost every other time). False: type the letter.
+    pub fn type_held(&mut self, c: &Choices) -> bool {
+        if c.letter == "." || c.options[c.at] == c.letter || !self.modifiers_active.is_empty() { return false; }
+        let here = self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations());
+        if !c.field.map(|f| same_field(f, here)).unwrap_or(false) { return false; }
+        self.flush_waiting();
+        self.flush_pending();
+        self.deliver_parked();
+        let edit = match &mut self.autocorrect { Some(ac) => ac.tracker.sign(&c.options[c.at]), None => return false };
+        let time = self.now();
+        self.paused = false;
+        self.last_time = time;
+        self.last_key = std::time::Instant::now();
+        self.apply_edit(edit, false, String::new(), time);
+        self.autocorrect_update_strip();
+        true
+    }
+
     fn swap_letter(&mut self, letter: &str, with: &str, field: Option<u32>) -> bool {
         let here = self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations());
         if !field.map(|f| same_field(f, here)).unwrap_or(false) { return false; }
