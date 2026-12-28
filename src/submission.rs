@@ -445,6 +445,9 @@ pub struct Submission {
     sliding: Option<usize>,
     /// It lifted: they go once the app has told its text
     slid: Option<usize>,
+    /// What the app showed, during a slide from BackSpace, once that key had
+    /// taken its letter: Chromium may report the older text again after it
+    landed: Option<(std::time::Instant, String)>,
     pressed: Vec<(KeyStateId, SubmittedAction)>,
     keymap_fds: Vec<vkeyboard::c::KeyMap>,
     keymap_idx: Option<usize>,
@@ -1104,6 +1107,7 @@ impl Submission {
             erasing: None,
             erased: None,
             slid: None,
+            landed: None,
             sliding: None,
             held_letter: None,
             comma: None,
@@ -2359,6 +2363,11 @@ impl Submission {
         if self.waiting.is_some() || self.pending.is_held() { return None; }
         // a correction taken back on the way teaches nothing: the word is to go
         if let (Some(_), Some(ac)) = (self.erased.as_ref().and_then(|e| e.was.as_ref()), &mut self.autocorrect) { ac.engine.personal.forget_newest(); }
+        self.landed = match (&self.erased, self.around()) {
+            // (one letter gone, and no correction was taken back on the way)
+            (Some(e), Some((_, left, _))) if e.was.is_none() && e.left.strip_prefix(&left[..]).map(|rest| rest.chars().count() == 1).unwrap_or(false) => Some((e.since, left)),
+            _ => None,
+        };
         // let go of the key: the app must not repeat it
         self.erasing = None;
         self.handle_release(key.clone(), time);
@@ -2407,6 +2416,18 @@ impl Submission {
         if self.outside_comes() { return; }
         let (field, left, right) = match self.around_erase() { Some(a) => a, None => return };
         if !self.erased.as_ref().map(|e| e.field == field && e.follows(&left, &right)).unwrap_or(false) { return; }
+        // The app is back at the text from before BackSpace, which it showed
+        // without the letter a moment ago. It would work a deletion out from
+        // the older one and drop it, so BackSpace takes the letters one by one.
+        let since = self.erased.as_ref().map(|e| e.since);
+        if let Some((_, shown)) = self.landed.take().filter(|(at, _)| Some(*at) == since && self.erased.as_ref().map(|e| e.left == left).unwrap_or(false)) {
+            if self.erase_keycode.is_some() {
+                let time = self.now();
+                for _ in 0..crate::erased::last_words(&shown, words).chars().count() { self.press_erase(time); }
+                if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+                return;
+            }
+        }
         let gone = crate::erased::last_words(&left, words);
         // (what stands there but was not told is our own)
         let told = self.around().map(|(_, l, _)| l == left).unwrap_or(false);
