@@ -181,3 +181,263 @@ karthik -> =
 we saw Phosh -> =
 behaviuor -> behaviour
 updtaes -> updates
+
+# Issue #62: generic typos (triple-l, double-m, glued function words, missing letters)
+tellling -> telling
+callled -> called
+comme -> come
+ofthe -> of the
+atthe -> at the
+ofthis -> of this
+forthe -> for the
+inthe -> in the
+backto -> back to
+doyou -> do you
+thankyou -> thank you
+ifyou -> if you
+wantto -> want to
+needto -> need to
+haveto -> have to
+atleast -> at least
+tthe -> the
+gardn -> garden
+mornng -> morning
+windw -> window
+hosptal -> hospital
+kitchn -> kitchen
+
+# Issue #62: British spellings kept intact and British typos mended to British
+optimise -> =
+optimised -> =
+optimising -> =
+optimisation -> =
+summarise -> =
+initialise -> =
+serialise -> =
+normalise -> =
+synchronise -> =
+customise -> =
+prioritise -> =
+recognise -> =
+analyse -> =
+centre -> =
+theatre -> =
+metre -> =
+litre -> =
+fibre -> =
+defence -> =
+offence -> =
+licence -> =
+pretence -> =
+practise -> =
+catalogue -> =
+dialogue -> =
+grey -> =
+cheque -> =
+tyre -> =
+kerb -> =
+cancelled -> =
+cancelling -> =
+cancellation -> =
+labelling -> =
+signalled -> =
+channelled -> =
+enrol -> =
+enrolment -> =
+fulfil -> =
+fulfilment -> =
+skilful -> =
+wilful -> =
+instil -> =
+woollen -> =
+jewellery -> =
+aluminium -> =
+sulphur -> =
+aeroplane -> =
+manoeuvre -> =
+manoeuvring -> =
+sceptic -> =
+sceptical -> =
+programme -> =
+storey -> =
+cosy -> =
+yoghurt -> =
+whisky -> =
+omelette -> =
+artefact -> =
+judgement -> =
+acknowledgement -> =
+ageing -> =
+mould -> =
+focussed -> =
+focussing -> =
+benefitted -> =
+opitmise -> optimise
+coluor -> colour
+favuorite -> favourite
+orgnaise -> organise
+recgonise -> recognise
+initalise -> initialise
+normlaise -> normalise
+synchronse -> synchronise
+summairse -> summarise
+customsie -> customise
+standradise -> standardise
+neighbuor -> neighbour
+manoeuvr -> manoeuvre
+progamme -> programme
+
+# Issue #62: code, CLI, systems terms, and technical identifiers left alone
+fn -> =
+py -> =
+aarch -> =
+cgroup -> =
+instanceof -> =
+ints -> =
+mmap -> =
+popen -> =
+sizeof -> =
+uint -> =
+undef -> =
+wasm -> =
+const -> =
+typedef -> =
+nullptr -> =
+malloc -> =
+calloc -> =
+realloc -> =
+fprintf -> =
+snprintf -> =
+strcmp -> =
+memcpy -> =
+ioctl -> =
+epoll -> =
+pthread -> =
+syscall -> =
+usize -> =
+isize -> =
+println -> =
+eprintln -> =
+hashmap -> =
+hashset -> =
+rustc -> =
+clippy -> =
+meson -> =
+cmake -> =
+pkgbuild -> =
+makepkg -> =
+bluetoothctl -> =
+nftables -> =
+iptables -> =
+ripgrep -> =
+mkfs -> =
+umount -> =
+fsck -> =
+zstd -> =
+pytest -> =
+mypy -> =
+pylint -> =
+kwargs -> =
+elif -> =
+fastapi -> =
+pydantic -> =
+pnpm -> =
+esbuild -> =
+eslint -> =
+jsonl -> =
+protobuf -> =
+openapi -> =
+oidc -> =
+mtls -> =
+cidr -> =
+sysfs -> =
+procfs -> =
+devtmpfs -> =
+tmpfs -> =
+seccomp -> =
+selinux -> =
+apparmor -> =
+bwrap -> =
+dockerfile -> =
+terraform -> =
+ansible -> =
+nixos -> =
+nixpkgs -> =
+worktree -> =
+submodule -> =
+reflog -> =
+spdx -> =
+lgtm -> =
+valgrind -> =
+strace -> =
+ebpf -> =
+bpftrace -> =
+goroutine -> =
+traefik -> =
+haproxy -> =
+opentelemetry -> =
+duckdb -> =
+parquet -> =
+msgpack -> =
+cbor -> =
+ulid -> =
+bcrypt -> =
+scrypt -> =
+ecdsa -> =
+certbot -> =
+snake_case -> =
+teh_var -> =
+kebab-case -> =
+camelCase -> =
+PascalCase -> =
+std::vec -> =
+v1.2.3 -> =
+x86_64 -> =
+--config -> =
+-la -> =
+/usr/bin/env -> =
+~/src/project -> =
+
+# Issue #62: URLs, domains, and emails left alone
+https://example.com -> =
+http://example.org/teh -> =
+example.com -> =
+docs.rs/tokio -> =
+github.com/org/repo -> =
+localhost:8080/api -> =
+user@example.com -> =
+sub.domain.org -> =
+
+# Issue #62: generic names and places left alone
+Alice -> =
+Bob -> =
+Charlie -> =
+Diana -> =
+Elena -> =
+Marcus -> =
+London -> =
+Tokyo -> =
+Berlin -> =
+Paris -> =
+Debian -> =
+Fedora -> =
+Ubuntu -> =
+Docker -> =
+Nginx -> =
+Postgres -> =
+Kubernetes -> =
+Wayland -> =
+Linux -> =
+
+# Issue #62: unambiguous abbreviations left alone
+abt -> =
+appt -> =
+cba -> =
+hmu -> =
+irl -> =
+otw -> =
+tba -> =
+urs -> =
+wknd -> =
+wrt -> =
+yday -> =

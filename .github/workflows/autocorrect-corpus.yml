@@ -1,0 +1,21 @@
+name: Autocorrect Corpus
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Hunspell dictionary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hunspell libhunspell-dev hunspell-en-us
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run autocorrect corpus check
+        run: |
+          chmod +x tools/check-autocorrect.sh
+          tools/check-autocorrect.sh

@@ -101,8 +101,17 @@ impl Lexicon {
     /// "behaviour" next to "behavior", as common: a slip in it is mended to
     /// the spelling the owner uses
     fn add_british(&mut self) {
-        let new: Vec<Entry> = seen_words().map(|w| w.0).filter(|w| w.len() > 4 && self.get(w).is_none()).filter_map(|w|
+        let mut new: Vec<Entry> = seen_words().map(|w| w.0).filter(|w| w.len() > 4 && self.get(w).is_none()).filter_map(|w|
             american(w).iter().filter_map(|a| self.get(a)).filter(|e| e.written.is_none()).map(|e| e.freq).max().map(|f| Entry::new(w, f))).collect();
+        let mut have: HashSet<String> = new.iter().map(|e| e.lower.to_string()).collect();
+        for &(uk, us) in BRITISH_PAIRS {
+            if self.get(uk).is_none() && !have.contains(uk) {
+                if let Some(f) = self.get(us).filter(|e| e.written.is_none()).map(|e| e.freq) {
+                    new.push(Entry::new(uk, f));
+                    have.insert(uk.to_string());
+                }
+            }
+        }
         self.entries.extend(new);
         self.sort();
     }
@@ -366,13 +375,93 @@ fn words_in(list: &'static str) -> impl Iterator<Item = &'static str> {
     list.lines().filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace)
 }
 
+/// Common British spellings whose US form is in the word list (or hunspell),
+/// including pairs that suffix swaps do not cover and -ise words absent from seen.txt.
+const BRITISH_PAIRS: &[(&str, &str)] = &[
+    ("aeroplane", "airplane"), ("aeroplanes", "airplanes"), ("ageing", "aging"),
+    ("acknowledgement", "acknowledgment"), ("acknowledgements", "acknowledgments"),
+    ("aluminium", "aluminum"), ("anaemia", "anemia"), ("anaemic", "anemic"),
+    ("anaesthetic", "anesthetic"), ("archaeology", "archeology"), ("artefact", "artifact"),
+    ("artefacts", "artifacts"), ("authorise", "authorize"), ("authorised", "authorized"),
+    ("authorising", "authorizing"), ("benefitted", "benefited"), ("benefitting", "benefiting"),
+    ("cancellation", "cancelation"), ("cancellations", "cancelations"),
+    ("categorise", "categorize"), ("categorised", "categorized"), ("categorising", "categorizing"),
+    ("centralise", "centralize"), ("centralised", "centralized"),
+    ("channelled", "channeled"), ("channelling", "channeling"),
+    ("characterise", "characterize"), ("characterised", "characterized"),
+    ("cheque", "check"), ("cheques", "checks"), ("cosy", "cozy"),
+    ("councillor", "councilor"), ("counsellor", "counselor"),
+    ("customise", "customize"), ("customised", "customized"), ("customising", "customizing"),
+    ("defence", "defense"), ("deserialise", "deserialize"), ("deserialised", "deserialized"),
+    ("diarrhoea", "diarrhea"), ("distil", "distill"), ("distils", "distills"),
+    ("doughnut", "donut"), ("doughnuts", "donuts"), ("draught", "draft"), ("draughts", "drafts"),
+    ("encyclopaedia", "encyclopedia"), ("enrol", "enroll"), ("enrolment", "enrollment"), ("enrols", "enrolls"),
+    ("fibre", "fiber"), ("fibres", "fibers"), ("finalise", "finalize"), ("finalised", "finalized"),
+    ("focussed", "focused"), ("focussing", "focusing"), ("foetus", "fetus"),
+    ("fulfil", "fulfill"), ("fulfilment", "fulfillment"), ("fulfils", "fulfills"),
+    ("grey", "gray"), ("haemorrhage", "hemorrhage"),
+    ("initialise", "initialize"), ("initialised", "initialized"), ("initialising", "initializing"),
+    ("instalment", "installment"), ("instil", "instill"), ("instils", "instills"),
+    ("jewellery", "jewelry"), ("judgement", "judgment"), ("judgements", "judgments"),
+    ("kerb", "curb"), ("kerbs", "curbs"), ("labelling", "labeling"), ("leukaemia", "leukemia"),
+    ("licence", "license"), ("licences", "licenses"), ("localise", "localize"), ("localised", "localized"),
+    ("manoeuvre", "maneuver"), ("manoeuvred", "maneuvered"), ("manoeuvring", "maneuvering"),
+    ("marvellous", "marvelous"), ("maximise", "maximize"), ("maximised", "maximized"),
+    ("mediaeval", "medieval"), ("memorise", "memorize"), ("memorised", "memorized"),
+    ("mould", "mold"), ("moulds", "molds"), ("mouldy", "moldy"), ("moult", "molt"),
+    ("moustache", "mustache"), ("normalise", "normalize"), ("normalised", "normalized"),
+    ("normalising", "normalizing"), ("oesophagus", "esophagus"), ("oestrogen", "estrogen"),
+    ("offence", "offense"), ("offences", "offenses"), ("omelette", "omelet"),
+    ("optimisation", "optimization"), ("optimise", "optimize"), ("optimised", "optimized"), ("optimising", "optimizing"),
+    ("orthopaedic", "orthopedic"), ("paediatric", "pediatric"), ("paediatrician", "pediatrician"),
+    ("plough", "plow"), ("ploughed", "plowed"), ("ploughing", "plowing"),
+    ("practise", "practice"), ("practised", "practiced"), ("practising", "practicing"),
+    ("pretence", "pretense"), ("prioritise", "prioritize"), ("prioritised", "prioritized"),
+    ("programme", "program"), ("programmes", "programs"),
+    ("pyjamas", "pajamas"), ("sanitise", "sanitize"), ("sanitised", "sanitized"),
+    ("sceptic", "skeptic"), ("sceptical", "skeptical"), ("sceptics", "skeptics"),
+    ("serialise", "serialize"), ("serialised", "serialized"), ("serialising", "serializing"),
+    ("signalled", "signaled"), ("signalling", "signaling"), ("skilful", "skillful"),
+    ("smoulder", "smolder"), ("standardise", "standardize"), ("standardised", "standardized"),
+    ("storey", "story"), ("storeys", "stories"), ("sulphur", "sulfur"),
+    ("summarise", "summarize"), ("summarised", "summarized"), ("summarising", "summarizing"),
+    ("synchronise", "synchronize"), ("synchronised", "synchronized"), ("synchronising", "synchronizing"),
+    ("tyre", "tire"), ("tyres", "tires"), ("whisky", "whiskey"),
+    ("wilful", "willful"), ("woollen", "woolen"), ("yoghurt", "yogurt"),
+];
+
+/// British `-mme` words whose US form drops `-me` (never "comme" -> "com").
+const BRITISH_MME: &[(&str, &str)] = &[
+    ("programme", "program"), ("programmes", "programs"),
+    ("gramme", "gram"), ("grammes", "grams"),
+    ("kilogramme", "kilogram"), ("kilogrammes", "kilograms"),
+    ("milligramme", "milligram"), ("milligrammes", "milligrams"),
+    ("centigramme", "centigram"), ("centigrammes", "centigrams"),
+    ("decagramme", "decagram"), ("decagrammes", "decagrams"),
+    ("hectogramme", "hectogram"), ("hectogrammes", "hectograms"),
+];
+
 /// The American spelling of a British one, for the word list's sake
 fn american(lower: &str) -> Vec<String> {
     const SWAPS: &[(&str, &str)] = &[
         ("our", "or"), ("ise", "ize"), ("isa", "iza"), ("isi", "izi"), ("yse", "yze"), ("ysi", "yzi"), ("lled", "led"), ("lling", "ling"),
-        ("ller", "ler"), ("tre", "ter"), ("ogue", "og"), ("ence", "ense"), ("mme", "m"), ("lment", "llment"), ("aes", "es"), ("grey", "gray"), ("cheque", "check"),
+        ("ller", "ler"), ("tre", "ter"), ("ogue", "og"), ("ence", "ense"), ("lment", "llment"), ("aes", "es"), ("grey", "gray"), ("cheque", "check"),
     ];
-    SWAPS.iter().flat_map(|(b, a)| lower.match_indices(b).map(move |(i, _)| format!("{}{}{}", &lower[..i], a, &lower[i + b.len()..]))).collect()
+    let mut out: Vec<String> = Vec::new();
+    for &(b, a) in SWAPS {
+        for (i, _) in lower.match_indices(b) {
+            // Never turn a triple-l typo ("tellling", "callled") into a valid word
+            if matches!(b, "lled" | "lling" | "ller") && lower[..i].ends_with('l') { continue; }
+            out.push(format!("{}{}{}", &lower[..i], a, &lower[i + b.len()..]));
+        }
+    }
+    for &(uk, us) in BRITISH_MME {
+        if lower == uk { out.push(us.to_string()); }
+    }
+    for &(uk, us) in BRITISH_PAIRS {
+        if lower == uk { out.push(us.to_string()); }
+    }
+    out
 }
 
 /// Where the finger landed for one letter: from the key's centre, in key
@@ -1294,6 +1383,32 @@ pub mod tests {
         assert!(!e.is_taught("qwop") && e.is_taught("kubectl"));
         assert_eq!(fs::read_to_string(&p).unwrap(), "Kubectl\nzsh\n");
         fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn british_spellings_and_triple_l_typos() {
+        let mut lex = Lexicon::parse(include_str!("../../data/words/en.txt"));
+        lex.add_rarer(include_str!("../../data/words/more.txt"));
+        let e = Engine::new(lex, None, Personal::load(None));
+        // British words stay intact
+        for w in ["optimise", "optimisation", "summarise", "initialise", "normalise",
+                  "synchronise", "customise", "labelling", "signalled", "fibre", "pretence",
+                  "enrol", "enrolment", "fulfil", "instil", "woollen", "sceptic", "storey",
+                  "mould", "focussed", "focussing", "benefitted", "programme", "practise", "licence"] {
+            assert!(e.is_known(w), "{} should be known", w);
+            assert_eq!(e.correction(w, &Context::bare(w)), None, "{} should stay", w);
+        }
+        // Typos of British words mend to British, not American
+        for (typed, want) in [("opitmise", "optimise"), ("coluor", "colour"), ("favuorite", "favourite"),
+                              ("behaviuor", "behaviour"), ("orgnaise", "organise"), ("recgonise", "recognise"),
+                              ("initalise", "initialise"), ("normlaise", "normalise"), ("synchronse", "synchronise")] {
+            assert_eq!(e.correction(typed, &Context::bare(typed)).as_deref(), Some(want), "{} -> {}", typed, want);
+        }
+        // Triple-l and double-m typos must not be treated as valid British spellings
+        for (typed, want) in [("tellling", "telling"), ("callled", "called"), ("comme", "come")] {
+            assert!(!e.is_known(typed), "{} must not be known", typed);
+            assert_eq!(e.correction(typed, &Context::bare(typed)).as_deref(), Some(want), "{} -> {}", typed, want);
+        }
     }
 
     #[test]
