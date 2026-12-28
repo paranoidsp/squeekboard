@@ -2152,7 +2152,10 @@ impl Submission {
         self.flush_pending();
         self.deliver_parked();
 
-        if !mods_are_on && matches!(&data, SubmitData::Keycodes) && keycodes.first().map(|k| k.code) == Some(ENTER) { self.mend_i(false); }
+        if !mods_are_on && matches!(&data, SubmitData::Keycodes) && keycodes.first().map(|k| k.code) == Some(ENTER) {
+            self.mend_i(false);
+            if let Some(ac) = &mut self.autocorrect { ac.tracker.entered(); }
+        }
         let stop = matches!(&data, SubmitData::Text(t) if t.as_bytes() == b".");
         if !mods_are_on && (self.autocorrect_press(&data, time) || (stop && self.mend_i(true))) {
             self.pressed.push((key_id, SubmittedAction::IMService));
