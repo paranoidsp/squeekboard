@@ -1380,13 +1380,24 @@ impl Submission {
     }
 
     /// Enter (or, with `stop`, a full stop) after an "i" that is the app's
-    /// text already. Only where the app deletes from the text it has, and has
-    /// told us of the "i". True if it is mended, and the stop typed.
-    fn mend_i(&mut self, stop: bool) -> bool {
+    /// text already. Where the app deletes from the text it has, and has told
+    /// us of the "i": one edit. Where its report lags behind (Chromium, which
+    /// deletes from that report): a BackSpace key and the "I", when what we
+    /// have sent since agrees with it. True if it is mended, and the stop typed.
+    fn mend_i(&mut self, stop: bool, time: Timestamp) -> bool {
         if self.outside_writes() { return false; }
+        let has_erase = self.erase_keycode.is_some();
         let (ac, im) = match (&mut self.autocorrect, &mut self.imservice) { (Some(ac), Some(im)) if im.is_active() => (ac, im), _ => return false };
-        if !im.answers_at_once() || im.has_selection() || !ac.i_wanted(im) { return false; }
-        let text = match im.text_before_cursor() { Some(t) => t, None => return false };
+        let lags = !im.answers_at_once();
+        if lags && !(has_erase && im.answers_behind()) { return false; }
+        if im.has_selection() || !ac.i_wanted(im) { return false; }
+        let report = match im.text_before_cursor() { Some(t) => t, None => return false };
+        // (a stop is not in the app yet, and in the tracker already)
+        let text = match (lags, stop) {
+            (false, _) => report,
+            (true, false) => match ac.tracker.text_now(&report) { Some(t) => t, None => return false },
+            (true, true) => match ac.tracker.text_now(&report) { Some(t) => t.strip_suffix('.').map(String::from).unwrap_or(t), None => return false },
+        };
         let new = if stop {
             // (the tracker has the stop already, the app has not)
             if !crate::autocorrect::contractions::ends_with_i(&text) { return false; }
@@ -1396,7 +1407,11 @@ impl Submission {
         let old = new.to_lowercase();
         let old = if stop { old.trim_end_matches('.') } else { &old };
         if !text.ends_with(old) { return false; }
-        if let Ok(t) = CString::new(new.as_str()) {
+        let t = match CString::new(new.as_str()) { Ok(t) => t, Err(_) => return false };
+        if lags {
+            for _ in old.chars() { self.press_erase(time); }     // "i", or "i." at Enter
+            self.commit_text(t);
+        } else {
             let _ = im.delete_surrounding_text(old.len() as u32, 0).and_then(|()| im.commit_string(&t)).and_then(|()| im.commit());
             ac.note_text(im.serial(), Some(&new));
         }
@@ -2157,11 +2172,11 @@ impl Submission {
         self.deliver_parked();
 
         if !mods_are_on && matches!(&data, SubmitData::Keycodes) && keycodes.first().map(|k| k.code) == Some(ENTER) {
-            self.mend_i(false);
+            self.mend_i(false, time);
             if let Some(ac) = &mut self.autocorrect { ac.tracker.entered(); }
         }
         let stop = matches!(&data, SubmitData::Text(t) if t.as_bytes() == b".");
-        if !mods_are_on && (self.autocorrect_press(&data, time) || (stop && self.mend_i(true))) {
+        if !mods_are_on && (self.autocorrect_press(&data, time) || (stop && self.mend_i(true, time))) {
             self.pressed.push((key_id, SubmittedAction::IMService));
             self.autocorrect_update_strip();
             return;
