@@ -564,7 +564,7 @@ eek_gtk_keyboard_init (EekGtkKeyboard *self)
     g_autoptr(GError) err = NULL;
 
     if (lfb_init(SQUEEKBOARD_APP_ID, &err)) {
-        priv->event = lfb_event_new ("button-pressed");
+        priv->event = lfb_event_new ("key-pressed");
     } else {
         g_warning ("Failed to init libfeedback: %s", err->message);
     }
