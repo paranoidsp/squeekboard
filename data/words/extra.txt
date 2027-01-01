@@ -1,6 +1,6 @@
 # Words neither word list knows, written by hand for squeekboard-omamobile. Autocorrect never changes them.
 # computing
-async await npm npx yaml json toml regex mutex cron systemd systemctl journalctl dmesg sudo ssh sshd scp rsync grep awk sed tmux vim nvim emacs bash zsh bashrc zshrc
+wordpress async await npm npx yaml json toml regex mutex cron systemd systemctl journalctl dmesg sudo ssh sshd scp rsync grep awk sed tmux vim nvim emacs bash zsh bashrc zshrc
 env venv pip numpy scipy pandas pytorch python rust rustc golang typescript javascript nodejs jsx tsx css html http https url urls uri api apis sdk cli gui ui ux ci cd pr prs repo repos
 git github gitlab gitea rebase rebased rebasing changelog readme semver config configs dotfiles localhost kubectl kubernetes docker podman nginx postgres sqlite mysql redis graphql
 uuid guid utf ascii int bool enum struct stdin stdout stderr printf argv param params middleware frontend backend fullstack webhook webhooks oauth jwt cors dns dhcp ipv vpn lan wan wlan ssid
@@ -35,3 +35,5 @@ udhar umar unka unke unki unko upar uska uske uski usko vaise waise wahan wahi w
 bday yass thanx yeet welp tdy broo sumit parth aamir bua behen akka gaon sach padta sakte chakkar shillong dadar quickshell syncthing wireplumber
 # first names, by hand
 aarti abhay abhinav aditi ajit akhil akshay alok aman amar ameya aniket anirudh anuj anusha aparna arnav arvind ashok ashwin ashwini atul avinash ayush bhavana bhavesh bhavna chaitanya chetan darshan deepa devansh dhruv dilip dipika disha farhan girish govind gurpreet harish harpreet hemant hitesh imran isha ishita jayesh kailash kamal kapil kartik ketan lalit latha lokesh mahesh mandar mansi mithun mohit mukul nagesh narendra neeraj nilesh niraj nitin nitish omkar pallavi parul pawan payal piyush poonam prachi prafulla prajwal pramod prashant prateek pratik praveen prerna puneet radhika raghav raghu rajat rajiv ramya ranjit renu richa rishabh ritika ronak rucha ruchi rupa rupali sahil sameer sampath sanjana sanket saurabh savita seema shailesh shalini sharad shilpa shivam shobha shraddha shreyas shubham shweta siddharth siddhesh smita snehal sonal sonali srikanth sudhir sujata sujay sumeet supriya surabhi suraj surbhi sushant sushil sushma swathi tanmay tanvi tejas tushara uday ujjwal umesh vaibhav vandana vani varsha varsh vasant vedant venkat vidhi vijaya vineet vinod vipin viraj vishwas yamini yogesh yuvraj zoya reddy garg nath rai das datta dutt ghose hari madan sood lal
+# short forms and Hindi, left alone before letters left out were mended; from a review
+ofc convo smth txt fomo sys usr idx init wip pto gn ikr tha thi haa wah jee desi leh jaan pari bae mins maida toor ddos ssl

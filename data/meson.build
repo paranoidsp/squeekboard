@@ -37,6 +37,7 @@ install_data(
   'words/en.txt',
   'words/more.txt',
   'words/pairs.txt',
+  'words/triples.txt',
   install_dir: get_option('datadir') / 'squeekboard' / 'words'
 )
 
