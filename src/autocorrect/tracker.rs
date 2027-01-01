@@ -6,7 +6,7 @@
  */
 
 use super::contractions;
-use super::engine::{is_word_char, Context, Engine, Pick, Strip};
+use super::engine::{is_word_char, Context, Engine, Pick, Strip, Tap};
 use super::split_tail;
 
 /// Replace `delete_bytes` before the cursor with `insert`
@@ -36,8 +36,121 @@ fn is_trigger(text: &str) -> bool {
     matches!(text, " " | "." | "," | "!" | "?" | ";" | ":")
 }
 
+/// What the text before the cursor should read once the app has applied all
+/// we sent, and how it read after each of the last few keys. Reports come
+/// late: Chromium 159 by one commit always, by two or more when typing runs
+/// at 8-10 keys a second. A report is either one of these states (just late)
+/// or the app changed its text.
+#[derive(Default)]
+struct Sent {
+    text: String,
+    states: std::collections::VecDeque<String>,
+    /// The newest of `states` a report has shown. Reports come in order: one
+    /// that fits only an older state is news (the app went back to it, or
+    /// emptied the field)
+    seen: usize,
+    /// What stands before `text` is not known
+    open: bool,
+}
+
+/// Keys a report can be late by, and letters worth remembering
+const SENT_STATES: usize = 12;
+const SENT_CHARS: usize = 64;
+
+impl Sent {
+    fn restart(&mut self, text: Option<&str>) {
+        self.states.clear();
+        self.seen = 0;
+        self.open = text.is_none();
+        self.text = text.unwrap_or("").to_string();
+        if text.is_some() { self.remember(); }
+    }
+
+    fn remember(&mut self) {
+        let n = self.text.chars().count();
+        if n > SENT_CHARS { self.text = self.text.chars().skip(n - SENT_CHARS).collect(); }
+        if self.states.len() == SENT_STATES { self.states.pop_front(); self.seen = self.seen.saturating_sub(1); }
+        self.states.push_back(self.text.clone());
+    }
+
+    fn replace(&mut self, deleted: &str, insert: &str) {
+        match self.text.strip_suffix(deleted) {
+            Some(rest) => self.text = format!("{}{}", rest, insert),
+            None => { self.restart(None); self.text = insert.to_string(); },
+        }
+        self.remember();
+    }
+
+    fn erase(&mut self) {
+        // (an empty text says nothing about what BackSpace took)
+        if self.text.pop().is_none() { self.restart(None); } else { self.remember(); }
+    }
+
+    /// `state` is what the report shows. The report may be only the current
+    /// line (GTK3), and we may know only the end of the text.
+    fn shows(&self, report: &str, state: &str) -> bool {
+        let line = |t: &str| t.rsplit('\n').next().unwrap_or("").to_string();
+        let (r, s) = (line(report), line(state));
+        if r == s { return true; }
+        let partly = self.open || state.chars().count() >= SENT_CHARS;
+        partly && !r.is_empty() && !s.is_empty() && split_tail(&r) == split_tail(&s) && (r.ends_with(&s) || s.ends_with(&r))
+    }
+
+    /// The report is how the text read a few keys ago: the first state it fits
+    fn late(&self, report: &str) -> Option<usize> {
+        (self.seen..self.states.len()).find(|i| self.shows(report, &self.states[*i]))
+    }
+
+    /// The report plus the keys it does not show yet: finds the place in
+    /// what we sent where the report stops. None when that is not clear.
+    fn complete(&self, report: &str) -> Option<String> {
+        let sent: Vec<char> = self.text.chars().collect();
+        let rep: Vec<char> = report.chars().rev().take(SENT_CHARS).collect();
+        let token = split_tail(report).1.chars().count();
+        let same = |a: &char, b: &char| a == b || a.to_lowercase().eq(b.to_lowercase());
+        let (mut best, mut at, mut tie) = (0, 0, false);
+        for m in 1..=sent.len() {
+            let n = sent[..m].iter().rev().zip(rep.iter()).take_while(|(a, b)| same(a, b)).count();
+            if n == 0 || (n < token && !(self.open && n == m)) { continue; }
+            if n > best { best = n; at = m; tie = false; } else if n == best { tie = true; }
+        }
+        if best == 0 {
+            // everything we know of came after this report
+            if !self.open || sent.is_empty() { return None; }
+            at = 0;
+        } else if tie { return None; }
+        Some(report.chars().chain(sent[at..].iter().copied()).collect())
+    }
+}
+
+/// What is known about a report besides its text
+#[derive(Default, Clone, Copy)]
+pub struct How {
+    /// The app says the change was not ours
+    pub other: bool,
+    /// It has reported more than once since our last text went out. One
+    /// report may be the answer to that text, and Chromium answers with what
+    /// stood there before.
+    pub settled: bool,
+    /// No key for REST_MS
+    pub rested: bool,
+    /// No key for LONG_REST_MS: one report is enough, unless it is empty
+    pub long_rested: bool,
+}
+
+/// Does `text` end with `deleted`, and is that a whole word there? Replacing
+/// the end of a longer word is never meant ("act" + "ive" -> "actI've").
+pub fn whole_word_before(text: &str, deleted: &str) -> bool {
+    text.strip_suffix(deleted).map(|rest| !deleted.starts_with(char::is_alphabetic) || !rest.ends_with(char::is_alphabetic)).unwrap_or(false)
+}
+
+/// Longer than any report takes, shorter than reaching for another place
+const REST_MS: u32 = 300;
+const LONG_REST_MS: u32 = 1000;
+
 #[derive(Default)]
 pub struct Tracker {
+    sent: Sent,
     /// The word before the cursor, as far as we know
     word: String,
     /// The token (since the last whitespace) holding it
@@ -45,6 +158,7 @@ pub struct Tracker {
     last: Option<LastCorrection>,
     /// Time (ms) of the last key we saw, for fields without surrounding text
     last_key_ms: Option<u32>,
+    last_sent_ms: Option<u32>,
     /// Capitalise the first word of the field / after . ! ? and a newline
     caps_first: bool,
     caps_after: bool,
@@ -59,7 +173,40 @@ pub struct Tracker {
     last_commit: Option<String>,
     /// Lower case originals whose correction was undone in this field
     declined: Vec<String>,
+    /// Letters typed one after the other since the last separator, all as
+    /// plain keys that we did not capitalise; None after a BackSpace (the
+    /// owner may have taken a capital back)
+    run: Option<String>,
+    /// Where the next letter was hit; where each letter of `word` was
+    tap: Option<Tap>,
+    taps: Vec<Option<Tap>>,
+    /// `word` starts with a capital that we did not make
+    own_capital: bool,
+    at_start_was: Option<bool>,
+    /// The word we put in with a space of our own after it (a tap on the
+    /// strip), while that space is still the last thing in the text. The
+    /// owner's own Space is then swallowed, a stop takes our space's place.
+    auto_space: Option<String>,
+    /// The last word we corrected, and how often BackSpace came since: typed
+    /// again after erasing our word, it is what the owner wants
+    corrected: Option<(String, u32)>,
+    learned: Vec<String>,
 }
+
+/// Marks written right after a word
+fn closes(text: &str) -> bool { matches!(text, "." | "," | "!" | "?" | ";" | ":" | ")" | "]" | "}" | "%" | "\u{2019}" | "\u{201d}" | "\u{2026}") }
+
+/// "i.e." "e.g." "a.m." "etc.": a stop that rarely ends a sentence. A missing
+/// capital is easier to live with than a wrong one ("i.e. This").
+pub fn is_abbreviation(token: &str) -> bool {
+    let t = match token.trim_start_matches(['(', '"', '\'', '[']).strip_suffix('.') { Some(t) => t, None => return false };
+    if ["etc", "vs", "ie", "eg", "approx", "incl"].contains(&t.to_lowercase().as_str()) { return true; }
+    t.contains('.') && t.split('.').all(|p| p.chars().count() == 1 && p.chars().all(char::is_alphabetic))
+}
+
+/// A field that holds nothing but this many letters of ours at most still
+/// gets its first letter capitalised (late_capital)
+const LATE_CAPITAL_MAX: usize = 4;
 
 /// Where the text before the cursor leaves the next letter: Some(true) at
 /// the field start (`first`) or after a sentence end or newline (`after`).
@@ -70,7 +217,8 @@ pub fn sentence_start(before: &str, first: bool, after: bool) -> Option<bool> {
     if trimmed.len() == before.len() { return Some(false); }   // inside a word or after a mark
     if trimmed.is_empty() { return Some(first); }
     if trimmed.ends_with('\n') { return Some(after); }
-    Some(after && trimmed.ends_with(['.', '!', '?']))
+    let last = trimmed.rsplit(char::is_whitespace).next().unwrap_or("");
+    Some(after && trimmed.ends_with(['.', '!', '?']) && !is_abbreviation(last))
 }
 
 /// In a field that sends no surrounding text a tap can move the cursor
@@ -78,57 +226,101 @@ pub fn sentence_start(before: &str, first: bool, after: bool) -> Option<bool> {
 /// forget it rather than delete text elsewhere with BackSpace.
 pub const BLIND_IDLE_MS: u32 = 2500;
 
-/// Should the tracker take the app's text as the truth at this key?
-/// `cause_other`: the app said the last change was not ours. GTK3 never
-/// says so for its own edits, and does not even report them until the
-/// next commit: after `gtk_entry_set_text("")` (an app clearing its field
-/// after sending) the keyboard still saw the old text, and the next word
-/// was followed as old-word + new letters ('E' + 'hi' -> corrected to
-/// 'Who'; 'E' + 'teh' never corrected). The first surrounding text after
-/// our next commit shows it: it ends with what we just committed
-/// (`has_our_commit`) but not with the word we follow. That is an app
-/// edit, so adopt it. Text that still lacks our commit, or whose last
-/// token is a shorter prefix of ours (`lags`), is a stale report (Chromium)
-/// and is left alone.
-pub fn app_changed_text(
-    same_serial: bool,
-    cause_other: bool,
-    agrees: bool,
-    has_our_commit: bool,
-    lags: bool,
-) -> bool {
-    if same_serial { return false; }    // nothing new since our commit
-    if cause_other { return true; }
-    !agrees && has_our_commit && !lags
-}
-
-/// Chromium 159 answers each of our commits with the text from *before*
-/// it, so its report is one commit behind, and a field the page cleared
-/// shows up only through that lag (7T trace 2026-12-22: after commit 'w' it
-/// reported "E", after 'i' "w", the 'E' long gone). The report plus our
-/// last commit is then the app's text. Only for a one-character commit: a
-/// correction's stale report must not be glued to its commit.
-pub fn one_behind(before_cursor: &str, last_commit: Option<&str>) -> Option<String> {
-    let c = last_commit?;
-    // (a field that upper-cases what is typed shows "TEH" for our 'h': fresh)
-    if c.chars().count() != 1 || before_cursor.to_lowercase().ends_with(&c.to_lowercase()) { return None; }
-    Some(format!("{}{}", before_cursor, c))
-}
-
 impl Tracker {
-    pub fn new() -> Tracker { Tracker::default() }
+    pub fn new() -> Tracker { Tracker { run: Some(String::new()), ..Tracker::default() } }
 
-    /// Adopts the one-commit-behind reading of a report (one_behind) when
-    /// it disagrees with what we follow and is not just an older state of
-    /// it. True if it adopted.
-    pub fn adopt_one_behind(&mut self, before_cursor: &str, last_commit: Option<&str>) -> bool {
-        match one_behind(before_cursor, last_commit) {
-            Some(text) if !self.agrees_with(&text) && !self.lags(&text) => {
-                self.adopt(&text);
-                true
-            },
+    /// The app reported its text, and it is news since our last commit.
+    /// `other`: the app says the change was not ours (a moved cursor): believe
+    /// it. GTK3 and Chromium do not say so when a page or app clears its field
+    /// after sending (7T traces 2026-12-22: 'E', cleared, 'hi' was followed as
+    /// "Ehi"); there the text gives it away: it is no state the field should
+    /// have been in. It may still lack our latest keys, which `complete` adds.
+    /// True if the app's text replaced what we followed.
+    pub fn follow(&mut self, report: &str, how: How) -> bool {
+        let newest = self.sent.states.len().saturating_sub(1);
+        // just what we expect is no news, whoever changed it (Qt6 says `other`
+        // of our own edits): the space we brought stays ours
+        if how.other && !self.sent.open && self.sent.states.back().map(|s| s == report).unwrap_or(false) && self.agrees_with(report) {
+            self.sent.seen = newest;
+            return false;
+        }
+        // (Chromium says so of our BackSpace key, with the text from before it)
+        let erased = newest > 0 && self.sent.states[newest].len() < self.sent.states[newest - 1].len();
+        if how.other && (how.rested || !erased || self.sent.late(report) != Some(newest - 1)) { return self.take(report); }
+        if let Some(i) = self.sent.late(report) {
+            // at rest only our last key can be missing (Chromium)
+            if !how.rested || i + 1 >= newest {
+                self.sent.seen = i;
+                // our own account of the newest text was off
+                if i == newest && !self.sent.open && !self.agrees_with(report) { return self.take(report); }
+                return false;
+            }
+        } else if self.agrees_with(report) && !(how.rested && how.settled) { return false; }
+        if report.is_empty() {
+            // emptied by the app. Unless settled, what we typed since is on its
+            // way: likely the last key only; the next reports complete it if
+            // it was more
+            if how.settled { return self.take(report); }
+            let last = self.sent.text.chars().last().filter(|c| !c.is_whitespace()).map(String::from).unwrap_or_default();
+            self.take(&last);
+            self.sent.open = true;
+            return true;
+        }
+        let at_rest = how.long_rested || (how.rested && how.settled);
+        match self.sent.complete(report) {
+            // The start of what we sent, and the rest is not on its way any
+            // more: the owner went back in the text (a tap, BackSpace held down)
+            Some(text) if at_rest && split_tail(&text) == split_tail(&self.sent.text) && text != report => self.take(report),
+            // (a field that shows what is typed in capitals is no news)
+            Some(text) if split_tail(&text).1.to_lowercase() != self.token.to_lowercase() => self.take(&text),
+            None if at_rest => self.take(report),
             _ => false,
         }
+    }
+
+    /// The app's text, for good: what we could undo or join was elsewhere
+    fn take(&mut self, text: &str) -> bool {
+        self.last = None;
+        self.auto_space = None;
+        self.adopt(text);
+        true
+    }
+
+    /// Something of ours went out: a key, a tap on the strip, an edit that waited
+    pub fn note_sent(&mut self, now_ms: u32) { self.last_sent_ms = Some(now_ms); }
+
+    /// No key for a while: nothing but a last key (Chromium) is on its way
+    pub fn rested(&self, now_ms: u32) -> bool { self.idle(now_ms, REST_MS) }
+
+    /// So long that every report is in, even from a busy phone
+    pub fn long_rested(&self, now_ms: u32) -> bool { self.idle(now_ms, LONG_REST_MS) }
+
+    fn idle(&self, now_ms: u32, ms: u32) -> bool { self.last_sent_ms.map(|t| now_ms.wrapping_sub(t) as i32 > ms as i32).unwrap_or(true) }
+
+    /// The app's text cannot be what we followed, however late it is: an edit
+    /// made for our idea of the word would hit other letters
+    pub fn contradicts(&self, report: &str) -> bool {
+        !self.agrees_with(report) && self.sent.late(report).is_none()
+            && self.sent.complete(report).map(|t| !self.agrees_with(&t)).unwrap_or(true)
+    }
+
+    /// Does `text` end with a word the owner gave a capital (a name)? At the
+    /// start of a sentence the capital may be ours.
+    fn capital_in(&self, text: &str) -> bool {
+        let (w, t) = split_tail(text);
+        w.chars().next().map(char::is_uppercase).unwrap_or(false)
+            && sentence_start(&text[..text.len() - t.len()], self.caps_first, self.caps_after) != Some(true)
+    }
+
+    /// Is there a correction to take back?
+    pub fn can_undo(&self) -> bool { self.last.is_some() }
+
+    /// The word before the cursor as the text we sent has it
+    fn resync(&mut self) {
+        if self.sent.open { return; }
+        let (w, t) = split_tail(&self.sent.text);
+        if w != self.word { self.own_capital = self.capital_in(&self.sent.text); self.word = w.to_string(); self.taps.clear(); }
+        if t != self.token { self.token = t.to_string(); }
     }
 
     pub fn word(&self) -> &str { &self.word }
@@ -144,6 +336,7 @@ impl Tracker {
             }
         }
         self.last_key_ms = Some(now_ms);
+        self.last_sent_ms = Some(now_ms);
     }
 
     pub fn set_caps(&mut self, first: bool, after: bool) {
@@ -154,9 +347,21 @@ impl Tracker {
     /// Another field: forget what was declined in the last one too
     pub fn new_field(&mut self) {
         self.reset();
+        self.corrected = None;
         self.declined.clear();
         self.last_commit = None;
     }
+
+    /// Where on its key the letter about to be typed was hit
+    pub fn note_tap(&mut self, tap: Option<Tap>) { self.tap = tap; }
+
+    /// The word's taps, if we saw all of it being typed
+    fn word_taps(&self) -> &[Option<Tap>] { if self.taps.len() == self.word.chars().count() { &self.taps } else { &[] } }
+
+    /// Words to remember for good
+    pub fn take_learned(&mut self) -> Vec<String> { std::mem::take(&mut self.learned) }
+
+    fn note_erase(&mut self) { if let Some(c) = &mut self.corrected { c.1 += 1; } }
 
     pub fn note_commit(&mut self, text: Option<&str>) {
         self.last_commit = text.map(String::from);
@@ -176,7 +381,7 @@ impl Tracker {
         let text = if self.agrees_with(report) {
             report.to_string()
         } else {
-            // Chromium, one commit behind. Not one_behind(): "se" + "e" ends
+            // Chromium, one commit behind. "se" + "e" ends
             // with our commit already, yet the word we follow is "see"
             let c = self.last_commit.as_deref().filter(|c| c.chars().count() == 1)?;
             Some(format!("{}{}", report, c)).filter(|t| self.agrees_with(t))?
@@ -184,7 +389,32 @@ impl Tracker {
         contractions::with_next_word(&text).filter(|(old, _)| !self.is_declined(old))
     }
 
+    /// The whole text before the cursor is a few letters we have just typed,
+    /// and they began in lower case: the field was emptied without a word to
+    /// us (a chat app after Send; GTK3 and Chromium report it only with a
+    /// later commit), so its first word started in lower case. The edit
+    /// replaces them and brings `next` along.
+    fn late_capital(&mut self, next: &str, before: Option<&str>) -> Option<Edit> {
+        // (GTK3's text view reports only the current line, hence caps_after too)
+        if !self.caps_first || !self.caps_after || next.chars().count() != 1 { return None; }
+        let run = self.run.as_deref()?;
+        let word = self.word.clone();
+        let n = word.chars().count();
+        if n == 0 || n > LATE_CAPITAL_MAX || self.token != word || !run.ends_with(word.as_str()) { return None; }
+        let before = before?;
+        // the report, or (Chromium, one commit behind) the report and our last letter
+        // or it is a few letters behind: the field held only the start of our word
+        let whole = (!before.is_empty() && word.starts_with(before)) || self.last_commit.as_deref()
+            .map(|c| c.chars().count() == 1 && format!("{}{}", before, c) == word).unwrap_or(false);
+        if !whole || !word.chars().next().map(char::is_lowercase).unwrap_or(false) { return None; }
+        let up: String = word.chars().next().unwrap().to_uppercase().chain(word.chars().skip(1)).collect();
+        Some(Edit { delete_bytes: word.len() as u32, insert: format!("{}{}", up, next), deleted: word })
+    }
+
     pub fn reset(&mut self) {
+        self.sent.restart(None);
+        self.auto_space = None;
+        self.run = Some(String::new());
         self.at_start = None;
         self.pending_end = false;
         self.word.clear();
@@ -199,20 +429,16 @@ impl Tracker {
         w == self.word && t == self.token
     }
 
-    /// The app's last token is a shorter prefix of ours: its report
-    /// predates our latest letters
-    pub fn lags(&self, before_cursor: &str) -> bool {
-        let (_, t) = split_tail(before_cursor);
-        t.len() < self.token.len() && self.token.starts_with(t)
-    }
-
     /// Takes the app's text before the cursor as the truth
     /// (cursor moved, text changed by the app, field focused).
     pub fn adopt(&mut self, before_cursor: &str) {
+        self.sent.restart(Some(before_cursor));
+        if self.auto_space.as_deref().map(|w| !before_cursor.ends_with(&format!("{} ", w))).unwrap_or(false) { self.auto_space = None; }
         self.at_start = sentence_start(before_cursor, self.caps_first, self.caps_after);
         self.pending_end = false;
         let (w, t) = split_tail(before_cursor);
         if w != self.word || t != self.token {
+            self.own_capital = self.capital_in(before_cursor);
             self.word = w.to_string();
             self.token = t.to_string();
             self.last = None;
@@ -226,15 +452,39 @@ impl Tracker {
     }
 
     /// The app is about to get `text`. Returns an edit to send instead.
-    pub fn on_text(
+    pub fn on_text(&mut self, text: &str, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Option<Edit> {
+        let edit = self.text_key(text, engine, autocorrect, surrounding_before);
+        match &edit {
+            Some(e) => self.sent.replace(&e.deleted, &e.insert),
+            None => self.sent.replace("", text),
+        }
+        self.resync();
+        edit
+    }
+
+    fn text_key(
         &mut self,
         text: &str,
         engine: &Engine,
         autocorrect: bool,
         surrounding_before: Option<&str>,
     ) -> Option<Edit> {
+        if let Some(word) = self.auto_space.take() {
+            if text == " " {
+                self.tap = None;
+                return Some(Edit { delete_bytes: 0, insert: String::new(), deleted: String::new() });
+            }
+            if closes(text) {
+                self.tap = None;
+                self.token = format!("{}{}", word, text);
+                self.pending_end = matches!(text, "." | "!" | "?");
+                self.at_start = Some(false);
+                return Some(Edit { delete_bytes: 1, insert: text.to_string(), deleted: " ".into() });
+            }
+        }
         let mut edit = None;
         let mut cap = None;
+        let late = if text.chars().all(is_word_char) { self.late_capital(text, surrounding_before) } else { None };
         if self.at_start == Some(true) && self.word.is_empty() && text.chars().count() == 1 {
             let c = text.chars().next().unwrap();
             if c.is_lowercase() {
@@ -242,11 +492,12 @@ impl Tracker {
                 cap = Some(Edit { delete_bytes: 0, insert: up, deleted: String::new() });
             }
         }
+        self.at_start_was = self.at_start;
         // follow sentence boundaries
         match text {
             "." | "!" | "?" => { self.pending_end = true; self.at_start = Some(false); }
             " " => {
-                if self.pending_end && self.caps_after { self.at_start = Some(true); }
+                if self.pending_end && self.caps_after && !is_abbreviation(&self.token) { self.at_start = Some(true); }
                 self.pending_end = false;
             }
             "\n" => { self.at_start = Some(self.caps_after); self.pending_end = false; }
@@ -257,7 +508,15 @@ impl Tracker {
             }
         }
         if is_trigger(text) && !self.token.is_empty() {
-            let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
+            let kept = self.corrected.as_ref().map(|(w, n)| *n >= 2 && *w == self.word.to_lowercase()).unwrap_or(false);
+            if kept {
+                self.corrected = None;
+                self.declined.push(self.word.to_lowercase());
+                self.learned.push(self.word.clone());
+            }
+            // another word since: BackSpaces from here on are not about ours
+            if !self.word.is_empty() && self.corrected.as_ref().map(|(w, _)| *w != self.word.to_lowercase()).unwrap_or(false) { self.corrected = None; }
+            let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital };
             // "i." may become "i.e." (earlier_word_edit decides at the space);
             // "i:" and "i;" are more likely a variable
             let skip = self.word.is_empty() || self.is_declined(&self.word)
@@ -274,10 +533,24 @@ impl Tracker {
                 let committed = format!("{}{}", new, text);
                 edit = Some(Edit { delete_bytes: original.len() as u32, insert: committed.clone(), deleted: original.clone() });
                 let learn = !original.contains([' ', '.']) && !contractions::is_ours(&original.to_lowercase());
+                if learn { self.corrected = Some((original.to_lowercase(), 0)); }
                 LastCorrection { original, committed, sep: text.to_string(), learn }
             });
         } else {
             self.last = None;
+        }
+        // letters typed in a row, for late_capital
+        if cap.is_some() {
+            self.run = Some(String::new());
+        } else if !text.is_empty() && text.chars().all(is_word_char) {
+            if let Some(r) = &mut self.run { r.push_str(text); }
+        } else {
+            self.run = Some(String::new());
+        }
+        let tap = self.tap.take();
+        if self.word.is_empty() {
+            self.taps.clear();
+            self.own_capital = cap.is_none() && self.at_start_was == Some(false) && text.chars().next().map(char::is_uppercase).unwrap_or(false);
         }
         // follow the text (as shown: a capital we made counts as typed)
         let shown: String = cap.as_ref().map(|e| e.insert.clone()).unwrap_or_else(|| text.to_string());
@@ -286,6 +559,7 @@ impl Tracker {
         if chars.len() == 1 && is_word_char(chars[0]) {
             self.word.push(chars[0]);
             self.token.push(chars[0]);
+            self.taps.push(tap);
         } else if text.chars().any(char::is_whitespace) {
             self.word.clear();
             self.token = text.rsplit(char::is_whitespace).next().unwrap_or("").to_string();
@@ -298,20 +572,31 @@ impl Tracker {
             if text == " " { self.token.clear(); }
         }
         if edit.is_none() { edit = cap; }
+        if let (None, Some(l)) = (&edit, late) {
+            // the word in front of the cursor now reads as the edit leaves it
+            self.word = l.insert.clone();
+            self.token = l.insert.clone();
+            self.run = Some(String::new());
+            edit = Some(l);
+        }
         edit
     }
 
     /// Backspace. Right after a correction it reverts it (and the engine
     /// learns the original); otherwise None and the key goes out as usual.
     pub fn on_erase(&mut self, engine: &mut Engine) -> Option<Edit> {
+        self.auto_space = None;
         self.forget_start();
+        self.note_erase();
         if let Some(l) = self.last.take() {
+            engine.personal.newest_is_old();
             if l.learn { engine.personal.add(&l.original); } else { self.declined.push(l.original.to_lowercase()); }
             self.word.clear();
             self.token.clear();
             if l.sep != " " {
                 self.token = format!("{}{}", l.original, l.sep);
             }
+            self.sent.replace(&l.committed, &format!("{}{}", l.original, l.sep));
             return Some(Edit {
                 delete_bytes: l.committed.len() as u32,
                 insert: format!("{}{}", l.original, l.sep),
@@ -319,7 +604,10 @@ impl Tracker {
             });
         }
         self.word.pop();
+        self.taps.pop();
         self.token.pop();
+        self.sent.erase();
+        self.resync();
         None
     }
 
@@ -328,14 +616,20 @@ impl Tracker {
     fn forget_start(&mut self) {
         self.at_start = if self.at_start.is_some() { Some(false) } else { None };
         self.pending_end = false;
+        self.run = None;
     }
 
     /// Backspace with autocorrect off: just follow it
     pub fn on_erase_plain(&mut self) {
+        self.note_erase();
+        self.auto_space = None;
         self.forget_start();
         self.last = None;
         self.word.pop();
+        self.taps.pop();
         self.token.pop();
+        self.sent.erase();
+        self.resync();
     }
 
     /// A tap on the strip
@@ -346,6 +640,8 @@ impl Tracker {
                 self.word.clear();
                 self.token.clear();
                 self.last = None;
+                self.auto_space = w.strip_suffix(' ').map(String::from);
+                self.sent.replace("", w);
                 Some(Edit { delete_bytes: 0, insert: w.clone(), deleted: String::new() })
             }
             Pick::Verbatim(w) | Pick::Word(w) => {
@@ -355,6 +651,8 @@ impl Tracker {
                 self.word.clear();
                 self.token.clear();
                 self.last = None;
+                self.auto_space = Some(w.clone());
+                self.sent.replace(&e.deleted, &e.insert);
                 Some(e)
             }
         }
@@ -364,7 +662,7 @@ impl Tracker {
         if let Some(l) = &self.last {
             return [Some(Pick::Undo(l.original.clone())), None, None];
         }
-        let ctx = Context { token: &self.token, before: self.before(surrounding_before) };
+        let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital };
         engine.strip(&self.word, &ctx, autocorrect && !self.is_declined(&self.word))
     }
 }
@@ -374,23 +672,331 @@ mod tests {
     use super::*;
     use crate::autocorrect::engine::{Lexicon, Personal};
 
-    #[test]
-    fn app_change_decision() {
-        assert!(!app_changed_text(true, true, false, true, false), "same serial: nothing new");
-        assert!(app_changed_text(false, true, true, false, false), "cause other is believed");
-        assert!(app_changed_text(false, false, false, true, false), "our commit is in, the rest disagrees: the app edited");
-        assert!(!app_changed_text(false, false, false, false, false), "our commit not in yet: stale report");
-        assert!(!app_changed_text(false, false, false, true, true), "a lagging prefix of our token is stale");
-        assert!(!app_changed_text(false, false, true, true, false), "agreeing text changes nothing");
+    fn sent(text: &str) -> Sent {
+        let mut s = Sent::default();
+        s.restart(Some(""));
+        for c in text.chars() { s.replace("", &c.to_string()); }
+        s
     }
 
     #[test]
-    fn one_behind_reading() {
-        assert_eq!(one_behind("w", Some("i")).as_deref(), Some("wi"));
-        assert_eq!(one_behind("wi", Some("i")), None, "the report has our commit");
-        assert_eq!(one_behind("wierd", Some("Weird ")), None, "a correction is never glued");
-        assert_eq!(one_behind("w", None), None);
-        assert_eq!(one_behind("", Some("w")).as_deref(), Some("w"));
+    fn a_report_is_completed_with_the_keys_it_lacks() {
+        let s = sent("Eteh");
+        assert_eq!(s.complete("t").as_deref(), Some("teh"), "cleared after 'E', two keys behind");
+        assert_eq!(s.complete("teh").as_deref(), Some("teh"), "not behind");
+        assert_eq!(s.complete("Hello te").as_deref(), Some("Hello teh"), "the app put its own text before ours");
+        assert_eq!(s.complete("word"), None, "nothing of ours in it");
+        assert_eq!(sent("Ett").complete("t"), None, "either t: wait for the next report");
+        assert_eq!(sent("Ett").complete("tt").as_deref(), Some("tt"));
+        // where the text before our keys is unknown (arrow keys)
+        let mut o = Sent::default();
+        o.restart(None);
+        o.replace("", "x");
+        assert_eq!(o.complete("foo").as_deref(), Some("foox"));
+        assert_eq!(o.complete("foox").as_deref(), Some("foox"));
+    }
+
+    #[test]
+    fn late_reports_change_nothing() {
+        // host, Chromium, 9 keys a second (2026-12-22): the report was two
+        // keys behind, "so th" + 's' was followed as "ths" and "this" became
+        // "tthe"
+        let e = engine();
+        for behind in 0..6 {
+            let mut t = Tracker::new();
+            t.adopt("");
+            let text = "ok so this is good and that is all this";
+            for (i, c) in text.char_indices() {
+                let report = &text[..i.saturating_sub(behind)];
+                assert!(!t.follow(report, How::default()), "{} behind at {:?}", behind, &text[..i]);
+                assert!(!t.contradicts(report));
+                assert!(t.on_text(&c.to_string(), &e, true, Some(report)).is_none());
+            }
+            assert_eq!(t.word(), "this");
+        }
+    }
+
+    #[test]
+    fn a_field_emptied_after_it_was_seen_full() {
+        // host, Chromium: "ok", the page clears the field, "so"; the report
+        // is one key behind ("" at the 'o')
+        let e = engine();
+        for behind in 1..3 {
+            let mut t = Tracker::new();
+            t.set_caps(true, true);
+            t.adopt("");
+            let _ = type_str(&mut t, &e, "o");
+            assert!(!t.follow("", How::default()));
+            let _ = type_str(&mut t, &e, "k");
+            assert!(!t.follow("O", How::default()));
+            let mut states = vec!["O".to_string(), "".to_string()];
+            for c in "some".chars() {
+                let report = states[states.len().saturating_sub(behind).max(if c == 's' { 0 } else { 1 })].clone();
+                if c != 's' || behind == 2 { t.follow(if c == 's' { "O" } else { &report }, How::default()); }
+                let mut now = states.last().unwrap().clone();
+                match t.on_text(&c.to_string(), &e, true, Some(&report)) {
+                    Some(ed) => { assert!(now.ends_with(&ed.deleted), "{:?} {:?}", now, ed); now = format!("{}{}", &now[..now.len() - ed.deleted.len()], ed.insert); },
+                    None => now.push(c),
+                }
+                states.push(now);
+            }
+            assert_eq!(states.last().unwrap(), "Some", "{} behind", behind);
+            assert_eq!(t.word(), "Some");
+        }
+    }
+
+    #[test]
+    fn a_prompt_app_that_empties_its_field_starts_afresh() {
+        // host, Qt6: "ok", the app clears the field and says so at once; the
+        // 'k' was taken to be on its way still and "so" became "Kso"
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        for (report, key) in [("", "o"), ("O", "k"), ("", "s"), ("S", "o")] {
+            t.follow(report, How { settled: true, rested: true, ..How::default() });
+            let ed = t.on_text(key, &e, true, Some(report));
+            if key == "s" { assert_eq!(ed.map(|e| (e.deleted, e.insert)), Some(("".into(), "S".into()))); }
+        }
+        assert_eq!(t.word(), "So");
+    }
+
+    /// Reports late by any number of keys, changing as we type, around a
+    /// correction: the text always comes out right
+    #[test]
+    fn late_by_any_number_of_keys() {
+        let e = &mut engine();
+        let mut seed = 7u32;
+        for _ in 0..300 {
+            let mut t = Tracker::new();
+            t.adopt("");
+            let mut states = vec![String::new()];
+            let mut seen = 0;
+            for c in "so teh free teh that is free ".chars() {
+                seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                let last = states.len() - 1;
+                seen = seen.max(last.saturating_sub((seed >> 16) as usize % 6));
+                let report = states[seen].clone();
+                assert!(!t.follow(&report, How::default()), "{:?} after {:?}", report, states[last]);
+                let mut now = states[last].clone();
+                match t.on_text(&c.to_string(), e, true, Some(&report)) {
+                    Some(ed) => { now = format!("{}{}", now.strip_suffix(ed.deleted.as_str()).expect("the word is there"), ed.insert); },
+                    None => now.push(c),
+                }
+                states.push(now);
+            }
+            assert_eq!(states.last().unwrap(), "so the free the that is free ");
+        }
+    }
+
+    const AT_REST: How = How { other: false, settled: true, rested: true, long_rested: false };
+
+    /// The next keys, into an app that shows `text` and reports at once.
+    /// Panics where an edit would hit other text than it was made for.
+    fn then(t: &mut Tracker, e: &mut Engine, text: &mut String, keys: &str) {
+        for (i, c) in keys.chars().enumerate() {
+            let before = text.clone();
+            t.follow(&before, if i == 0 { AT_REST } else { How::default() });
+            match if c == '<' { t.on_erase(e) } else { t.on_text(&c.to_string(), e, true, Some(before.as_str())) } {
+                Some(ed) => *text = format!("{}{}", text.strip_suffix(ed.deleted.as_str()).unwrap_or_else(|| panic!("{:?} is not at the end of {:?}", ed.deleted, before)), ed.insert),
+                None if c == '<' => { text.pop(); },
+                None => text.push(c),
+            }
+        }
+    }
+
+    // Review of 31bbfd6, 2026-12-22: the app reports a moved
+    // cursor as if it were our own change (GTK3)
+    #[test]
+    fn backspace_held_down_takes_the_word_with_it() {
+        let e = &mut engine();
+        let mut t = Tracker::new();
+        let mut text = String::new();
+        then(&mut t, e, &mut text, "the free teh<");
+        assert_eq!(text, "the free te");
+        text = "the fre".into();        // the key repeats in the app
+        then(&mut t, e, &mut text, "e ");
+        assert_eq!(text, "the free ");
+        then(&mut t, e, &mut text, "helo");
+        text = "the".into();
+        then(&mut t, e, &mut text, " ");
+        assert_eq!(text, "the ");
+    }
+
+    #[test]
+    fn a_tap_further_back_moves_us_there() {
+        let e = &mut engine();
+        for (typed, back, keys, want) in [
+            ("hello free teh", "hello", ", ", "hello, "),
+            ("hello free teh ", "hello", "<", "hell"),       // not our undo
+            ("teh free teh", "teh"  , " ", "the "),
+        ] {
+            let mut t = Tracker::new();
+            let mut text = String::new();
+            t.adopt("");
+            // (as typed: "teh" at the start is corrected only at the end)
+            for c in typed.chars() {
+                let r = text.clone();
+                t.follow(&r, How::default());
+                let auto = typed.ends_with(' ') && !typed.starts_with("teh");
+                match t.on_text(&c.to_string(), e, auto, Some(&r)) {
+                    Some(ed) => text = format!("{}{}", text.strip_suffix(ed.deleted.as_str()).unwrap(), ed.insert),
+                    None => text.push(c),
+                }
+            }
+            text = back.into();
+            then(&mut t, e, &mut text, keys);
+            assert_eq!(text, want, "{:?} back to {:?}", typed, back);
+        }
+    }
+
+    #[test]
+    fn a_space_taken_back_joins_the_word_again() {
+        let mut e = contraction_engine();
+        for late in 0..3 {
+            let mut t = Tracker::new();
+            t.adopt("");
+            let mut states = vec![String::new()];
+            for c in "act <ive ".chars() {
+                let r = states[states.len().saturating_sub(1 + late)].clone();
+                t.follow(&r, How::default());
+                let mut now = states.last().unwrap().clone();
+                match if c == '<' { t.on_erase(&mut e) } else { t.on_text(&c.to_string(), &e, true, Some(&r)) } {
+                    Some(ed) => now = format!("{}{}", now.strip_suffix(ed.deleted.as_str()).unwrap(), ed.insert),
+                    None if c == '<' => { now.pop(); },
+                    None => now.push(c),
+                }
+                if c == 'e' { assert_eq!(t.word(), "active", "{} late", late); }
+                states.push(now);
+            }
+            assert_eq!(states.last().unwrap(), "active ", "{} late", late);
+        }
+    }
+
+    #[test]
+    fn a_name_keeps_its_capital_when_we_come_back_to_it() {
+        let e = &mut engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let mut text = String::new();
+        then(&mut t, e, &mut text, "so Zyqx i");
+        assert!(!t.own_capital);
+        then(&mut t, e, &mut text, "<<");
+        assert_eq!((t.word(), t.own_capital), ("Zyqx", true));
+        t.adopt("So. Zyqxa");
+        assert!(!t.own_capital, "that capital may be ours");
+    }
+
+    #[test]
+    fn our_own_edit_reported_as_a_change_by_others() {
+        let mut e = engine();
+        let mut t = Tracker::new();
+        t.adopt("ok so hel");
+        t.pick(&Pick::Word("hello".into()), &mut e).unwrap();
+        assert!(!t.follow("ok so hello ", How { other: true, ..How::default() }));
+        let ed = t.on_text(".", &e, true, Some("ok so hello ")).unwrap();
+        assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), (" ", "."));
+    }
+
+    #[test]
+    fn a_strip_tap_is_no_rest() {
+        // Qt6 reports the deletion before the insertion: "ok so " right after
+        // the pick is no moved cursor
+        let mut e = engine();
+        let mut t = Tracker::new();
+        t.adopt("ok so hel");
+        t.on_key_time(1000, true);
+        t.pick(&Pick::Word("hello".into()), &mut e).unwrap();
+        t.note_sent(1700);
+        assert!(!t.rested(1850) && !t.rested(1690) && t.rested(2100));
+        assert!(!t.follow("ok so ", How { settled: true, rested: t.rested(1850), ..How::default() }));
+        let ed = t.on_text(".", &e, true, Some("ok so ")).unwrap();
+        assert_eq!((ed.deleted.as_str(), ed.insert.as_str()), (" ", "."));
+    }
+
+    #[test]
+    fn one_report_after_a_long_rest() {
+        let mut e = engine();
+        let long = How { rested: true, long_rested: true, ..How::default() };
+        // the cursor went back: believed
+        let mut t = Tracker::new();
+        t.adopt("");
+        let mut text = String::new();
+        then(&mut t, &mut e, &mut text, "hello free teh ");
+        t.follow("hello", long);
+        assert_eq!((t.word(), t.can_undo()), ("hello", false));
+        // a box emptied by Send, "s", a pause: "" is from before the "s"
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("so");
+        t.on_text(" ", &e, true, Some("so"));
+        t.follow("so ", AT_REST);
+        t.on_text("s", &e, true, Some("so "));
+        t.follow("", long);
+        assert_eq!(t.word(), "s");
+        assert!(t.on_text("o", &e, true, Some("")).map(|e| e.insert != "O").unwrap_or(true));
+    }
+
+    #[test]
+    fn our_backspace_reported_late_as_a_change_by_others() {
+        let mut e = contraction_engine();
+        let mut t = Tracker::new();
+        t.adopt("ok act");
+        t.on_text(" ", &e, true, Some("ok act"));
+        t.follow("ok act ", AT_REST);
+        assert!(t.on_erase(&mut e).is_none());
+        assert!(!t.follow("ok act ", How { other: true, ..How::default() }));
+        t.on_text("i", &e, true, Some("ok act "));
+        assert_eq!(t.word(), "acti");
+    }
+
+    #[test]
+    fn only_a_whole_word_is_replaced() {
+        assert!(whole_word_before("ok teh", "teh"));
+        assert!(whole_word_before("ok (teh", "teh"));
+        assert!(whole_word_before("teh", "teh"));
+        assert!(whole_word_before("so ", " "));
+        assert!(!whole_word_before("active", "ive"));
+        assert!(!whole_word_before("ok te", "teh"));
+    }
+
+    #[test]
+    fn a_word_learned_by_mistake_is_forgotten_again() {
+        let p = std::env::temp_dir().join(format!("squeekboard-personal-{}", std::process::id()));
+        std::fs::write(&p, "keep\n").unwrap();
+        let mut w = crate::autocorrect::engine::Personal::load(Some(p.clone()));
+        w.add("teh");
+        assert!(w.contains("teh"));
+        w.forget_newest();
+        w.forget_newest();
+        assert!(!w.contains("teh") && w.contains("keep"));
+        w.add("keep");
+        w.forget_newest();
+        assert!(w.contains("keep"), "it was there before");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "keep\n");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_typo_is_kept_only_if_our_word_was_erased() {
+        let e = &mut engine();
+        let mut t = Tracker::new();
+        let mut text = String::new();
+        then(&mut t, e, &mut text, "teh free thaa<<at teh ");
+        assert_eq!(text, "the free that the ");
+        assert!(t.take_learned().is_empty());
+    }
+
+    #[test]
+    fn an_edit_for_a_word_that_is_not_there_is_noticed() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.adopt("so ");
+        let _ = type_str(&mut t, &e, "teh");
+        assert!(!t.contradicts("so t"), "late");
+        assert!(!t.contradicts("so teh"));
+        assert!(t.contradicts("so other"));
     }
 
     /// Chromium 159 trace (7T, 2026-12-22): the harness probe 'E', a
@@ -408,21 +1014,15 @@ mod tests {
         // (the page clears the field; Chromium says nothing)
         // (report at the key press, key): the report predates our last commit
         let reports = [("", "t"), ("E", "e"), ("t", "h"), ("te", " ")];
-        let mut last = "E".to_string();
         let mut adopted = vec![];
         for (report, key) in reports.iter() {
-            // sync() at the key press: 0011's rule, then the lag reading
-            let changed = app_changed_text(false, false, t.agrees_with(report),
-                report.ends_with(last.as_str()), t.lags(report));
-            assert!(!changed, "0011 alone cannot see it ({:?})", report);
-            if t.adopt_one_behind(report, Some(last.as_str())) { adopted.push(*report); }
+            if t.follow(report, How::default()) { adopted.push(*report); }
             let edits = type_str(&mut t, &e, key);
             if *key == " " {
                 let ed = edits.last().expect("a correction on Space");
                 assert_eq!(ed.deleted, "teh");
                 assert_eq!(ed.insert, "the ");
             }
-            last = key.to_string();
         }
         assert_eq!(adopted, vec!["t"], "adopted once, at the first report that shows the clear");
         let undo = t.last.as_ref().expect("Space corrected the word");
@@ -437,19 +1037,16 @@ mod tests {
         t.set_caps(true, true);
         t.adopt("so ");
         let mut shown = "so ".to_string();
-        let mut last: Option<String> = Some(" ".to_string());
         for c in "teh".chars() {
-            assert!(!t.adopt_one_behind(&shown, last.as_deref()), "fresh {:?}", shown);
+            assert!(!t.follow(&shown, How::default()), "fresh {:?}", shown);
             let k = c.to_string();
             let _ = t.on_text(&k, &e, true, None);
             shown.push(c);
-            last = Some(k);
         }
-        assert!(!t.adopt_one_behind(&shown, last.as_deref()));
+        assert!(!t.follow(&shown, How::default()));
         let edits = type_str(&mut t, &e, " ");
         assert_eq!(edits.last().map(|ed| ed.insert.as_str()), Some("the "));
-        // after the correction the commit is "the ": never glued
-        assert!(!t.adopt_one_behind("so teh", Some("the ")));
+        assert!(!t.follow("so teh", How::default()), "the correction is not in yet");
     }
 
     #[test]
@@ -465,9 +1062,7 @@ mod tests {
         let _ = type_str(&mut t, &e, "t");
         assert_eq!(t.word(), "Et");
         assert!(!t.agrees_with("t"));
-        assert!(!t.lags("t"));
-        assert!(app_changed_text(false, false, t.agrees_with("t"), "t".ends_with("t"), t.lags("t")));
-        t.adopt("t");
+        assert!(t.follow("t", How::default()));
         let edits = type_str(&mut t, &e, "eh ");
         let last = edits.last().expect("a correction on Space");
         assert_eq!(last.insert, "the ");
@@ -481,8 +1076,7 @@ mod tests {
         let mut t = Tracker::new();
         t.adopt("");
         let _ = type_str(&mut t, &e, "free");
-        assert!(t.lags("fre"));
-        assert!(!app_changed_text(false, false, t.agrees_with("fre"), "fre".ends_with("e"), t.lags("fre")));
+        assert!(!t.follow("fre", How::default()));
     }
 
     #[test]
@@ -494,6 +1088,134 @@ mod tests {
         let _ = type_str(&mut t, &e, "e");
         let _ = type_str(&mut t, &e, "teh");
         assert_eq!(t.word(), "Eteh");
+    }
+
+    /// Found in a chat app, 2026-12-22: two spaces after a picked word, that
+    /// is: tap a suggestion (it brings its own space), press Space
+    #[test]
+    fn a_picked_word_brings_one_space() {
+        let mut e = engine();
+        let mut run = |keys: &str| -> String {
+            let mut t = Tracker::new();
+            t.set_caps(false, true);
+            let mut text = "so ".to_string();
+            t.adopt(&text);
+            typed_fresh(&mut t, &e, &mut text, "hel");
+            let ed = t.pick(&Pick::Word("hello".into()), &mut e).unwrap();
+            text.truncate(text.len() - ed.deleted.len());
+            text.push_str(&ed.insert);
+            for c in keys.chars() {
+                if c == '<' { assert!(t.on_erase(&mut e).is_none()); text.pop(); } else { typed_fresh(&mut t, &e, &mut text, &c.to_string()); }
+            }
+            text
+        };
+        assert_eq!(run(" you"), "so hello you");
+        assert_eq!(run("you"), "so hello you");
+        assert_eq!(run("  you"), "so hello  you", "a second Space is meant");
+        assert_eq!(run(". you "), "so hello. You ");
+        assert_eq!(run(", you "), "so hello, you ");
+        assert_eq!(run("<s"), "so hellos");
+        assert_eq!(run("< you"), "so hello you");
+        // the cursor went elsewhere: Space is a space
+        let mut t = Tracker::new();
+        t.adopt("hel");
+        t.pick(&Pick::Word("hello".into()), &mut e);
+        t.adopt("other");
+        assert!(t.on_text(" ", &e, false, Some("other")).is_none());
+    }
+
+    #[test]
+    fn typed_again_after_erasing_our_word_it_stays() {
+        let mut e = engine();
+        let mut t = Tracker::new();
+        t.adopt("");
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "so helko ");
+        assert_eq!(text, "so hello ");
+        t.last = None;              // (an undo at once is the other way, tested above)
+        for _ in 0..6 { assert!(t.on_erase(&mut e).is_none()); text.pop(); t.adopt(&text); }
+        assert_eq!(text, "so ");
+        typed_fresh(&mut t, &e, &mut text, "helko helko ");
+        assert_eq!(text, "so helko helko ");
+        assert_eq!(t.take_learned(), vec!["helko".to_string()]);
+    }
+
+    #[test]
+    fn abbreviations_do_not_end_a_sentence() {
+        for t in ["i.e.", "e.g.", "(i.e.", "a.m.", "U.S.", "etc.", "vs."] { assert!(is_abbreviation(t), "{}", t); }
+        for t in ["end.", "a.", "example.com.", "ok", "...", "."] { assert!(!is_abbreviation(t), "{}", t); }
+        assert_eq!(sentence_start("so i.e. ", true, true), Some(false));
+        assert_eq!(sentence_start("so. ", true, true), Some(true));
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("ok ");
+        assert_eq!(shown(&mut t, &e, "i.e. this. that"), "i.e. this. That");
+    }
+
+    /// Types `s` into a field that shows its text at once
+    fn typed_fresh(t: &mut Tracker, e: &Engine, text: &mut String, s: &str) {
+        for c in s.chars() {
+            match t.on_text(&c.to_string(), e, true, Some(text.as_str())) {
+                Some(ed) => {
+                    assert!(text.ends_with(&ed.deleted), "{:?} {:?}", text, ed);
+                    text.truncate(text.len() - ed.deleted.len());
+                    text.push_str(&ed.insert);
+                }
+                None => text.push(c),
+            }
+        }
+    }
+
+    #[test]
+    fn an_emptied_field_gets_its_capital_at_the_second_letter() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "hello you ");
+        assert_eq!(text, "Hello you ");
+        text.clear();               // the app sends the message and says nothing
+        typed_fresh(&mut t, &e, &mut text, "so");
+        assert_eq!(text, "So");
+        typed_fresh(&mut t, &e, &mut text, " it");
+        assert_eq!(text, "So it");
+        // sent without a space at the end: the report shows "s", not "Oks"
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "ok");
+        text.clear();
+        typed_fresh(&mut t, &e, &mut text, "s");
+        assert!(t.follow("s", How::default()));
+        t.adopt("s");
+        typed_fresh(&mut t, &e, &mut text, "o it");
+        assert_eq!(text, "So it");
+        // a capital the owner took back stays away
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("");
+        assert_eq!(t.on_text("s", &e, true, Some("")).unwrap().insert, "S");
+        let mut e2 = engine();
+        t.on_erase(&mut e2);
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "so it");
+        assert_eq!(text, "so it");
+        // in the middle of a text: never
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("we ");
+        let mut text = "we ".to_string();
+        typed_fresh(&mut t, &e, &mut text, "so it");
+        assert_eq!(text, "we so it");
+        // switched off
+        let mut t = Tracker::new();
+        t.set_caps(false, true);
+        let mut text = String::new();
+        typed_fresh(&mut t, &e, &mut text, "so it");
+        assert_eq!(text, "so it");
     }
 
     fn engine() -> Engine {
@@ -530,7 +1252,7 @@ mod tests {
         assert_eq!(sentence_start("Hi, ", true, true), Some(false));
         assert_eq!(sentence_start("Hi there", true, true), Some(false));
         assert_eq!(sentence_start("one\n", true, true), Some(true));
-        assert_eq!(sentence_start("e.g. ", true, true), Some(true)); // known limit: abbreviations
+        assert_eq!(sentence_start("e.g. ", true, true), Some(false));
     }
 
     #[test]
@@ -807,11 +1529,10 @@ mod tests {
     #[test]
     fn a_field_that_upper_cases_is_not_one_behind() {
         // the report "TEH" already holds our 'h': gluing it gave "TEHh"
-        assert_eq!(one_behind("TEH", Some("h")), None);
         let e = engine();
         let mut t = Tracker::new();
         type_str(&mut t, &e, "teh");
-        assert!(!t.adopt_one_behind("TEH", Some("h")));
+        assert!(!t.follow("TEH", How::default()));
         assert_eq!(t.word(), "teh");
     }
 
