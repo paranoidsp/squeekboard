@@ -768,6 +768,8 @@ impl IMService {
     pub fn serial(&self) -> u32 { self.serial.0 }
     /// This field has shown that it reports our texts at once
     pub fn answers_at_once(&self) -> bool { self.answers.prompt() }
+    /// Seen to report the text from before ours, as Chromium does
+    pub fn answers_behind(&self) -> bool { self.answers.behind }
     pub fn activations(&self) -> u32 { self.fields.count.0 }
     pub fn purpose(&self) -> ContentPurpose { self.current.content_purpose }
     pub fn hint(&self) -> ContentHint { self.current.content_hint }
