@@ -738,6 +738,14 @@ impl IMService {
         Some((before, after))
     }
 
+    /// The app's text before and after what is selected (or the cursor)
+    pub fn text_outside_selection(&self) -> Option<(String, String)> {
+        if !self.current.surrounding_known { return None; }
+        let all = std::str::from_utf8(self.current.surrounding_text.as_bytes()).ok()?;
+        let (c, a) = (self.current.surrounding_cursor as usize, self.current.surrounding_anchor as usize);
+        Some((all.get(..c.min(a))?.to_string(), all.get(c.max(a)..)?.to_string()))
+    }
+
     /// How many bytes `text` takes before the cursor in the app's own text,
     /// if that is what stands there
     pub fn bytes_before_cursor(&self, text: &str) -> Option<u32> { tail_bytes(&self.raw_text_before_cursor()?, text) }

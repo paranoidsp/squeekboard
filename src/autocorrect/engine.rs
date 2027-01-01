@@ -427,6 +427,10 @@ pub enum Pick {
     Code(crate::sms_code::Code),
     /// The text copied last; as with a code
     Copied(crate::copied::Copied),
+    /// Put back what Backspace took, all of it
+    Restore(String),
+    /// Not to be tapped: what goes when the finger on Backspace lifts
+    Deleting(String),
     /// Replace all of a word in the text that was tapped, nothing added
     Whole(String),
     /// Replace the current word with its picture
@@ -441,6 +445,11 @@ impl Pick {
             Pick::Rescue(w) => w.trim_end().to_string(),
             Pick::Code(c) => c.label(),
             Pick::Copied(c) => c.label(),
+            Pick::Restore(_) => "\u{21a9}\u{fe0e} Undo".to_string(),
+            Pick::Deleting(t) => {
+                let t = t.trim_start().replace(char::is_control, " ");
+                format!("\u{232b} {}{}", t.chars().take(18).collect::<String>(), if t.chars().count() > 18 { "\u{2026}" } else { "" })
+            },
             Pick::Emoji(e) => e.to_string(),
         }
     }

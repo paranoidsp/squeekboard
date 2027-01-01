@@ -6,8 +6,9 @@
 //! a text field has the focus and the lock said that it is open, stays in memory
 //! while it is offered, and goes to no file, log, word list or text memory.
 //!
-//! Never a copy that is marked as a password, never in a password field. A copy
-//! that merely looks like one is offered without showing it.
+//! Never a copy that is marked as a password, never in a password field. An
+//! unmarked one may still be a passphrase, and nothing tells it from other
+//! words: only the site of a web address is ever shown of a copy.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -21,11 +22,11 @@ use crate::sms_code::{filmed, if_unlocked, keyboard};
 const OFFER_SECONDS: u64 = 180;
 /// Longer ones are for the clipboard list. (A Wayland message ends at 4096.)
 const MAX_BYTES: usize = 2000;
-const LABEL_LETTERS: usize = 14;
+const LABEL_LETTERS: usize = 18;
 const CLOCK: Duration = Duration::from_secs(10);
 
 #[derive(Clone, PartialEq)]
-pub struct Copied { text: String, covered: bool }
+pub struct Copied { text: String, filmed: bool }
 
 impl fmt::Debug for Copied {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "a copied text") }
@@ -33,17 +34,20 @@ impl fmt::Debug for Copied {
 
 impl Copied {
     pub fn label(&self) -> String {
-        if self.covered { return "\u{1f4cb} Copied text".into(); }
-        let short: String = self.text.trim_start().chars().take(LABEL_LETTERS).collect();
-        let more = if self.text.trim_start().chars().count() > LABEL_LETTERS { "\u{2026}" } else { "" };
-        format!("\u{1f4cb} {}{}", short.trim_end(), more)
+        let site = match site(&self.text) { Some(s) if !self.filmed => s, _ => return "\u{1f4cb} Copied text".into() };
+        let short: String = site.chars().take(LABEL_LETTERS).collect();
+        let more = if site.chars().count() > LABEL_LETTERS { "\u{2026}" } else { "" };
+        format!("\u{1f4cb} {}{}", short, more)
     }
     pub fn text(&self) -> &str { &self.text }
 }
 
-fn looks_like_a_password(t: &str) -> bool {
-    let kinds = [t.chars().any(|c| c.is_lowercase()), t.chars().any(|c| c.is_uppercase()), t.chars().any(|c| c.is_ascii_digit()), t.chars().any(|c| !c.is_alphanumeric())];
-    (6..=128).contains(&t.chars().count()) && !t.contains(char::is_whitespace) && !t.contains("://") && kinds.iter().filter(|k| **k).count() >= 3
+/// The site of a web address (nothing of its path, or of a name and password in it)
+fn site(t: &str) -> Option<&str> {
+    let rest = t.trim_start().strip_prefix("https://").or_else(|| t.trim_start().strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#', ':']).next()?;
+    let plain = host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    if plain && !rest.contains(['@', ' ']) { Some(host.strip_prefix("www.").unwrap_or(host)) } else { None }
 }
 
 /// What may be offered: one line. (A line break would send a message or run a command.)
@@ -68,7 +72,7 @@ impl Clip {
 
     fn pick_at(&self, field: Option<u32>, now: u64, filmed: bool) -> Option<Pick> {
         if field.is_none() || self.unlocked_in != field || !self.fresh(now) { return None; }
-        self.text.as_ref().map(|t| Pick::Copied(Copied { text: t.clone(), covered: filmed || looks_like_a_password(t) }))
+        self.text.as_ref().map(|t| Pick::Copied(Copied { text: t.clone(), filmed }))
     }
 
     /// It was pasted, or is over
@@ -223,18 +227,19 @@ mod tests {
     }
 
     #[test]
-    fn covered_when_it_may_be_a_password() {
+    fn only_a_site_is_shown() {
         let label = |t: &str, filmed| match (Clip { at: Some(1), text: Some(t.into()), unlocked_in: Some(1) }).pick_at(Some(1), 2, filmed) { Some(p) => p.label(), None => panic!() };
-        for hidden in ["xK9#vQ2pLm", "Tr0ub4dor&3"] { assert!(!label(hidden, false).contains(&hidden[..3]), "{}", hidden); }
-        assert_eq!(label("see you at the station", false), "\u{1f4cb} see you at the\u{2026}");
-        assert!(label("https://Example.org/a1", false).contains("https"));
-        assert!(!label("ok so", true).contains("ok"), "recorded");
-        assert_eq!(format!("{:?}", Copied { text: "ok".into(), covered: false }), "a copied text");
+        for hidden in ["xK9#vQ2pLm", "correct-horse-battery", "correct horse battery staple", "letmein", "12345678", "https://me:pw@example.org/", "https://hunter2", "https://a.b c"] {
+            assert_eq!(label(hidden, false), "\u{1f4cb} Copied text", "{}", hidden);
+        }
+        assert_eq!(label("https://www.example.org/a1?key=5", false), "\u{1f4cb} example.org");
+        assert_eq!(label("https://example.org", true), "\u{1f4cb} Copied text", "recorded");
+        assert_eq!(format!("{:?}", Copied { text: "ok".into(), filmed: false }), "a copied text");
     }
 
     #[test]
     fn makes_room_for_words() {
-        let c = || Some(Pick::Copied(Copied { text: "ok".into(), covered: false }));
+        let c = || Some(Pick::Copied(Copied { text: "ok".into(), filmed: false }));
         assert_eq!(place([None, None, None], c())[0], c());
         assert_eq!(place([None, Some(Pick::Next("you".into())), None], c())[0], c());
         let typing = || [Some(Pick::Verbatim("wierd".into())), Some(Pick::Word("weird".into())), None];

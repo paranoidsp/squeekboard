@@ -388,6 +388,13 @@ impl Tracker {
             && sentence_start(&text[..text.len() - t.len()], self.caps_first, self.caps_after) != Some(true)
     }
 
+    /// The text before the cursor: the app's last report and the keys it does
+    /// not show yet. None when that is not clear.
+    pub fn text_now(&self, report: &str) -> Option<String> {
+        if self.sent.text.is_empty() { return Some(report.to_string()); }
+        self.sent.complete(report)
+    }
+
     /// The text before the edit just made, as we know it
     pub fn expected(&self) -> Option<Expected> {
         let n = self.sent.states.len();
@@ -874,7 +881,7 @@ impl Tracker {
     pub fn pick(&mut self, pick: &Pick, engine: &mut Engine) -> Option<Edit> {
         match pick {
             Pick::Undo(_) => self.on_erase(engine),
-            Pick::Code(_) | Pick::Copied(_) | Pick::Whole(_) => None,      // submission.rs sends these
+            Pick::Code(_) | Pick::Copied(_) | Pick::Restore(_) | Pick::Deleting(_) | Pick::Whole(_) => None,      // submission.rs sends these
             Pick::Rescue(w) => {
                 self.word.clear();
                 self.token.clear();
@@ -999,6 +1006,9 @@ mod tests {
         assert_eq!(s.complete("teh").as_deref(), Some("teh"), "not behind");
         assert_eq!(s.complete("Hello te").as_deref(), Some("Hello teh"), "the app put its own text before ours");
         assert_eq!(s.complete("word"), None, "nothing of ours in it");
+        let long = "one two and more of the same thing as it was, and then some more words after it";
+        let mut t = sent(""); for c in long.chars() { t.replace("", &c.to_string()); }
+        assert_eq!(t.complete("one two and more of the same thing as it").as_deref(), Some(long), "a full one-line box in Qt");
         assert_eq!(sent("Ett").complete("t"), None, "either t: wait for the next report");
         assert_eq!(sent("Ett").complete("tt").as_deref(), Some("tt"));
         // where the text before our keys is unknown (arrow keys)

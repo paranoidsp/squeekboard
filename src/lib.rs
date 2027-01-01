@@ -28,6 +28,7 @@ mod animation;
 pub mod autocorrect;
 mod comma_menu;
 mod copied;
+mod erased;
 pub mod data;
 mod drawing;
 mod event_loop;
