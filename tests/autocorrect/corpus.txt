@@ -70,7 +70,7 @@ u@h -> =
 http://teh -> =
 x2 -> =
 # Never correct: unfamiliar names (no close common word)
-zorvi -> =
+zarvi -> =
 phoc -> =
 hyprland -> =
 squeekboard -> =

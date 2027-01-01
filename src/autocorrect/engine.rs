@@ -390,7 +390,7 @@ impl Engine {
             let m = e.chars.len();
             if m + 2 < n || m > n + 2 { continue; }
             if e.lower == lower { continue; }
-            // never turn a word into a name ("karvi" -> "Kari")
+            // never turn a word into a name ("zarvi" -> "Zari")
             if e.display != e.lower { continue; }
             let d = distance_chars(&tchars, &e.chars, max);
             let bonus = self.lex.freq_bonus(e.freq);
