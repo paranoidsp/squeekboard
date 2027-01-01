@@ -133,6 +133,8 @@ struct AutoCorrect {
     strip: Strip,
     /// A suggestion was held: the question shown in the place of this strip
     asking: Option<(Pick, Strip, std::time::Instant)>,
+    /// When a question went away by itself: a tap on its way was meant for it
+    asked: Option<std::time::Instant>,
     /// A word in the text that was tapped, and its field
     tapped: Option<(u32, Tapped)>,
     settings: Option<gio::Settings>,
@@ -163,6 +165,7 @@ impl AutoCorrect {
             late_reports: false,
             strip: [None, None, None],
             asking: None,
+            asked: None,
             tapped: None,
             settings,
             swiper: None,
@@ -207,7 +210,7 @@ impl AutoCorrect {
     fn caps_wanted(&self, imservice: &IMService) -> (bool, bool) {
         use imservice::{ContentHint, ContentPurpose};
         if !imservice.is_active()
-            || imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) {
+            || imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA | ContentHint::LOWERCASE) {
             return (false, false);
         }
         match imservice.purpose() {
@@ -322,7 +325,8 @@ impl AutoCorrect {
                 self.asking = Some((q.clone(), under, since));
                 [Some(q), None, Some(Pick::Keep)]
             },
-            _ => strip,
+            Some(_) => { self.asked = Some(std::time::Instant::now()); strip },
+            None => strip,
         };
         if strip == self.strip {
             return;
@@ -749,6 +753,8 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
 
 /// "Hide this word?" goes away by itself
 const ASKS_FOR: std::time::Duration = std::time::Duration::from_secs(6);
+/// A tap this soon after it was still aimed at the question, not at the word that took its place
+const ASKED_JUST_NOW: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// A box for an address, a number or the like, where words are not corrected
 /// but a short form may stand for one's own address. Never a private one.
@@ -1523,6 +1529,7 @@ impl Submission {
             Some(p) => p,
             None => return false,
         };
+        if ac.asked.map(|t| t.elapsed() < ASKED_JUST_NOW).unwrap_or(false) { return false; }
         if let Pick::Code(code) = &pick { self.type_code(code); return false; }
         if let Pick::Copied(c) = &pick { self.type_copied(c); return false; }
         if let Pick::Deleting(_) = &pick { return false; }
