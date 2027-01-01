@@ -112,6 +112,16 @@
         full stop gives a question mark and other signs.
       </description>
     </key>
+    <key name='hold-ms' type='i'>
+      <default>420</default>
+      <summary>Hold a key for its symbol after this long</summary>
+      <description>
+        squeekboard-omamobile: milliseconds a letter or the full stop is held
+        before its number or symbol shows. The comma menu, BackSpace and the
+        suggestions keep their own times. Under 150 counts as 150, over 1000
+        as 1000.
+      </description>
+    </key>
     <key name='copied-text' type='b'>
       <default>true</default>
       <summary>Offer the copied text</summary>

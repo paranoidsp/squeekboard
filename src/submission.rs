@@ -190,6 +190,15 @@ impl AutoCorrect {
         self.settings.as_ref().map(|s| s.boolean(key)).unwrap_or(true)
     }
 
+    /// `hold-ms` (an older schema has no key)
+    fn hold_ms(&self) -> u64 {
+        use gio::prelude::SettingsExt;
+        match &self.settings {
+            Some(s) if s.settings_schema().map(|k| k.has_key("hold-ms")).unwrap_or(false) => s.int("hold-ms").clamp(150, 1000) as u64,
+            _ => SYMBOL_HOLD_MS,
+        }
+    }
+
     /// Swipe typing here? Off unless switched on (an older schema has no key)
     fn swipe_wanted(&self, imservice: &IMService) -> bool {
         use gio::prelude::SettingsExt;
@@ -1161,6 +1170,8 @@ struct HeldLetter {
     options: Vec<String>,
     since: std::time::Instant,
     watched: bool,
+    /// How long it has to stay down: `hold-ms` as it was at the press
+    hold_ms: u64,
 }
 
 /// An agent found this long ago still has the terminal
@@ -1168,18 +1179,21 @@ const SAME_PROGRAM: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Two taps on Ctrl or Alt within this time keep it on
 const LOCK_MS: u128 = 400;
+/// BackSpace: a finger that lifts after this long is offered what it erased back
 const HOLD_MS: u128 = 420;
+/// A key held for its symbol, without the setting `hold-ms`
+pub const SYMBOL_HOLD_MS: u64 = 420;
 
 fn watch_letter(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
-    match submission.try_borrow_mut() {
+    let hold = match submission.try_borrow_mut() {
         Ok(mut s) => match s.held_letter.as_mut() {
-            Some(e) if !e.watched => e.watched = true,
+            Some(e) if !e.watched => { e.watched = true; e.hold_ms },
             _ => return,
         },
         Err(_) => return,
-    }
+    };
     let submission = submission.clone();
-    glib::timeout_add_local_once(std::time::Duration::from_millis(HOLD_MS as u64 + 5), move || {
+    glib::timeout_add_local_once(std::time::Duration::from_millis(hold + 5), move || {
         if let Ok(mut s) = submission.try_borrow_mut() { s.letter_held(); }
         // the edit may have to wait for the app's report
         watch_held(&submission);
@@ -1339,7 +1353,7 @@ impl Submission {
     fn held(&self, key: KeyStateId, letter: &str) -> Option<HeldLetter> {
         let options = choices_when_held(letter);
         if options.is_empty() || !self.holds_symbols() { return None; }
-        Some(HeldLetter { key, letter: letter.to_string(), options, field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false })
+        Some(HeldLetter { key, letter: letter.to_string(), options, field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false, hold_ms: self.hold_ms() })
     }
 
     /// In a terminal a key that can become something else is typed when the
@@ -1364,7 +1378,7 @@ impl Submission {
         self.repeats = None;
         self.held_letter = None;
         if options.is_empty() || !self.holds_symbols() { return; }
-        self.held_letter = Some(HeldLetter { key, letter: String::new(), options, field: self.field(), since: std::time::Instant::now(), watched: false });
+        self.held_letter = Some(HeldLetter { key, letter: String::new(), options, field: self.field(), since: std::time::Instant::now(), watched: false, hold_ms: self.hold_ms() });
     }
 
     /// The finger slid off a key of the terminal's extra row
@@ -2480,9 +2494,15 @@ impl Submission {
             && !matches!(im.purpose(), imservice::ContentPurpose::Password | imservice::ContentPurpose::Pin))
     }
 
+    /// How long a key is held before its symbols show: read at each press, so
+    /// Settings counts at once
+    pub fn hold_ms(&self) -> u64 {
+        self.autocorrect.as_ref().map(|ac| ac.hold_ms()).unwrap_or(SYMBOL_HOLD_MS)
+    }
+
     /// The timer of a letter key ran out: is it still down?
     fn letter_held(&mut self) {
-        match &self.held_letter { Some(h) if h.since.elapsed().as_millis() >= HOLD_MS => {}, _ => return };
+        match &self.held_letter { Some(h) if h.since.elapsed().as_millis() >= h.hold_ms as u128 => {}, _ => return };
         let held = match self.held_letter.take() { Some(h) => h, None => return };
         // (what it becomes is decided when the finger lifts, also with one
         // symbol only: a finger whose lift got lost chooses nothing)
@@ -2975,6 +2995,15 @@ mod pending_tests {
         assert_eq!(erase_step(300, Some((300, true)), 1, Some("")), EraseStep::Wait);
         assert_eq!(erase_step(1700, None, 0, None), EraseStep::Stop, "a terminal: letters");
         assert_eq!(erase_step(300, Some((300, true)), ERASE_MOST_WORDS, Some("some ")), EraseStep::Stop);
+    }
+
+    #[test]
+    fn without_the_setting_a_key_is_held_as_long_as_before() {
+        let schema = include_str!("../data/sm.puri.Squeekboard.gschema.xml");
+        let key = schema.split("<key name='hold-ms' type='i'>").nth(1).unwrap().split("</key>").next().unwrap();
+        assert!(key.contains(&format!("<default>{}</default>", SYMBOL_HOLD_MS)) && SYMBOL_HOLD_MS == 420);
+        // (no range: Settings' gsettings backend reads only plain types)
+        assert!(!key.contains("<range"));
     }
 
     #[test]

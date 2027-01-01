@@ -19,6 +19,7 @@ use std::time::Duration;
 use crate::keyboard::{KeyCode, KeyStateId};
 use crate::submission::Submission;
 
+/// The comma key's menu (the full stop's signs go by the setting `hold-ms`)
 const HOLD_MS: u64 = 420;
 
 /// The keys of data/keyboards that open it: the comma, and what stands in its
@@ -73,15 +74,19 @@ pub fn hide() { unsafe { c::squeek_menu_hide() } }
 
 /// Starts the clock of a comma key that just went down
 pub fn watch(submission: &Rc<RefCell<Submission>>) {
-    let press = match submission.try_borrow_mut() {
-        Ok(mut s) => match s.comma.as_mut() {
-            Some(k) if !k.watched => { k.watched = true; k.press },
-            _ => return,
+    let (press, hold) = match submission.try_borrow_mut() {
+        Ok(mut s) => {
+            // (the full stop's signs come up like a letter's; the menu keeps its own time)
+            let signs = s.hold_ms();
+            match s.comma.as_mut() {
+                Some(k) if !k.watched => { k.watched = true; (k.press, if k.text.as_bytes() == b"." { signs } else { HOLD_MS }) },
+                _ => return,
+            }
         },
         Err(_) => return,
     };
     let submission = submission.clone();
-    glib::timeout_add_local_once(Duration::from_millis(HOLD_MS), move || {
+    glib::timeout_add_local_once(Duration::from_millis(hold), move || {
         let field = match submission.try_borrow_mut() {
             Ok(mut s) => match s.comma.as_mut() {
                 Some(k) if k.press == press => {
