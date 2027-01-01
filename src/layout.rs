@@ -237,6 +237,9 @@ pub mod c {
                 keyboard: ui_keyboard,
             };
 
+            // (a held letter: it is typed first, then gives way to what was chosen)
+            let choice = submission.take_choice();
+
             if let Some(space) = layout.state.space.take() {
                 layout.state.active_buttons.remove(&space.button);
                 // a tap: pressed now, released below
@@ -257,6 +260,8 @@ pub mod c {
                     seat::handle_press_key(layout, &mut submission, time, &swipe.button);
                 }
             }
+
+            if let Some(choice) = choice { submission.apply_choice(choice); }
 
             // The list must be copied,
             // because it will be mutated in the loop
@@ -368,6 +373,8 @@ pub mod c {
                     Some(keys) => {
                         // looks pressed; what it types is decided when the finger lifts
                         layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
+                        let letter = layout.shape.get_button(&button).and_then(key_letter).map(|l| l.to_string());
+                        if let Some(l) = letter { submission.letter_down((&button).into(), &l); }
                         layout.state.swipe = Some(Swipe { button, keys, path: vec![start], moving: false, tap });
                     },
                     None => {
@@ -419,6 +426,14 @@ pub mod c {
             if let Some(space) = &mut layout.state.space {
                 let steps = space.drag(point.x);
                 submission.move_cursor(steps, time);
+                return;
+            }
+
+            // the choices of a held letter are open: the finger picks one
+            if let Some(count) = submission.choices().map(|(options, _)| options.len()) {
+                if let Some(at) = layout.choice_under(&point, count) { submission.choose(at); }
+                drawing::queue_redraw(ui_keyboard);
+                drawing::redraw_last();
                 return;
             }
 
@@ -1125,6 +1140,17 @@ impl Layout {
             }
         });
         near
+    }
+
+    /// Which of `count` choices of the held letter is under the finger
+    fn choice_under(&self, point: &c::Point, count: usize) -> Option<usize> {
+        let (held, _) = self.state.active_buttons.iter_pressed().next()?;
+        let width = self.shape.calculate_size().width;
+        let mut at = None;
+        self.foreach_visible_button(|offset, button, index| {
+            if index == (held.row, held.position_in_row) { at = Some(drawing::choice_at(point.x, offset.x, button.size.width, count, width)); }
+        });
+        at
     }
 
     /// Is a finger drawing a word?

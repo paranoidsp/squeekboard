@@ -137,9 +137,10 @@ mod c {
     ) {
         let layout = unsafe { &*layout };
         // (called from GTK's drawing, never from inside a key's handling)
-        if layout.state.active_buttons.iter_pressed().next().is_none() || layout.is_swiping() || !wanted("key-popups", false) { return; }
+        if layout.state.active_buttons.iter_pressed().next().is_none() || layout.is_swiping() { return; }
         let submission = submission.clone_ref();
         let submission = submission.borrow();
+        if submission.choices().is_none() && !wanted("key-popups", false) { return; }
         if submission.is_secret_field() { return; }
         let cr = unsafe { cairo::Context::from_raw_none(cr) };
         let width = layout.shape.calculate_size().width;
@@ -150,6 +151,21 @@ mod c {
                 (Action::Submit { text: Some(t), .. }, Label::Text(l)) if has_popup(t.to_str().unwrap_or("")) => l.clone(),
                 _ => return,
             };
+            if let Some((options, chosen)) = submission.choices() {
+                let (left, turned) = choices_place(offset.x, button.size.width, options.len(), width);
+                let size = Size { width: button.size.width, height: button.size.height * 1.1 };
+                let y = (offset.y - size.height).max(top);
+                // one ground for the whole row: no key shows between the choices
+                let ground = Button { size: Size { width: size.width * options.len() as f64, height: size.height }, label: Label::Text(Default::default()), outline_name: std::ffi::CString::new("popup").unwrap(), ..button.clone() };
+                render_button_at_position(renderer, &cr, Point { x: left, y }, &ground, keyboard::PressType::Released, LockedStyle::Free, false);
+                for (i, option) in options.iter().enumerate() {
+                    let cell = if turned { options.len() - 1 - i } else { i };
+                    let label = match std::ffi::CString::new(option.as_str()) { Ok(l) => l, Err(_) => continue };
+                    let b = Button { size: size.clone(), label: Label::Text(label), outline_name: std::ffi::CString::new("popup").unwrap(), ..button.clone() };
+                    render_button_at_position(renderer, &cr, Point { x: left + cell as f64 * size.width, y }, &b, if i == chosen { keyboard::PressType::Pressed } else { keyboard::PressType::Released }, LockedStyle::Free, false);
+                }
+                return;
+            }
             let label = submission.symbol_shown().and_then(|s| std::ffi::CString::new(s).ok()).unwrap_or(label);
             let (at, size) = popup_place(offset, &button.size, width, top);
             let popup = Button { size, label: Label::Text(label), outline_name: std::ffi::CString::new("popup").unwrap(), ..button.clone() };
@@ -214,7 +230,7 @@ impl LockedStyle {
     }
 }
 
-fn wanted(key: &str, without_schema: bool) -> bool {
+pub(crate) fn wanted(key: &str, without_schema: bool) -> bool {
     thread_local! {
         static SETTINGS: Option<gio::Settings> = gio::SettingsSchemaSource::default()
             .and_then(|s| s.lookup("sm.puri.Squeekboard", true))
@@ -230,6 +246,21 @@ fn hints_wanted() -> bool { wanted("hold-symbols", false) }
 /// One sign, and one that can be seen
 fn has_popup(text: &str) -> bool {
     !text.trim().is_empty() && text.chars().filter(|c| !c.is_control()).count() <= 2
+}
+
+/// The choices of a held letter: where their row begins, and whether it runs to
+/// the left. The first one is over the key, if there is room.
+pub fn choices_place(key: f64, cell: f64, count: usize, width: f64) -> (f64, bool) {
+    let row = cell * count as f64;
+    if key + row <= width + 0.5 { return (key, false); }
+    ((key + cell - row).max(0.0), true)
+}
+
+/// Which choice is under a finger at `x`
+pub fn choice_at(x: f64, key: f64, cell: f64, count: usize, width: f64) -> usize {
+    let (left, turned) = choices_place(key, cell, count, width);
+    let i = (((x - left) / cell).floor().max(0.0) as usize).min(count - 1);
+    if turned { count - 1 - i } else { i }
 }
 
 /// Where the letter shows: above its key, a little larger, inside the
@@ -379,6 +410,22 @@ mod test {
         let (at, _) = popup_place(Point { x: 324.0, y: 104.0 }, &key, 360.0, -40.0);
         assert!((at.x + size.width - 360.0).abs() < 0.01);
         assert!((at.y + size.height - 104.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn choices_start_over_the_key() {
+        for row in 0..3 {
+            for column in 0..10 {
+                let key = [0.0, 18.0, 54.0][row] + 36.0 * column as f64;
+                if key + 36.0 > 360.0 { continue; }
+                for count in 2..=5 { assert_eq!(choice_at(key + 18.0, key, 36.0, count, 360.0), 0, "{} {}", key, count); }
+            }
+        }
+        // to the right, and at the right edge to the left; past the end is the last
+        assert_eq!(choice_at(18.0 + 40.0, 0.0, 36.0, 4, 360.0), 1);
+        assert_eq!(choice_at(342.0 - 40.0, 324.0, 36.0, 4, 360.0), 1);
+        assert_eq!(choice_at(900.0, 0.0, 36.0, 4, 360.0), 3);
+        assert_eq!(choice_at(-50.0, 324.0, 36.0, 4, 360.0), 3);
     }
 
     #[test]

@@ -425,6 +425,8 @@ pub enum Pick {
     Next(String),
     /// A sign-in code from an SMS; typed by submission.rs, never seen by the tracker
     Code(crate::sms_code::Code),
+    /// The text copied last; as with a code
+    Copied(crate::copied::Copied),
     /// Replace all of a word in the text that was tapped, nothing added
     Whole(String),
     /// Replace the current word with its picture
@@ -438,6 +440,7 @@ impl Pick {
             Pick::Word(w) | Pick::Next(w) | Pick::Whole(w) => w.clone(),
             Pick::Rescue(w) => w.trim_end().to_string(),
             Pick::Code(c) => c.label(),
+            Pick::Copied(c) => c.label(),
             Pick::Emoji(e) => e.to_string(),
         }
     }
