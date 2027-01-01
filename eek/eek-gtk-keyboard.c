@@ -453,6 +453,9 @@ handle_touch_event (GtkWidget     *widget,
         if (event->sequence == priv->sequence) {
             if (event->type == GDK_TOUCH_CANCEL) {
                 drop_swipe(self);
+                if (priv->keyboard) {
+                    squeek_layout_touch_cancelled (eekboard_context_service_get_keyboard(priv->eekboard_context)->layout, priv->submission);
+                }
             }
             release(self, event->time);
             priv->sequence = NULL;

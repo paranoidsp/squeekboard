@@ -25,7 +25,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::vec::Vec;
 
-use crate::action::Action;
+use crate::action::{ Action, Modifier };
 use crate::actors;
 use crate::drawing;
 use crate::float_ord::FloatOrd;
@@ -238,6 +238,7 @@ pub mod c {
             };
 
             let erase = layout.state.erase.take();
+            submission.repeat(None);
             // (a held letter: it is typed first, then gives way to what was chosen)
             let choice = submission.take_choice();
 
@@ -261,6 +262,11 @@ pub mod c {
                     seat::handle_press_key(layout, &mut submission, time, &swipe.button);
                 }
             }
+
+            let choice = match layout.state.waits.take() {
+                Some(waits) => { layout.type_waiting(&mut submission, waits, choice, time); None },
+                None => choice,
+            };
 
             if let Some(choice) = choice { submission.apply_choice(choice); }
 
@@ -290,6 +296,20 @@ pub mod c {
             let layout = unsafe { &mut *layout };
             layout.state.drop_moving_swipe();
             layout.state.erase = None;
+        }
+
+        /// The system took the finger over: what it was choosing in a terminal
+        /// (^C, ^D) is not typed. One still on its key is a tap.
+        #[no_mangle]
+        pub extern "C"
+        fn squeek_layout_touch_cancelled(layout: *mut Layout, submission: CSubmission) {
+            let layout = unsafe { &mut *layout };
+            let submission = submission.clone_ref();
+            let mut submission = submission.borrow_mut();
+            let choosing = layout.state.waits.as_ref().map(|w| w.slid || (!w.repeats && submission.choices().is_some())).unwrap_or(false);
+            if !choosing { return; }
+            submission.take_choice();
+            if let Some(waits) = layout.state.waits.take() { layout.state.active_buttons.remove(&waits.button); }
         }
 
         /// The next finger is down, and the lift of the one before never came
@@ -324,6 +344,9 @@ pub mod c {
             }
             if let Some(space) = layout.state.space.take() {
                 layout.state.active_buttons.remove(&space.button);
+            }
+            if let Some(waits) = layout.state.waits.take() {
+                layout.state.active_buttons.remove(&waits.button);
             }
             layout.state.erase = None;
             // The list must be copied,
@@ -386,6 +409,15 @@ pub mod c {
                 }
                 if layout.shape.get_button(&button).map(|b| matches!(b.action, Action::Erase)).unwrap_or(false) && submission.erases_words() {
                     layout.state.erase = Some((button.clone(), crate::erased::EraseSlide::new(point.x)));
+                }
+                if let Some((slides, options)) = layout.shape.get_button(&button).and_then(may_become).filter(|_| submission.types_at_lift()) {
+                    layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
+                    submission.note_tap(tap);
+                    submission.key_waits((&button).into(), options);
+                    layout.state.waits = Some(Waits { button, x: point.x, y: point.y, slides, repeats: false, slid: false });
+                    drawing::queue_redraw(ui_keyboard);
+                    unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
+                    return;
                 }
                 let letter = layout.shape.get_button(&button).and_then(key_letter).is_some();
                 let keys = if letter && submission.swipe_wanted() { layout.swipe_keys() } else { None };
@@ -471,6 +503,32 @@ pub mod c {
                 if let Some(at) = at { submission.choose(at); }
                 drawing::queue_redraw(ui_keyboard);
                 drawing::redraw_last();
+                return;
+            }
+
+            if let Some(waits) = &mut layout.state.waits {
+                let (dx, up) = (point.x - waits.x, waits.y - point.y);
+                match waits.slides {
+                    Some(options) => if dx.abs() > ROW_SLIDES {
+                        waits.slid = true;
+                        let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+                        // (a quick finger is over its choice already, and may not move again)
+                        let at = layout.choice_under(&point, &options);
+                        submission.open_choices(options);
+                        if let Some(at) = at { submission.choose(at); }
+                        drawing::queue_redraw(ui_keyboard);
+                    },
+                    None => if !waits.repeats && up > REPEATS_UP && up > dx.abs() {
+                        let button = waits.button.clone();
+                        let letter = layout.shape.get_button(&button).filter(|b| key_letter(b).is_some()).map(|b| b.action.clone());
+                        if let Some(Action::Submit { text: Some(t), .. }) = letter {
+                            waits.repeats = true;
+                            layout.state.active_buttons.remove(&button);
+                            seat::handle_press_key(layout, &mut submission, time, &button);
+                            submission.repeat(Some(&t));
+                        }
+                    },
+                }
                 return;
             }
 
@@ -841,6 +899,8 @@ pub struct LayoutState {
     swipe: Option<Swipe>,
     /// A finger on the space bar, while sliding moves the cursor
     space: Option<SpaceSlide>,
+    /// A finger on a key of a terminal that can become something else
+    waits: Option<Waits>,
     /// A finger on Backspace, while sliding takes words
     erase: Option<(ButtonPosition, crate::erased::EraseSlide)>,
 }
@@ -895,6 +955,22 @@ struct Swipe {
     moving: bool,
 }
 
+/// A key of a terminal that is typed when the finger lifts
+struct Waits {
+    button: ButtonPosition,
+    x: f64,
+    y: f64,
+    /// What it can become without being held
+    slides: Option<&'static [&'static str]>,
+    repeats: bool,
+    /// Its choices came up under a sliding finger
+    slid: bool,
+}
+
+/// This far sideways the extra row's choices open, this far up a letter repeats
+const ROW_SLIDES: f64 = 14.0;
+const REPEATS_UP: f64 = 24.0;
+
 /// How far from where it went down, in key widths, a finger is swiping.
 /// A tap's roll stays below half a key.
 const SWIPE_STARTS: f32 = 0.8;
@@ -905,6 +981,20 @@ impl Swipe {
         if self.path.last().map(|l| far(*l) < 0.03).unwrap_or(false) { return; }
         self.moving = self.moving || far(self.path[0]) > SWIPE_STARTS;
         self.path.push(p);
+    }
+}
+
+/// What a key of a terminal can become: by sliding at once, and when held
+fn may_become(button: &Button) -> Option<(Option<&'static [&'static str]>, Vec<String>)> {
+    if let Some(row) = crate::submission::row_choices(button.name.to_bytes()) {
+        return Some((Some(row), row.iter().map(|o| o.to_string()).collect()));
+    }
+    match &button.action {
+        Action::Submit { text: Some(t), .. } => {
+            let options = crate::submission::choices_when_held(t.to_str().ok()?);
+            if options.is_empty() { None } else { Some((None, options)) }
+        },
+        _ => None,
     }
 }
 
@@ -981,6 +1071,12 @@ impl LayoutData {
         let (_, row) = view.rows.get(button.row)?;
         let (_, key) = row.buttons.get(button.position_in_row)?;
         Some(key)
+    }
+
+    /// The keys that type this letter when a modifier is on
+    fn keycodes_of(&self, letter: char) -> Vec<KeyCode> {
+        self.views.values().flat_map(|(_, view)| view.rows.iter()).flat_map(|(_, row)| row.buttons.iter())
+            .find(|(_, b)| key_letter(b) == Some(letter)).map(|(_, b)| b.keycodes.clone()).unwrap_or_default()
     }
 
     fn find_button_place(&self, button: &ButtonPosition) -> Option<procedures::Place> {
@@ -1084,6 +1180,7 @@ impl Layout {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                waits: None,
                 erase: None,
             },
         }
@@ -1180,6 +1277,33 @@ impl Layout {
             }
         });
         near
+    }
+
+    /// The finger lifts from a key that has typed nothing yet
+    fn type_waiting(&mut self, submission: &mut Submission, waits: Waits, choice: Option<crate::submission::Choices>, time: Timestamp) {
+        // (typed when the finger went up; released with the other keys)
+        if waits.repeats { return; }
+        // (the lift got lost and its choice went with it, finger_gone(): not a
+        // tap, Ctrl would stay on for the next letter)
+        if waits.slid && choice.is_none() { self.state.active_buttons.remove(&waits.button); return; }
+        // (its own key in the extra row: a tap)
+        let choice = choice.filter(|c| waits.slides.is_none() || !c.is_first());
+        let choice = match choice {
+            // (what a tap does next happens when the caller releases the key)
+            None => { self.state.active_buttons.remove(&waits.button); seat::handle_press_key(self, submission, time, &waits.button); return; },
+            Some(c) => c,
+        };
+        self.state.active_buttons.remove(&waits.button);
+        let button = match self.shape.get_button(&waits.button) { Some(b) => b.clone(), None => return };
+        let control = if waits.slides.is_some() { crate::submission::control_letter(choice.chosen()) } else { None };
+        let (keycodes, modifier) = match control {
+            Some(letter) => (self.shape.keycodes_of(letter), Some(Modifier::Control)),
+            None if choice.chosen() == crate::submission::BACKTAB => (button.keycodes.clone(), Some(Modifier::Shift)),
+            None => (Vec::new(), None),
+        };
+        submission.type_choice((&waits.button).into(), &choice, &keycodes, modifier, time);
+        // as after a key: a latched shift lets go
+        if !matches!(button.action, Action::ApplyModifier(_)) { self.apply_view_transition(&button.action); }
     }
 
     /// Which of the choices of the held letter is under the finger
@@ -1473,15 +1597,7 @@ mod seat {
             },
             Action::ApplyModifier(modifier) => {
                 // FIXME: key id is unneeded with stateless locks
-                let key_id = button_pos.into();
-                let gets_locked = !submission.is_modifier_active(modifier);
-                match gets_locked {
-                    true => submission.handle_add_modifier(
-                        key_id,
-                        modifier, time,
-                    ),
-                    false => submission.handle_drop_modifier(key_id, modifier, time),
-                }
+                submission.tap_modifier(button_pos.into(), modifier, time);
             }
             // only show when UI is present
             Action::ShowPreferences => if let Some(ui) = &ui {
@@ -1637,6 +1753,7 @@ mod test {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                waits: None,
                 erase: None,
             },
             shape: LayoutData {
@@ -1720,6 +1837,7 @@ mod test {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                waits: None,
                 erase: None,
             },
             shape: LayoutData {
@@ -1794,6 +1912,7 @@ mod test {
                 active_buttons: ActiveButtons(HashMap::new()),
                 swipe: None,
                 space: None,
+                waits: None,
                 erase: None,
             },
             shape: LayoutData {
@@ -1888,7 +2007,7 @@ mod test {
     fn a_swipe_taken_over_types_nothing_rolling() {
         let button = ButtonPosition { view: "base".into(), row: 0, position_in_row: 0 };
         let keys = || crate::swipe::Keys::new(('a'..='z').enumerate().map(|(i, c)| (c, (i % 10) as f32 * 36.0, (i / 10) as f32 * 52.0)).collect::<Vec<_>>()).unwrap();
-        let state = |moving| LayoutState { erase: None,
+        let state = |moving| LayoutState { waits: None, erase: None,
             current_view: "base".into(), view_latched: LatchedState::Not, active_buttons: ActiveButtons(HashMap::new()),
             swipe: Some(Swipe { button: button.clone(), keys: keys(), tap: None, path: vec![(0.0, 0.0)], moving }),
             space: None,
@@ -1916,7 +2035,7 @@ mod test {
     fn a_rolling_finger_stays_on_its_key() {
         let key = |n: &str| Button { size: Size { width: 36.0, height: 52.0 }, ..make_button(n.into()) };
         let view = View::new(vec![(0.0, Row::new(vec![(0.0, key("i")), (40.0, key("o")), (80.0, key("p"))]))]);
-        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, swipe: None, space: None, erase: None, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
+        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, swipe: None, space: None, waits: None, erase: None, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
             keymaps: Vec::new(),
             kind: ArrangementKind::Base,
             margins: Margins { top: 0.0, left: 0.0, right: 0.0, bottom: 0.0 },

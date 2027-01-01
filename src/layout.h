@@ -47,6 +47,7 @@ void squeek_layout_release(struct squeek_layout *layout,
 void squeek_layout_drop_swipe(struct squeek_layout *layout);
 /// Is a finger drawing a word?
 gboolean squeek_layout_is_swiping(struct squeek_layout *layout);
+void squeek_layout_touch_cancelled(struct squeek_layout *layout, struct submission *submission);
 void squeek_layout_finger_gone(struct submission *submission);
 /// The theme's accent colour: red, green, blue, 0 to 1
 void squeek_trail_colour(double rgb[3]);
