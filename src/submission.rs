@@ -455,6 +455,8 @@ pub struct Submission {
     /// BackSpace of the current layout, for apps whose surrounding text
     /// is stale (Chromium) or missing (foot)
     erase_keycode: Option<KeyCode>,
+    /// BackSpace down as a key, and the field it went down in
+    erase_down: Option<(KeyStateId, Option<u32>)>,
     last_time: Timestamp,
     /// The same moment on our clock: a tap on the strip has no event time
     /// Voice typing or a paste writes: no edits until then
@@ -766,6 +768,22 @@ pub fn text_tapped() {
     if crate::sms_code::keyboard().is_none() { return; }
     glib::source::idle_add_local_full(glib::Priority::DEFAULT, || {
         if let Some(k) = crate::sms_code::keyboard() { if let Ok(mut s) = k.try_borrow_mut() { s.look_at_tap(); } }
+        glib::ControlFlow::Break
+    });
+}
+
+/// The focus left the field (imservice). A BackSpace still down is let go at
+/// once, not at the next look: the app repeats a held key by itself, into
+/// whatever has the focus by then.
+pub fn focus_moved() {
+    if crate::sms_code::keyboard().is_none() { return; }
+    glib::source::idle_add_local_full(glib::Priority::HIGH, || {
+        if let Some(k) = crate::sms_code::keyboard() {
+            match k.try_borrow_mut() {
+                Ok(mut s) => s.let_go_of_erase(),
+                Err(_) => focus_moved(),
+            }
+        }
         glib::ControlFlow::Break
     });
 }
@@ -1122,6 +1140,7 @@ impl Submission {
             keymap_fds: Vec::new(),
             keymap_idx: None,
             erase_keycode: None,
+            erase_down: None,
             last_time: Timestamp(0),
             outside_until: None,
             spaced: None,
@@ -2264,8 +2283,19 @@ impl Submission {
                 key: key_id.clone(), since: std::time::Instant::now(), field: im.activations(), words: 0, word: None, watched: false,
             })
         } else { None };
+        if erase && letters && !mods_are_on { self.erase_down = Some((key_id.clone(), self.field())); }
         self.pressed.push((key_id, submit_action));
         self.autocorrect_update_strip();
+    }
+
+    fn let_go_of_erase(&mut self) {
+        let here = self.field();
+        match &self.erase_down { Some((_, field)) if *field != here => {}, _ => return };
+        if let Some((key, _)) = self.erase_down.take() {
+            self.erasing = None;
+            let time = self.now();
+            self.handle_release(key, time);
+        }
     }
 
     /// Not where the text is hidden: a slow finger would change a password unseen
@@ -2534,6 +2564,7 @@ impl Submission {
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
         if self.comma.as_ref().map(|k| k.key == key_id).unwrap_or(false) { self.type_comma(time); }
         if self.erasing.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.erasing = None; }
+        if self.erase_down.as_ref().map(|(k, _)| *k == key_id).unwrap_or(false) { self.erase_down = None; }
         if self.held_letter.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.held_letter = None; }
         // a held commit with a known word waits for watch_held(), which the
         // layout's release entry starts; anything else goes out now

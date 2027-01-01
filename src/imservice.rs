@@ -177,6 +177,7 @@ pub mod c {
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
+        if focus_moved { crate::submission::focus_moved(); }
         if focus_moved || hides { crate::sms_code::field_changed(); }
         if focus_moved && imservice.current.active { crate::submission::field_focused(); }
         if first_text || left { crate::submission::text_tapped(); }
