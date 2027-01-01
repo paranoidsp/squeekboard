@@ -119,6 +119,118 @@ on_button_touch (GtkWidget *button, GdkEventTouch *event, gpointer data)
     return TRUE;
 }
 
+/* Where a finger is.
+ *
+ * GDK keeps for every finger the window it came down on, until it lifts. A
+ * compositor may send a lift to another client (Hyprland: to the one touched
+ * last), and then the entry stays. From there on GDK gives every touch to the
+ * window of the touch before it, for as long as the keyboard runs: a word on
+ * the bar takes two taps, and the next key is lost. So a finger that comes
+ * down is looked up here, by its place, and belongs to that window until it
+ * lifts. Where GDK is right nothing is changed. */
+
+/// finger -> GdkWindow
+static GHashTable *finger_windows;
+
+/// The innermost visible window at x, y, which become places in it
+static GdkWindow *
+window_at (GdkWindow *window, double *x, double *y)
+{
+    for (;;) {
+        GdkWindow *inner = NULL;
+        // (topmost first)
+        for (GList *l = gdk_window_peek_children (window); l && !inner; l = l->next) {
+            GdkWindow *child = l->data;
+            double cx, cy;
+            if (!gdk_window_is_visible (child) || gdk_window_get_pass_through (child)) {
+                continue;
+            }
+            gdk_window_coords_from_parent (child, *x, *y, &cx, &cy);
+            if (cx >= 0 && cy >= 0 && cx < gdk_window_get_width (child) && cy < gdk_window_get_height (child)) {
+                inner = child;
+                *x = cx;
+                *y = cy;
+            }
+        }
+        if (!inner) {
+            return window;
+        }
+        window = inner;
+    }
+}
+
+static void
+put_touch_in_place (GdkEventTouch *touch)
+{
+    if (!touch->window || gdk_window_is_destroyed (touch->window)) {
+        return;
+    }
+    GdkWindow *top = gdk_window_get_toplevel (touch->window);
+    // the place within the toplevel, whichever window GDK chose
+    double x = touch->x, y = touch->y;
+    for (GdkWindow *w = touch->window; w != top; w = gdk_window_get_parent (w)) {
+        gdk_window_coords_to_parent (w, x, y, &x, &y);
+    }
+    GdkWindow *target;
+    if (touch->type == GDK_TOUCH_BEGIN) {
+        target = window_at (top, &x, &y);
+        g_hash_table_insert (finger_windows, touch->sequence, g_object_ref (target));
+    } else {
+        target = g_hash_table_lookup (finger_windows, touch->sequence);
+        if (!target || gdk_window_is_destroyed (target) || gdk_window_get_toplevel (target) != top) {
+            return;
+        }
+        // from the toplevel down to it
+        GSList *path = NULL;
+        for (GdkWindow *w = target; w != top; w = gdk_window_get_parent (w)) {
+            path = g_slist_prepend (path, w);
+        }
+        for (GSList *l = path; l; l = l->next) {
+            gdk_window_coords_from_parent (l->data, x, y, &x, &y);
+        }
+        g_slist_free (path);
+    }
+    if (target != touch->window) {
+        g_object_ref (target);
+        g_object_unref (touch->window);
+        touch->window = target;
+        touch->x = x;
+        touch->y = y;
+    }
+}
+
+static void
+on_gdk_event (GdkEvent *event, gpointer data)
+{
+    (void)data;
+    switch (event->type) {
+    case GDK_TOUCH_BEGIN:
+    case GDK_TOUCH_UPDATE:
+    case GDK_TOUCH_END:
+    case GDK_TOUCH_CANCEL:
+        put_touch_in_place (&event->touch);
+        break;
+    default:
+        break;
+    }
+    // (gone after this)
+    gboolean over = event->type == GDK_TOUCH_END || event->type == GDK_TOUCH_CANCEL;
+    GdkEventSequence *finger = over ? event->touch.sequence : NULL;
+    gtk_main_do_event (event);
+    if (over) {
+        g_hash_table_remove (finger_windows, finger);
+    }
+}
+
+static void
+watch_fingers (void)
+{
+    if (!finger_windows) {
+        finger_windows = g_hash_table_new_full (NULL, NULL, NULL, g_object_unref);
+        gdk_event_handler_set (on_gdk_event, NULL, NULL);
+    }
+}
+
 /// The buttons go away: with them the finger on one
 static void
 forget_touch (GtkWidget *button, gpointer data)
@@ -406,6 +518,7 @@ make_widget (struct panel_manager *self)
     if (self->widget) {
         g_error("Widget already present");
     }
+    watch_fingers ();
     self->widget = eek_gtk_keyboard_new (self->state, self->submission, self->state_manager, self->popover);
 
     gtk_widget_set_has_tooltip (self->widget, TRUE);

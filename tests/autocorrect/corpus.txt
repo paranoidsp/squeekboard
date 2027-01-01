@@ -75,7 +75,8 @@ phoc -> =
 hyprland -> =
 squeekboard -> =
 # Never correct: typed twice (the same word earlier in the text)
-I said teh and teh -> =
+I said teh and teh -> the
+teh is not teh but teh -> =
 # Transpositions (adjacent keys swapped), osk2 2026-12-20
 wnat -> want
 form -> =
