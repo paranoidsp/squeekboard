@@ -301,13 +301,20 @@ impl AutoCorrect {
     /// 2026-12-23). What we sent is then all there is to know.
     fn app_is_silent(&self, serial: u32) -> bool { silent(self.our_serial, serial, self.unreported, self.unreported_since.elapsed()) }
 
-    /// Before a key, a swipe or a tap on the strip: who reads it, and where it goes
+    /// Before a key, a swipe or a tap on the strip: who reads it, and where it
+    /// goes. In an ordinary text box this is `sync` and nothing else.
     fn begin_key(&mut self, im: &IMService, now: Option<Timestamp>) {
         let who = self.look_who_reads(im);
+        // (away from an agent: before the new field's text is taken in)
+        if who.is_none() { self.tracker.at_agent(None); }
+        if careful_place(im) { self.note_caps(im); }
+        self.sync(im, now);
+        if who.is_some() { self.tracker.at_agent(who); }
+    }
+
+    fn note_caps(&mut self, im: &IMService) {
         let (first, after) = self.caps_wanted(im);
         self.tracker.set_caps(first, after);
-        self.sync(im, now);
-        self.tracker.at_agent(who);
     }
 
     /// A key together with Ctrl or Alt
@@ -437,6 +444,10 @@ fn outlived(strip: &Strip, of: Option<u32>, field: Option<u32>, secret: bool) ->
         && (of != field || (secret && !strip.iter().flatten().any(|p| matches!(p, Pick::Code(_)))))
 }
 
+
+/// Where commands and addresses are typed, and sometimes sentences. Whatever is
+/// done differently there is not done in an ordinary text box.
+fn careful_place(im: &IMService) -> bool { matches!(im.purpose(), imservice::ContentPurpose::Terminal | imservice::ContentPurpose::Url) }
 
 /// What a key that types no text does to the line in an agent's prompt
 fn line_key(code: u32) -> LineKey {
@@ -1466,6 +1477,7 @@ impl Submission {
             (Some(ac), Some(im)) if im.is_active() => (ac, im),
             _ => return false,
         };
+        ac.note_caps(imservice);
         ac.begin_key(imservice, Some(time));
         ac.tracker.short_forms = ac.prose_field(imservice) || ac.agent(imservice);
         ac.tracker.two_spaces_stop = ac.tracker.short_forms && ac.setting("double-space-stop");
@@ -1965,7 +1977,7 @@ impl Submission {
         self.spaced = None;
         if let Some(text) = text.and_then(|t| CString::new(t).ok()) {
             // (a pasted command makes the line one)
-            if let Some(ac) = &mut self.autocorrect { ac.tracker.outside_text(text.to_str().ok()); }
+            if self.at_agents_prompt() { if let Some(ac) = &mut self.autocorrect { ac.tracker.outside_text(text.to_str().ok()); } }
             self.text_from_outside(false);
             self.note_sent();
             if let Some(im) = self.imservice.as_mut() {
@@ -2044,10 +2056,12 @@ impl Submission {
         };
         // (a swipe after a pause leaves the word before it alone)
         let begins_late = ac.tracker.long_rested(time.0);
-        ac.begin_key(im, Some(time));
+        let careful = careful_place(im);
+        if careful { ac.begin_key(im, Some(time)); }
         let after = ac.tracker.previous_for_swipe().and_then(|p| ac.engine.after_word(&p));
         let swiper = ac.swiper.get_or_insert_with(autocorrect::load_swiper);
         let words: Vec<String> = swiper.decode(keys, path, after.as_deref(), 8).into_iter().map(|(w, _)| w.to_string()).filter(|w| !ac.engine.own.hides(w)).take(3).collect();
+        if !careful { ac.note_caps(im); ac.begin_key(im, Some(time)); }
         // (a terminal tells nothing of its text: after a pause the word before
         // is still a word, and this one gets its space)
         let terminal = im.purpose() == imservice::ContentPurpose::Terminal;
@@ -2351,7 +2365,8 @@ impl Submission {
         self.deliver_parked();
 
         if !mods_are_on && matches!(&data, SubmitData::Keycodes) && keycodes.first().map(|k| k.code) == Some(ENTER) {
-            if let (Some(ac), Some(im)) = (&mut self.autocorrect, &self.imservice) { if im.is_active() { ac.begin_key(im, Some(time)); } }
+            // (not in a text box: its last report may be older than what was written since, and the "i" is judged by what we sent)
+            if let (Some(ac), Some(im)) = (&mut self.autocorrect, &self.imservice) { if im.is_active() && careful_place(im) { ac.begin_key(im, Some(time)); } }
             self.mend_i(false, time);
             if !self.at_agents_prompt() { if let Some(ac) = &mut self.autocorrect { ac.tracker.entered(); } }
         }
