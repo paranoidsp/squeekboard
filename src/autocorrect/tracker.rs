@@ -968,6 +968,31 @@ impl Tracker {
         self.run = Some(String::new());
     }
 
+    /// A sign chosen on a letter that was never typed (swiping: a letter types
+    /// only when the finger lifts). As after hold_symbol: the word before is
+    /// not corrected for it.
+    pub fn sign(&mut self, symbol: &str) -> Edit {
+        // (where a capital would have been put on the letter, so on its accent)
+        let capital = symbol.to_uppercase();
+        let accent = symbol.chars().all(|c| ('\u{e0}'..='\u{ff}').contains(&c)) && capital.chars().count() == 1;
+        let symbol = if accent && self.at_start == Some(true) && self.word.is_empty() { capital } else { symbol.to_string() };
+        self.space_ms = None;
+        self.last_word = None;
+        self.last = None;
+        self.auto_space = None;
+        self.run = Some(String::new());
+        self.swiped = None;
+        self.entered = false;
+        self.token.push_str(&symbol);
+        self.word.clear();
+        self.taps.clear();
+        self.sent.replace("", &symbol);
+        self.at_start = Some(false);
+        self.pending_end = matches!(symbol.as_str(), "!" | "?");
+        self.resync();
+        Edit { delete_bytes: 0, insert: symbol, deleted: String::new() }
+    }
+
     /// The letter just typed was held: `symbol` goes in its place
     pub fn hold_symbol(&mut self, letter: &str, symbol: &str) -> Option<Edit> {
         // (as it stands in the text: a capital was put there for us)
@@ -1984,6 +2009,19 @@ mod tests {
         t.adopt("one.");
         assert_eq!(shown(&mut t, &e, "5"), "5");
         assert_eq!(shown(&mut t, &e, " and"), " and");
+    }
+
+    #[test]
+    fn a_sign_chosen_on_a_letter_never_typed() {
+        let e = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("so ");
+        assert_eq!(t.sign("1"), Edit { delete_bytes: 0, insert: "1".into(), deleted: String::new() });
+        assert_eq!(t.sign("2").insert, "2");
+        assert_eq!(shown(&mut t, &e, " and"), " and");
+        t.adopt("");
+        assert_eq!(t.sign("\u{e9}").insert, "\u{c9}");
     }
 
     #[test]
