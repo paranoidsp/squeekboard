@@ -205,6 +205,38 @@ mod tests {
         assert_eq!(e.correction("phonr", &Context::bare("phonr")), None);
     }
 
+    /// A name no list knows, close to a common word: mended the first time.
+    /// Taken back once, it stays from then on, also after a restart.
+    #[test]
+    fn a_name_taken_back_once_stays() {
+        let mut e = match real_engine() { Some(e) => e, None => return };
+        let file = std::env::temp_dir().join(format!("squeekboard-test-names-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        e.personal = Personal::load(Some(file.clone()));
+        let (name, mended) = ("hasel", "hazel");
+        let (line, shown) = (format!("ask {} now ", name), format!("ask {} now ", mended));
+        assert_eq!(typed(&e, &line), shown, "the test needs a name that is mended");
+        let mut t = super::tracker::Tracker::new();
+        t.adopt("");
+        let mut box_ = String::new();
+        for c in format!("ask {} ", name).chars() {
+            match t.on_text(&c.to_string(), &e, true, Some(box_.as_str())) {
+                Some(ed) => { box_.truncate(box_.len() - ed.deleted.len()); box_.push_str(&ed.insert); },
+                None => box_.push(c),
+            }
+        }
+        assert_eq!(box_, format!("ask {} ", mended));
+        let ed = t.on_erase(&mut e).expect("BackSpace takes it back");
+        assert_eq!((ed.deleted.trim_end(), ed.insert.trim_end()), (mended, name));
+        for w in t.take_learned() { e.personal.add(&w); }
+        assert_eq!(typed(&e, &line), line);
+        e.personal = Personal::load(Some(file.clone()));
+        assert_eq!(typed(&e, &line), line, "after a restart");
+        let capital = line.replace(name, &format!("{}{}", name[..1].to_uppercase(), &name[1..]));
+        assert_eq!(typed(&e, &capital), capital);
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[test]
     fn speed() {
         let e = match real_engine() { Some(e) => e, None => return };
