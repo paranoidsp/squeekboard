@@ -292,6 +292,12 @@ pub mod c {
             layout.state.erase = None;
         }
 
+        #[no_mangle]
+        pub extern "C"
+        fn squeek_layout_is_swiping(layout: *const Layout) -> glib::ffi::gboolean {
+            unsafe { &*layout }.is_swiping() as glib::ffi::gboolean
+        }
+
         /// Release all buttons but don't redraw
         #[no_mangle]
         pub extern "C"

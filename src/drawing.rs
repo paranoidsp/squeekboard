@@ -176,6 +176,15 @@ mod c {
 
     #[no_mangle]
     pub extern "C"
+    fn squeek_trail_colour(rgb: *mut [f64; 3]) {
+        let theme = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state/omarchy/current/theme/colors.toml"));
+        let accent = theme.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| accent(&t));
+        // (without a theme: GTK's blue)
+        unsafe { *rgb = accent.unwrap_or([0.21, 0.52, 0.89]); }
+    }
+
+    #[no_mangle]
+    pub extern "C"
     fn squeek_draw_layout_base_view(
         layout: *mut Layout,
         renderer: EekRenderer,
@@ -195,6 +204,14 @@ mod c {
             );
         })
     }
+}
+
+/// The line `accent = "#rrggbb"` of an Omarchy theme
+fn accent(colors: &str) -> Option<[f64; 3]> {
+    let value = colors.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "accent")?.1;
+    let hex = value.trim().trim_start_matches(['"', '\'']).strip_prefix('#')?.get(..6)?;
+    let c = u32::from_str_radix(hex, 16).ok()?;
+    Some([16, 8, 0].map(|s| (c >> s & 0xff) as f64 / 255.0))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -408,6 +425,13 @@ pub fn redraw_last() {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn the_accent_of_a_theme() {
+        assert_eq!(accent("# x\nforeground = \"#cccccc\"\naccent = \"#ff0080\"  # y\n"), Some([1.0, 0.0, 128.0 / 255.0]));
+        assert_eq!(accent("accent='#00ff00'"), Some([0.0, 1.0, 0.0]));
+        for bad in ["", "accent = \"blue\"", "accent = \"#12\"", "my_accent = \"#ff0080\""] { assert_eq!(accent(bad), None); }
+    }
 
     #[test]
     fn popup_stays_on_the_keyboard() {

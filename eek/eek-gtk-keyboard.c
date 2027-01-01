@@ -43,6 +43,12 @@
 
 #define SQUEEKBOARD_APP_ID "sm.puri.squeekboard"
 
+/// How long the line stays behind the finger
+#define TRAIL_US (350 * 1000)
+#define TRAIL_WIDTH 7.0
+/// More than a finger makes in TRAIL_US (240 events a second)
+#define TRAIL_POINTS 128
+
 typedef struct _EekGtkKeyboardPrivate
 {
     EekRenderer *renderer; // owned, nullable
@@ -60,6 +66,16 @@ typedef struct _EekGtkKeyboardPrivate
 
     gulong kb_signal;
     GSettings *settings; // owned, nullable
+
+    /// The line behind a finger that draws a word
+    struct trail {
+        struct { double x, y; gint64 at; } points[TRAIL_POINTS]; // a ring
+        guint first, count;
+        guint tick; // 0: nothing to show
+        GdkRectangle drawn; // where the last frame had it
+        double colour[3];
+        cairo_surface_t *keys; // the keyboard under it, owned, nullable
+    } trail;
 } EekGtkKeyboardPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (EekGtkKeyboard, eek_gtk_keyboard, GTK_TYPE_DRAWING_AREA)
@@ -89,6 +105,132 @@ static void set_allocation_size(EekGtkKeyboard *gtk_keyboard,
         layout, width, height);
 }
 
+/// The area the line covers now
+static GdkRectangle
+trail_area (struct trail *t)
+{
+    GdkRectangle r = { 0, 0, 0, 0 };
+    for (guint i = 0; i < t->count; i++) {
+        guint n = (t->first + i) % TRAIL_POINTS;
+        GdkRectangle p = {
+            floor (t->points[n].x - TRAIL_WIDTH), floor (t->points[n].y - TRAIL_WIDTH),
+            2 * TRAIL_WIDTH + 2, 2 * TRAIL_WIDTH + 2,
+        };
+        if (i == 0) { r = p; } else { gdk_rectangle_union (&r, &p, &r); }
+    }
+    return r;
+}
+
+static void
+trail_forget (GtkWidget *self, struct trail *t)
+{
+    if (t->tick) {
+        gtk_widget_remove_tick_callback (self, t->tick);
+        t->tick = 0;
+    }
+    t->count = 0;
+    t->drawn = (GdkRectangle){ 0, 0, 0, 0 };
+    g_clear_pointer (&t->keys, cairo_surface_destroy);
+}
+
+/// Once per frame, however many events the finger made: only the part of the
+/// keyboard under the line is drawn again.
+static gboolean
+trail_tick (GtkWidget *self, GdkFrameClock *clock, gpointer data)
+{
+    (void)clock; (void)data;
+    EekGtkKeyboardPrivate *priv =
+        eek_gtk_keyboard_get_instance_private (EEK_GTK_KEYBOARD (self));
+    struct trail *t = &priv->trail;
+    gint64 now = g_get_monotonic_time ();
+    while (t->count && now - t->points[t->first].at > TRAIL_US) {
+        t->first = (t->first + 1) % TRAIL_POINTS;
+        t->count--;
+    }
+    GdkRectangle area = trail_area (t), both = area;
+    if (t->drawn.width) {
+        if (area.width) { gdk_rectangle_union (&area, &t->drawn, &both); } else { both = t->drawn; }
+    }
+    if (both.width) {
+        gtk_widget_queue_draw_area (self, both.x, both.y, both.width, both.height);
+    }
+    t->drawn = area;
+    if (t->count) {
+        return G_SOURCE_CONTINUE;
+    }
+    t->tick = 0;
+    g_clear_pointer (&t->keys, cairo_surface_destroy);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+trail_add (GtkWidget *self, struct trail *t, double x, double y)
+{
+    if (!t->tick) {
+        t->first = t->count = 0;
+        squeek_trail_colour (t->colour);
+        t->tick = gtk_widget_add_tick_callback (self, trail_tick, NULL, NULL);
+    }
+    if (t->count == TRAIL_POINTS) {
+        t->first = (t->first + 1) % TRAIL_POINTS;
+        t->count--;
+    }
+    guint n = (t->first + t->count++) % TRAIL_POINTS;
+    t->points[n].x = x;
+    t->points[n].y = y;
+    t->points[n].at = g_get_monotonic_time ();
+}
+
+static void
+trail_draw (cairo_t *cr, struct trail *t)
+{
+    gint64 now = g_get_monotonic_time ();
+    cairo_save (cr);
+    // (flat ends would leave gaps in a bend, round ones dots where two overlap:
+    // each piece takes the place of what is under it)
+    cairo_push_group (cr);
+    cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
+    for (guint i = 1; i < t->count; i++) {
+        guint a = (t->first + i - 1) % TRAIL_POINTS, b = (t->first + i) % TRAIL_POINTS;
+        double left = 1.0 - (double)(now - t->points[b].at) / TRAIL_US;
+        if (left <= 0.0) { continue; }
+        cairo_set_source_rgba (cr, t->colour[0], t->colour[1], t->colour[2], 0.8 * left);
+        cairo_set_line_width (cr, TRAIL_WIDTH * (0.4 + 0.6 * left));
+        cairo_move_to (cr, t->points[a].x, t->points[a].y);
+        cairo_line_to (cr, t->points[b].x, t->points[b].y);
+        cairo_stroke (cr);
+    }
+    cairo_pop_group_to_source (cr);
+    cairo_paint (cr);
+    cairo_restore (cr);
+}
+
+/// The keyboard with the line on it. The keys are drawn once, and again when
+/// anything but the line changes (all of the keyboard is then to be drawn).
+static void
+draw_with_trail (GtkWidget *self, cairo_t *cr, EekGtkKeyboardPrivate *priv, GtkAllocation *size)
+{
+    struct trail *t = &priv->trail;
+    GdkRectangle clip;
+    gboolean all = !gdk_cairo_get_clip_rectangle (cr, &clip)
+        || (clip.width >= size->width && clip.height >= size->height);
+    if (all) {
+        g_clear_pointer (&t->keys, cairo_surface_destroy);
+    }
+    if (!t->keys) {
+        t->keys = gdk_window_create_similar_surface (gtk_widget_get_window (self),
+            CAIRO_CONTENT_COLOR_ALPHA, size->width, size->height);
+        cairo_t *k = cairo_create (t->keys);
+        eek_renderer_render_keyboard (priv->renderer, priv->render_geometry,
+            priv->submission, k, priv->keyboard);
+        cairo_destroy (k);
+    }
+    cairo_set_source_surface (cr, t->keys, 0, 0);
+    cairo_paint (cr);
+    trail_draw (cr, t);
+}
+
 static gboolean
 eek_gtk_keyboard_real_draw (GtkWidget *self,
                             cairo_t   *cr)
@@ -114,6 +256,11 @@ eek_gtk_keyboard_real_draw (GtkWidget *self,
             allocation.width, allocation.height);
         eek_renderer_set_scale_factor (priv->renderer,
                                        gtk_widget_get_scale_factor (self));
+    }
+
+    if (priv->trail.tick) {
+        draw_with_trail (self, cr, priv, &allocation);
+        return FALSE;
     }
 
     eek_renderer_render_keyboard (priv->renderer, priv->render_geometry,
@@ -150,6 +297,8 @@ eek_gtk_keyboard_real_size_allocate (GtkWidget     *self,
         set_allocation_size (keyboard, priv->keyboard->layout,
             allocation->width, allocation->height);
     }
+
+    trail_forget (self, &priv->trail);
 
     GTK_WIDGET_CLASS (eek_gtk_keyboard_parent_class)->
         size_allocate (self, allocation);
@@ -192,6 +341,9 @@ static void drag(EekGtkKeyboard *self,
                        priv->submission,
                        x, y, priv->render_geometry.widget_to_layout, time,
                        priv->popover, priv->state_manager, self);
+    if (squeek_layout_is_swiping(eekboard_context_service_get_keyboard(priv->eekboard_context)->layout)) {
+        trail_add(GTK_WIDGET(self), &priv->trail, x, y);
+    }
 }
 
 static void release(EekGtkKeyboard *self, guint32 time)
@@ -301,6 +453,7 @@ eek_gtk_keyboard_real_unmap (GtkWidget *self)
     EekGtkKeyboardPrivate *priv =
         eek_gtk_keyboard_get_instance_private (EEK_GTK_KEYBOARD (self));
 
+    trail_forget (self, &priv->trail);
     if (priv->keyboard) {
         squeek_layout_release_all_only(
             priv->keyboard->layout,
@@ -339,6 +492,7 @@ eek_gtk_keyboard_dispose (GObject *object)
     }
 
     g_clear_object (&priv->settings);
+    trail_forget (GTK_WIDGET (self), &priv->trail);
 
     if (priv->renderer) {
         eek_renderer_free(priv->renderer);
@@ -414,6 +568,7 @@ on_notify_keyboard (GObject              *object,
         eek_renderer_free(priv->renderer);
     }
     priv->renderer = NULL;
+    trail_forget (GTK_WIDGET (self), &priv->trail);
     gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
