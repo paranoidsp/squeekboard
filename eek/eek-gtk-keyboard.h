@@ -53,5 +53,9 @@ struct _EekGtkKeyboardClass
 GtkWidget *eek_gtk_keyboard_new       (EekboardContextService *eekservice, struct submission *submission, struct squeek_state_manager *state_manager, struct squeek_popover *popover);
 void       eek_gtk_keyboard_emit_feedback (EekGtkKeyboard *self);
 
+/// The pressed letter, large above its key. `cr` has the origin of the widget;
+/// `above`: room over the widget that may be drawn on
+void       eek_gtk_keyboard_draw_popup (EekGtkKeyboard *self, cairo_t *cr, double above);
+
 G_END_DECLS
 #endif  /* EEK_GTK_KEYBOARD_H */

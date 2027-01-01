@@ -21,6 +21,8 @@ pub struct Contents {
     pub kind: ArrangementKind,
     pub overlay_name: Option<String>,
     pub purpose: ContentPurpose,
+    /// A row of digits above the letters
+    pub number_row: bool,
 }
 
 /// The outwardly visible state of visibility

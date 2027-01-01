@@ -243,6 +243,21 @@ pub mod c {
                 if !space.sliding { seat::handle_press_key(layout, &mut submission, time, &space.button); }
             }
 
+            if let Some(swipe) = layout.state.swipe.take() {
+                layout.state.active_buttons.remove(&swipe.button);
+                if swipe.moving {
+                    let action = layout.shape.get_button(&swipe.button).map(|b| b.action.clone());
+                    let shifted = layout.shape.get_button(&swipe.button).and_then(key_letter).map(|l| l.is_uppercase()).unwrap_or(false);
+                    submission.submit_swipe(&swipe.keys, &swipe.path, shifted, time);
+                    // as after a key: a latched shift lets go
+                    if let Some(action) = action { layout.apply_view_transition(&action); }
+                } else {
+                    // a tap: pressed now, released below
+                    submission.note_tap(swipe.tap);
+                    seat::handle_press_key(layout, &mut submission, time, &swipe.button);
+                }
+            }
+
             // The list must be copied,
             // because it will be mutated in the loop
             let pressed_buttons
@@ -260,6 +275,15 @@ pub mod c {
             drawing::queue_redraw(ui_keyboard);
         }
 
+        /// The finger of a swipe was taken over (another finger, a gesture of
+        /// the system): half a word is not typed. One still on its key is a tap.
+        #[no_mangle]
+        pub extern "C"
+        fn squeek_layout_drop_swipe(layout: *mut Layout) {
+            let layout = unsafe { &mut *layout };
+            layout.state.drop_moving_swipe();
+        }
+
         /// Release all buttons but don't redraw
         #[no_mangle]
         pub extern "C"
@@ -273,6 +297,10 @@ pub mod c {
             // after the borrow ends: watch a commit held behind BackSpaces
             let _watch = crate::submission::WatchHeldOnDrop(submission_rc.clone());
             let mut submission = submission_rc.borrow_mut();
+            // an unfinished swipe is dropped, its key was never sent
+            if let Some(swipe) = layout.state.swipe.take() {
+                layout.state.active_buttons.remove(&swipe.button);
+            }
             if let Some(space) = layout.state.space.take() {
                 layout.state.active_buttons.remove(&space.button);
             }
@@ -312,9 +340,14 @@ pub mod c {
                 Point { x: x_widget, y: y_widget }
             );
 
-            let start = point.x;
             let tap = layout.tap_at(&point);
-            let index = layout.find_index_by_position(point);
+            let start = (point.x as f32, point.y as f32);
+            let index = layout.find_index_by_position(point.clone());
+            // between two letters: the one the word goes on with
+            let (index, tap) = match index.and_then(|i| layout.aimed(&point, i, || submission.next_letters())) {
+                Some((i, tap)) => (Some(i), Some(tap)),
+                None => (index, tap),
+            };
 
             if let Some((row, position_in_row)) = index {
                 let button = ButtonPosition {
@@ -324,13 +357,24 @@ pub mod c {
                 };
                 if submission.space_slides() && layout.shape.get_button(&button).map(is_space).unwrap_or(false) {
                     layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
-                    layout.state.space = Some(SpaceSlide { button, x: start, sliding: false });
+                    layout.state.space = Some(SpaceSlide { button, x: start.0 as f64, sliding: false });
                     drawing::queue_redraw(ui_keyboard);
                     unsafe { eek_gtk_keyboard_emit_feedback(ui_keyboard); }
                     return;
                 }
-                submission.note_tap(tap);
-                seat::handle_press_key(layout, &mut submission, Timestamp(time), &button);
+                let letter = layout.shape.get_button(&button).and_then(key_letter).is_some();
+                let keys = if letter && submission.swipe_wanted() { layout.swipe_keys() } else { None };
+                match keys {
+                    Some(keys) => {
+                        // looks pressed; what it types is decided when the finger lifts
+                        layout.state.active_buttons.insert(button.clone(), KeyState { pressed: PressType::Pressed });
+                        layout.state.swipe = Some(Swipe { button, keys, path: vec![start], moving: false, tap });
+                    },
+                    None => {
+                        submission.note_tap(tap);
+                        seat::handle_press_key(layout, &mut submission, Timestamp(time), &button);
+                    },
+                }
                 // maybe TODO: draw on the display buffer here
                 drawing::queue_redraw(ui_keyboard);
                 unsafe {
@@ -375,6 +419,18 @@ pub mod c {
             if let Some(space) = &mut layout.state.space {
                 let steps = space.drag(point.x);
                 submission.move_cursor(steps, time);
+                return;
+            }
+
+            if let Some(swipe) = &mut layout.state.swipe {
+                let was = swipe.moving;
+                swipe.drag((point.x as f32, point.y as f32));
+                if swipe.moving && !was {
+                    let button = swipe.button.clone();
+                    submission.swipe_begins();
+                    layout.state.active_buttons.remove(&button);
+                    drawing::queue_redraw(ui_keyboard);
+                }
                 return;
             }
 
@@ -704,7 +760,7 @@ impl ActiveButtons {
             None => Presence::Missing,
         }
     }
-    fn iter_pressed(&self) -> impl Iterator<Item=(&ButtonPosition, &KeyState)> {
+    pub fn iter_pressed(&self) -> impl Iterator<Item=(&ButtonPosition, &KeyState)> {
         self.0.iter().filter(|(_p, s)| s.pressed == PressType::Pressed)
     }
 }
@@ -729,6 +785,8 @@ pub struct LayoutState {
     /// Latched/locked appearance is derived from current view
     /// and button metadata.
     pub active_buttons: ActiveButtons,
+    /// A finger that went down on a letter while swipe typing is on
+    swipe: Option<Swipe>,
     /// A finger on the space bar, while sliding moves the cursor
     space: Option<SpaceSlide>,
 }
@@ -763,8 +821,67 @@ impl SpaceSlide {
     }
 }
 
+impl LayoutState {
+    fn drop_moving_swipe(&mut self) {
+        if self.swipe.as_ref().map(|s| s.moving).unwrap_or(false) {
+            if let Some(s) = self.swipe.take() { self.active_buttons.remove(&s.button); }
+        }
+    }
+}
+
+/// A touch that is a tap until it has moved off its key, then a swipe. The
+/// letter waits for the finger to lift: typed at once it would have to be
+/// taken back from the app when the finger moves on.
+struct Swipe {
+    button: ButtonPosition,
+    keys: crate::swipe::Keys,
+    /// Where on the key it went down
+    tap: Option<(f32, f32)>,
+    path: Vec<(f32, f32)>,
+    moving: bool,
+}
+
+/// How far from where it went down, in key widths, a finger is swiping.
+/// A tap's roll stays below half a key.
+const SWIPE_STARTS: f32 = 0.8;
+
+impl Swipe {
+    fn drag(&mut self, p: (f32, f32)) {
+        let far = |a: (f32, f32)| ((a.0 - p.0).powi(2) + (a.1 - p.1).powi(2)).sqrt() / self.keys.unit();
+        if self.path.last().map(|l| far(*l) < 0.03).unwrap_or(false) { return; }
+        self.moving = self.moving || far(self.path[0]) > SWIPE_STARTS;
+        self.path.push(p);
+    }
+}
+
 fn is_space(button: &Button) -> bool {
     matches!(&button.action, Action::Submit { text: Some(t), .. } if t.as_bytes() == b" ")
+}
+
+/// How tall the row of digits is, of a letter row
+pub const NUMBER_ROW_HEIGHT: f64 = 0.65;
+/// ... and what it adds to a keyboard of four rows
+pub const NUMBER_ROW_GROWTH: f64 = 1.0 + NUMBER_ROW_HEIGHT / 4.0;
+
+/// The letter a key types, if it types one
+fn key_letter(button: &Button) -> Option<char> {
+    match &button.action {
+        Action::Submit { text: Some(t), .. } => {
+            let mut c = t.to_str().ok()?.chars();
+            c.next().filter(|l| c.next().is_none() && l.is_ascii_alphabetic())
+        },
+        _ => None,
+    }
+}
+
+/// Where the keys begin, and how wide they are together
+fn one_side(hand: &str, width: f64) -> (f64, f64) {
+    const SHARE: f64 = 0.82;
+    match hand {
+        "left" => (0.0, width * SHARE),
+        "right" => (width * (1.0 - SHARE), width * SHARE),
+        _ => (0.0, width),
+    }
 }
 
 /// A builder structure for picking up layout data from storage
@@ -825,7 +942,7 @@ impl LayoutData {
     }
 
     /// Size including margins
-    fn calculate_size(&self) -> Size {
+    pub fn calculate_size(&self) -> Size {
         let inner_size = self.calculate_inner_size();
         Size {
             width: self.margins.left + inner_size.width + self.margins.right,
@@ -841,6 +958,15 @@ impl LayoutData {
         &self,
         available: Size,
     ) -> c::Transformation {
+        // for one thumb: the keys keep to one side of an upright phone
+        let hand = if self.kind == ArrangementKind::Base { crate::state::choice("one-handed") } else { String::new() };
+        let (left, wide) = one_side(&hand, available.width);
+        let mut place = self.calculate_transformation_in(Size { width: wide, height: available.height });
+        place.origin_x += left;
+        place
+    }
+
+    fn calculate_transformation_in(&self, available: Size) -> c::Transformation {
         let gsettings = Settings::new("sm.puri.Squeekboard");
         let stretch_layout_to_fit_panel = gsettings.boolean ("layout-shape-changes-to-fit-panel");
 
@@ -902,6 +1028,7 @@ impl Layout {
                 current_view: "base".to_owned(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                swipe: None,
                 space: None,
             },
         }
@@ -946,6 +1073,38 @@ impl Layout {
         best.map(|b| b.1)
     }
 
+    /// The letters on screen, for swipe typing
+    fn swipe_keys(&self) -> Option<crate::swipe::Keys> {
+        let mut letters = Vec::new();
+        self.foreach_visible_button(|offset, button, _| {
+            if let Some(l) = key_letter(button) {
+                letters.push((l.to_ascii_lowercase(), (offset.x + button.size.width / 2.0) as f32, (offset.y + button.size.height / 2.0) as f32));
+            }
+        });
+        crate::swipe::Keys::new(letters)
+    }
+
+    /// The letter key that a tap on the key `hit` was meant for, and where the
+    /// tap is from its centre. None: the key that was hit.
+    fn aimed(&self, point: &c::Point, hit: (usize, usize), next: impl FnOnce() -> Option<(crate::autocorrect::aim::Next, crate::autocorrect::thumb::Lean)>) -> Option<((usize, usize), (f32, f32))> {
+        use crate::autocorrect::aim::{aim, AimWeights, Near};
+        let mut near = Vec::new();
+        self.foreach_visible_button(|offset, button, index| {
+            let dx = ((point.x - offset.x - button.size.width / 2.0) / button.size.width) as f32;
+            let dy = ((point.y - offset.y - button.size.height / 2.0) / button.size.height) as f32;
+            if dx.abs() < 1.0 && dy.abs() < 1.0 {
+                if let Some(letter) = key_letter(button) { near.push((index, Near { letter, dx, dy })); }
+            }
+        });
+        let at = near.iter().find(|n| n.0 == hit)?.1;
+        let w = AimWeights::default();
+        if at.dx.abs() <= w.core && at.dy.abs() <= w.core { return None; }
+        let others: Vec<Near> = near.iter().filter(|n| n.0 != hit).map(|n| n.1).collect();
+        let (next, lean) = next()?;
+        let to = aim(at, &others, &next, &lean, &w);
+        near.iter().find(|n| n.1 == to && n.0 != hit).map(|n| (n.0, (to.dx, to.dy)))
+    }
+
     fn find_index_by_position(&self, point: c::Point) -> Option<(usize, usize)> {
         let (offset, view) = self.get_current_view_position();
         view.find_button_by_position(point - offset)
@@ -967,6 +1126,9 @@ impl Layout {
         });
         near
     }
+
+    /// Is a finger drawing a word?
+    pub fn is_swiping(&self) -> bool { self.state.swipe.as_ref().map(|s| s.moving).unwrap_or(false) }
 
     /// Returns index within current view too.
     pub fn foreach_visible_button<F>(&self, mut f: F)
@@ -1402,6 +1564,7 @@ mod test {
                 current_view: "base".into(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                swipe: None,
                 space: None,
             },
             shape: LayoutData {
@@ -1483,6 +1646,7 @@ mod test {
                 current_view: "base".into(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                swipe: None,
                 space: None,
             },
             shape: LayoutData {
@@ -1555,6 +1719,7 @@ mod test {
                 current_view: "base".into(),
                 view_latched: LatchedState::Not,
                 active_buttons: ActiveButtons(HashMap::new()),
+                swipe: None,
                 space: None,
             },
             shape: LayoutData {
@@ -1646,6 +1811,23 @@ mod test {
     }
 
     #[test]
+    fn a_swipe_taken_over_types_nothing_rolling() {
+        let button = ButtonPosition { view: "base".into(), row: 0, position_in_row: 0 };
+        let keys = || crate::swipe::Keys::new(('a'..='z').enumerate().map(|(i, c)| (c, (i % 10) as f32 * 36.0, (i / 10) as f32 * 52.0)).collect::<Vec<_>>()).unwrap();
+        let state = |moving| LayoutState {
+            current_view: "base".into(), view_latched: LatchedState::Not, active_buttons: ActiveButtons(HashMap::new()),
+            swipe: Some(Swipe { button: button.clone(), keys: keys(), tap: None, path: vec![(0.0, 0.0)], moving }),
+            space: None,
+        };
+        let mut s = state(true);
+        s.drop_moving_swipe();
+        assert!(s.swipe.is_none());
+        let mut s = state(false);
+        s.drop_moving_swipe();
+        assert!(s.swipe.is_some(), "a tap is typed when the next finger lands");
+    }
+
+    #[test]
     fn a_rolling_thumb_on_the_space_bar_does_not_slide() {
         let mut s = SpaceSlide { button: ButtonPosition { view: "base".into(), row: 3, position_in_row: 2 }, x: 100.0, sliding: false };
         assert_eq!(s.drag(100.0 + SLIDE_STARTS - 1.0), 0);
@@ -1660,7 +1842,7 @@ mod test {
     fn a_rolling_finger_stays_on_its_key() {
         let key = |n: &str| Button { size: Size { width: 36.0, height: 52.0 }, ..make_button(n.into()) };
         let view = View::new(vec![(0.0, Row::new(vec![(0.0, key("i")), (40.0, key("o")), (80.0, key("p"))]))]);
-        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, space: None, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
+        let layout = Layout { state: LayoutState { current_view: "base".into(), view_latched: LatchedState::Not, swipe: None, space: None, active_buttons: ActiveButtons(HashMap::new()) }, shape: LayoutData {
             keymaps: Vec::new(),
             kind: ArrangementKind::Base,
             margins: Margins { top: 0.0, left: 0.0, right: 0.0, bottom: 0.0 },
@@ -1726,6 +1908,15 @@ mod test {
         assert_eq!(transformation.scale_y, 1.0, "transformation.scale_y changed.");
         assert_eq!(transformation.origin_x, origin_x_comparison, "transformation.origin_x changed.");
         assert_eq!(transformation.origin_y, 0.0, "transformation.origin_y changed.");
+    }
+
+    #[test]
+    fn one_hand_keeps_the_keys_on_its_side() {
+        assert_eq!(one_side("off", 1000.0), (0.0, 1000.0));
+        assert_eq!(one_side("", 1000.0), (0.0, 1000.0));
+        let (at, wide) = one_side("right", 1000.0);
+        assert!((at + wide - 1000.0).abs() < 0.001 && wide < 900.0);
+        assert_eq!(one_side("left", 1000.0).0, 0.0);
     }
 
     #[test]

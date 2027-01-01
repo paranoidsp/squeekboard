@@ -91,6 +91,58 @@
         on word by word. Letters only in terminals and password fields.
       </description>
     </key>
+    <key name='hold-symbols' type='b'>
+      <default>true</default>
+      <summary>Hold a letter for a number or symbol</summary>
+      <description>
+        squeekboard-omamobile: a letter key held for a moment gives the number
+        or symbol in its corner. Not while swipe typing is on.
+      </description>
+    </key>
+    <key name='key-height' type='s'>
+      <choices><choice value='short'/><choice value='normal'/><choice value='tall'/></choices>
+      <default>'normal'</default>
+      <summary>Height of the keys</summary>
+      <description>squeekboard-omamobile: on an upright phone.</description>
+    </key>
+    <key name='one-handed' type='s'>
+      <choices><choice value='off'/><choice value='left'/><choice value='right'/></choices>
+      <default>'off'</default>
+      <summary>Keys on one side, for one thumb</summary>
+      <description>squeekboard-omamobile: on an upright phone.</description>
+    </key>
+    <key name='emoji-suggestions' type='b'>
+      <default>true</default>
+      <summary>Suggest an emoji for a word</summary>
+      <description>
+        squeekboard-omamobile: the row above the keys offers the picture for
+        a word that has one. Needs suggestions.
+      </description>
+    </key>
+    <key name='key-popups' type='b'>
+      <default>true</default>
+      <summary>Show the pressed letter above the finger</summary>
+      <description>
+        squeekboard-omamobile: never in password fields.
+      </description>
+    </key>
+    <key name='likely-keys' type='b'>
+      <default>true</default>
+      <summary>Likely letters are easier to hit</summary>
+      <description>
+        squeekboard-omamobile: a tap between two letters types the one the
+        word goes on with. The middle of a key is always that key. Only where
+        autocorrect is on.
+      </description>
+    </key>
+    <key name='number-row' type='b'>
+      <default>false</default>
+      <summary>Row of digits above the letters</summary>
+      <description>
+        squeekboard-omamobile: with the phone upright. The keyboard gets
+        taller by the row. Applies when the keyboard opens next.
+      </description>
+    </key>
     <key name='next-word' type='b'>
       <default>true</default>
       <summary>Suggest the next word</summary>
@@ -114,6 +166,17 @@
       <description>
         squeekboard-omamobile: sliding left or right on the space bar moves
         the cursor. While this is on, the space is typed when the finger lifts.
+      </description>
+    </key>
+    <key name='swipe-typing' type='b'>
+      <default>false</default>
+      <summary>Type words by sliding over the letters</summary>
+      <description>
+        squeekboard-omamobile, experimental: slide from letter to letter
+        without lifting the finger. The strip offers other readings; Backspace
+        right after takes the word back. While this is on, a letter is typed
+        when the finger lifts. English only; never in password, URL, email,
+        number or terminal fields.
       </description>
     </key>
     <key name='suggestions' type='b'>

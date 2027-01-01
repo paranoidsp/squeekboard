@@ -134,6 +134,21 @@ make_suggestions (struct submission *submission, uint32_t height)
     return box;
 }
 
+/// The letter being pressed goes over the keys and the strip, so it is drawn
+/// after both
+static gboolean
+draw_popup (GtkWidget *box, cairo_t *cr, gpointer keyboard)
+{
+    GtkAllocation outer, keys;
+    gtk_widget_get_allocation (box, &outer);
+    gtk_widget_get_allocation (GTK_WIDGET(keyboard), &keys);
+    cairo_save (cr);
+    cairo_translate (cr, keys.x - outer.x, keys.y - outer.y);
+    eek_gtk_keyboard_draw_popup (EEK_GTK_KEYBOARD(keyboard), cr, keys.y - outer.y);
+    cairo_restore (cr);
+    return FALSE;
+}
+
 static void
 make_widget (struct panel_manager *self)
 {
@@ -144,16 +159,14 @@ make_widget (struct panel_manager *self)
 
     gtk_widget_set_has_tooltip (self->widget, TRUE);
     uint32_t strip = squeek_suggestions_strip_height ();
+    GtkWidget *vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
     if (strip > 0) {
-        GtkWidget *vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
         gtk_box_pack_start (GTK_BOX(vbox), make_suggestions (self->submission, strip), FALSE, FALSE, 0);
-        gtk_box_pack_start (GTK_BOX(vbox), self->widget, TRUE, TRUE, 0);
-        gtk_container_add (GTK_CONTAINER(self->window), vbox);
-        gtk_widget_show_all (vbox);
-    } else {
-        gtk_container_add (GTK_CONTAINER(self->window), self->widget);
-        gtk_widget_show_all(self->widget);
     }
+    gtk_box_pack_start (GTK_BOX(vbox), self->widget, TRUE, TRUE, 0);
+    g_signal_connect_after (vbox, "draw", G_CALLBACK(draw_popup), self->widget);
+    gtk_container_add (GTK_CONTAINER(self->window), vbox);
+    gtk_widget_show_all (vbox);
 }
 
 

@@ -447,7 +447,7 @@ Outcome:
                         scale_factor: output.scale as u32,
                         // Set the height of the panel for the layout.
                         pixels: strip_px + if screen_width < screen_height {
-                                 cmp::min((panel_height as f64 * scale_setting_vertical) as u32,
+                                 cmp::min((panel_height as f64 * scale_setting_vertical * height_factor(&choice("key-height"))) as u32,
                                         (px_size.height as f64 * (2.0 / 3.0)) as u32)
                                         }
                                 else {
@@ -475,6 +475,39 @@ Outcome:
     }
 }
 
+/// Only on the narrow keyboard of an upright phone: on its side there is no
+/// height to spare. The keyboards for numbers have their digits.
+fn has_number_row(arrangement: ArrangementKind, purpose: ContentPurpose) -> bool {
+    use crate::imservice::ContentPurpose::*;
+    arrangement == ArrangementKind::Base && !matches!(purpose, Digits | Number | Phone | Pin)
+}
+
+/// (an older schema has no key)
+fn number_row_wanted() -> bool {
+    let s = match gio::SettingsSchemaSource::default().and_then(|s| s.lookup("sm.puri.Squeekboard", true)) { Some(s) => s, None => return false };
+    s.has_key("number-row") && Settings::new("sm.puri.Squeekboard").boolean("number-row")
+}
+
+/// One of our settings that is a choice; empty with an older schema
+pub fn choice(key: &str) -> String {
+    let s = match gio::SettingsSchemaSource::default().and_then(|s| s.lookup("sm.puri.Squeekboard", true)) { Some(s) => s, None => return String::new() };
+    if s.has_key(key) { Settings::new("sm.puri.Squeekboard").string(key).into() } else { String::new() }
+}
+
+/// What the owner makes of the keyboard's height
+fn height_factor(choice: &str) -> f64 {
+    match choice { "short" => 0.87, "tall" => 1.13, _ => 1.0 }
+}
+
+/// The keys stay as tall as they were: the row comes on top. At most two
+/// thirds of the screen, as without it.
+fn with_number_row(height: PixelSize, output: Option<&OutputState>) -> PixelSize {
+    let strip = crate::autocorrect::squeek_suggestions_strip_height() * height.scale_factor;
+    let keys = height.pixels.saturating_sub(strip);
+    let most = output.and_then(|o| o.get_pixel_size()).map(|s| (s.height as f64 * 2.0 / 3.0) as u32).unwrap_or(u32::MAX);
+    PixelSize { pixels: strip + cmp::min((keys as f64 * crate::layout::NUMBER_ROW_GROWTH) as u32, cmp::max(most, keys)), ..height }
+}
+
 impl ActorState for Application {
     type Event = Event;
     type Outcome = Outcome;
@@ -495,6 +528,12 @@ impl ActorState for Application {
                             ArrangementKind::Base,
                         ));
                     let (layout_name, overlay) = self.get_layout_names();
+                    let purpose = match self.im {
+                        InputMethod::Active(InputMethodDetails { purpose, .. }) => purpose,
+                        InputMethod::InactiveSince(_) => ContentPurpose::Normal,
+                    };
+                    let number_row = has_number_row(arrangement, purpose) && number_row_wanted();
+                    let height = if number_row { with_number_row(height, self.outputs.get(&output)) } else { height };
         
                     // TODO: Instead of setting size to 0 when the output is invalid,
                     // simply go invisible.
@@ -505,10 +544,8 @@ impl ActorState for Application {
                             kind: arrangement,
                             name: layout_name,
                             overlay_name: overlay,
-                            purpose: match self.im {
-                                InputMethod::Active(InputMethodDetails { purpose, .. }) => purpose,
-                                InputMethod::InactiveSince(_) => ContentPurpose::Normal,
-                            },
+                            purpose,
+                            number_row,
                         }
                     };
 

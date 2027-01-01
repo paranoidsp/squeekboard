@@ -56,7 +56,7 @@ impl Pairs {
 }
 
 /// A pair has to be seen this often to outweigh how common its second word is
-const PRIOR: f32 = 60.0;
+pub const PRIOR: f32 = 60.0;
 
 impl After {
     /// How much more likely `word` is after this one than anywhere (natural

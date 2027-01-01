@@ -59,6 +59,7 @@ typedef struct _EekGtkKeyboardPrivate
     LfbEvent *event;
 
     gulong kb_signal;
+    GSettings *settings; // owned, nullable
 } EekGtkKeyboardPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (EekGtkKeyboard, eek_gtk_keyboard, GTK_TYPE_DRAWING_AREA)
@@ -118,6 +119,23 @@ eek_gtk_keyboard_real_draw (GtkWidget *self,
     eek_renderer_render_keyboard (priv->renderer, priv->render_geometry,
         priv->submission, cr, priv->keyboard);
     return FALSE;
+}
+
+void
+eek_gtk_keyboard_draw_popup (EekGtkKeyboard *keyboard, cairo_t *cr, double above)
+{
+    EekGtkKeyboardPrivate *priv =
+        eek_gtk_keyboard_get_instance_private (keyboard);
+    if (!priv->keyboard || !priv->renderer) {
+        return;
+    }
+    struct transformation t = priv->render_geometry.widget_to_layout;
+    cairo_save (cr);
+    cairo_translate (cr, t.origin_x, t.origin_y);
+    cairo_scale (cr, t.scale_x, t.scale_y);
+    squeek_layout_draw_popup (priv->keyboard->layout, priv->renderer, cr, priv->submission,
+        -(above + t.origin_y) / t.scale_y);
+    cairo_restore (cr);
 }
 
 static void
@@ -187,6 +205,15 @@ static void release(EekGtkKeyboard *self, guint32 time)
                           priv->popover, priv->state_manager, self);
 }
 
+/// A swipe that ends any other way than by lifting its finger types nothing
+static void drop_swipe(EekGtkKeyboard *self)
+{
+    EekGtkKeyboardPrivate *priv = eek_gtk_keyboard_get_instance_private (self);
+    if (priv->keyboard) {
+        squeek_layout_drop_swipe(eekboard_context_service_get_keyboard(priv->eekboard_context)->layout);
+    }
+}
+
 static gboolean
 eek_gtk_keyboard_real_button_press_event (GtkWidget      *self,
                                           GdkEventButton *event)
@@ -242,6 +269,7 @@ handle_touch_event (GtkWidget     *widget,
     /* For each new touch, release the previous one and record the new event
        sequence. */
     if (event->type == GDK_TOUCH_BEGIN) {
+        drop_swipe(self);
         release(self, event->time);
         priv->sequence = event->sequence;
         depress(self, event->x, event->y, event->time);
@@ -257,6 +285,9 @@ handle_touch_event (GtkWidget     *widget,
         /* Only respond to the release of the latest touch point. Previous
            touches have already been released. */
         if (event->sequence == priv->sequence) {
+            if (event->type == GDK_TOUCH_CANCEL) {
+                drop_swipe(self);
+            }
             release(self, event->time);
             priv->sequence = NULL;
         }
@@ -306,6 +337,8 @@ eek_gtk_keyboard_dispose (GObject *object)
         g_signal_handler_disconnect(priv->eekboard_context, priv->kb_signal);
         priv->kb_signal = 0;
     }
+
+    g_clear_object (&priv->settings);
 
     if (priv->renderer) {
         eek_renderer_free(priv->renderer);
@@ -425,6 +458,15 @@ eek_gtk_keyboard_new (EekboardContextService *eekservice,
                       G_CALLBACK(on_notify_keyboard),
                       ret);
     on_notify_keyboard(G_OBJECT(eekservice), NULL, ret);
+    // (an older schema has no such key)
+    GSettingsSchemaSource *schemas = g_settings_schema_source_get_default ();
+    g_autoptr (GSettingsSchema) schema = schemas ? g_settings_schema_source_lookup (schemas, "sm.puri.Squeekboard", TRUE) : NULL;
+    if (schema && g_settings_schema_has_key (schema, "one-handed")) {
+        priv->settings = g_settings_new ("sm.puri.Squeekboard");
+        g_signal_connect_object (priv->settings, "changed::one-handed", G_CALLBACK(gtk_widget_queue_resize), ret, G_CONNECT_SWAPPED);
+        // (it tells of changes only once it was read)
+        g_free (g_settings_get_string (priv->settings, "one-handed"));
+    }
     /* TODO: this is how a compound keyboard
      * made out of a layout and a suggestion bar could start.
      * GtkBox *box = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));

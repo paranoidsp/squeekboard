@@ -191,7 +191,7 @@ fn iter_layout_sources(
     to_layout_sources(paths, layout_storage)
 }
 
-fn load_layout_data(source: DataSource)
+fn load_layout_data(source: DataSource, number_row: bool)
     -> Result<crate::layout::LayoutParseData, LoadError>
 {
     let handler = logging::Print {};
@@ -200,13 +200,13 @@ fn load_layout_data(source: DataSource)
             parsing::Layout::from_file(path.clone())
                 .map_err(LoadError::BadData)
                 .and_then(|layout|
-                    layout.build(handler).0.map_err(LoadError::BadKeyMap)
+                    (if number_row { layout.with_number_row() } else { layout }).build(handler).0.map_err(LoadError::BadKeyMap)
                 )
         },
         DataSource::Resource(name) => {
             parsing::Layout::from_resource(&name)
                 .and_then(|layout|
-                    layout.build(handler).0.map_err(LoadError::BadKeyMap)
+                    (if number_row { layout.with_number_row() } else { layout }).build(handler).0.map_err(LoadError::BadKeyMap)
                 )
         },
     }
@@ -217,6 +217,7 @@ fn load_layout_data_with_fallback(
     kind: ArrangementKind,
     purpose: ContentPurpose,
     overlay: Option<&str>,
+    number_row: bool,
 ) -> (ArrangementKind, layout::LayoutParseData) {
 
     // Build the path to the right keyboard layout subdirectory
@@ -225,7 +226,7 @@ fn load_layout_data_with_fallback(
         .or_else(|| xdg::data_path("squeekboard/keyboards"));
 
     for (kind, source) in iter_layout_sources(&name, kind, purpose, overlay, path) {
-        let layout = load_layout_data(source.clone());
+        let layout = load_layout_data(source.clone(), number_row);
         match layout {
             Err(e) => match (e, source) {
                 (
@@ -257,10 +258,11 @@ pub fn load_layout(
     kind: ArrangementKind,
     variant: ContentPurpose,
     overlay: &Option<String>,
+    number_row: bool,
 ) -> layout::Layout {
     let overlay = overlay.as_ref().map(String::as_str);
     let (found_kind, layout)
-        = load_layout_data_with_fallback(name, kind, variant, overlay);
+        = load_layout_data_with_fallback(name, kind, variant, overlay, number_row);
     layout::Layout::new(layout, found_kind, variant)
 }
 

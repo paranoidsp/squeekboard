@@ -195,9 +195,10 @@ mod c {
                 kind,
                 overlay_name,
                 purpose,
+                number_row,
             } = description;
             popover.send(popover::Event::Overlay(overlay_name.clone()));
-            let layout = loading::load_layout(&name, kind, purpose, &overlay_name);
+            let layout = loading::load_layout(&name, kind, purpose, &overlay_name, number_row);
             let layout = Box::into_raw(Box::new(layout));
             // CSS can't express "+" in the class
             let name = overlay_name.unwrap_or(name).replace('+', "_");

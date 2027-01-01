@@ -68,6 +68,11 @@ pub mod c {
         (Some(true) == active) as u8
     }
 
+    /// Offer codes from messages from now on (sms_code.rs)
+    #[no_mangle]
+    pub extern "C"
+    fn submission_watch_codes(submission: Submission) { crate::sms_code::start(submission.clone_ref()); }
+
     /// A tap on the suggestion strip (panel.c)
     #[no_mangle]
     pub extern "C"
@@ -118,6 +123,8 @@ struct AutoCorrect {
     late_reports: bool,
     strip: Strip,
     settings: Option<gio::Settings>,
+    /// Swipe typing's word index, built when it is first wanted
+    swiper: Option<crate::swipe::Swiper>,
 }
 
 impl AutoCorrect {
@@ -143,12 +150,24 @@ impl AutoCorrect {
             late_reports: false,
             strip: [None, None, None],
             settings,
+            swiper: None,
         })
     }
 
     fn setting(&self, key: &str) -> bool {
         use gio::prelude::SettingsExt;
         self.settings.as_ref().map(|s| s.boolean(key)).unwrap_or(true)
+    }
+
+    /// Swipe typing here? Off unless switched on (an older schema has no key)
+    fn swipe_wanted(&self, imservice: &IMService) -> bool {
+        use gio::prelude::SettingsExt;
+        use imservice::{ContentHint, ContentPurpose};
+        let has_key = self.settings.as_ref().and_then(|s| s.settings_schema()).map(|s| s.has_key("swipe-typing")).unwrap_or(false);
+        has_key && self.settings.as_ref().map(|s| s.boolean("swipe-typing")).unwrap_or(false)
+            && imservice.is_active()
+            && !imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
+            && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha)
     }
 
     /// (autocorrect, suggestions) for this text field
@@ -215,6 +234,7 @@ impl AutoCorrect {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
             self.engine.habits.save();
+            self.engine.thumb.save();
             // a switch in Settings that acts as a button
             if let Some(s) = self.settings.as_ref().filter(|s| gio::prelude::SettingsExt::boolean(*s, "forget-learned")) {
                 self.engine.forget();
@@ -243,12 +263,13 @@ impl AutoCorrect {
         }
     }
 
-    fn update_strip(&mut self, imservice: Option<&IMService>, parked: Option<&Parked>) {
+    fn update_strip(&mut self, imservice: Option<&IMService>, parked: Option<&Parked>, code: Option<Pick>) {
         let strip = match imservice {
             Some(im) => {
                 let (ac, sugg) = self.wanted(im);
                 if sugg {
                     self.tracker.next_words = self.prose_field(im) && self.setting("next-word");
+                    self.tracker.emoji = self.prose_field(im) && self.setting("emoji-suggestions");
                     let before = im.text_before_cursor();
                     let strip = self.tracker.strip(&self.engine, ac, before.as_deref());
                     match parked {
@@ -262,6 +283,7 @@ impl AutoCorrect {
             },
             None => [None, None, None],
         };
+        let strip = crate::sms_code::place(strip, code);
         if strip == self.strip {
             return;
         }
@@ -270,7 +292,7 @@ impl AutoCorrect {
             .collect();
         let ptr = |c: &Option<CString>| c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
         // bold middle when Space will replace the word with it
-        let bold = matches!((&strip[0], &strip[1]), (Some(Pick::Verbatim(_)), Some(Pick::Word(_))));
+        let bold = matches!(&strip, [Some(Pick::Verbatim(_)), Some(Pick::Word(_)), _] | [Some(Pick::Code(_)), Some(Pick::Word(_)), Some(Pick::Verbatim(_))]);
         unsafe {
             c::squeek_suggestions_set(ptr(&labels[0]), ptr(&labels[1]), ptr(&labels[2]), bold as u32);
         }
@@ -293,6 +315,11 @@ pub struct Submission {
     imservice: Option<Box<IMService>>,
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
+    held_letter: Option<HeldLetter>,
+    /// For the letter above the finger
+    symbol_shown: Option<&'static str>,
+    /// The edit being made puts a symbol in a held letter's place
+    swaps_letter: bool,
     /// A BackSpace that is held down
     erasing: Option<Erasing>,
     pressed: Vec<(KeyStateId, SubmittedAction)>,
@@ -309,6 +336,8 @@ pub struct Submission {
     /// Where on its key the next press landed (layout.rs)
     tap: Option<autocorrect::engine::Tap>,
     autocorrect: Option<AutoCorrect>,
+    /// A sign-in code from an SMS (sms_code.rs)
+    pub codes: crate::sms_code::Codes,
     /// The text of a BackSpace-fallback edit, held back until the key's
     /// release (or the next key): the BackSpaces travel as key events and
     /// the commit as input-method events, and clients that handle the two
@@ -419,7 +448,8 @@ impl First {
 
 fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
     // (nothing to delete: a capital letter, it goes out at once)
-    deleted.is_empty() || (whole_word_before(report, deleted) && expected.map(|e| e.shown_in(report)).unwrap_or(true))
+    let there = whole_word_before(report, deleted) || (expected.map(|e| e.letter).unwrap_or(false) && report.ends_with(deleted));
+    deleted.is_empty() || (there && expected.map(|e| e.shown_in(report)).unwrap_or(true))
 }
 
 /// How long after the key its correction may still go out. The app has seen
@@ -645,6 +675,11 @@ fn erase_step(held_ms: u128, since_word: Option<(u128, bool)>, words: u32, befor
     }
 }
 
+fn is_secret(hint: imservice::ContentHint, purpose: imservice::ContentPurpose) -> bool {
+    use imservice::{ContentHint, ContentPurpose};
+    hint.intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) || matches!(purpose, ContentPurpose::Password | ContentPurpose::Pin)
+}
+
 /// A held key goes on only in the text field it was pressed in
 fn same_field(pressed_in: u32, now: Option<u32>) -> bool { now == Some(pressed_in) }
 
@@ -663,6 +698,44 @@ fn watch_erase(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     });
 }
 
+/// What a letter key gives when it is held
+pub fn symbol_when_held(letter: &str) -> Option<&'static str> {
+    Some(match letter.to_ascii_lowercase().as_str() {
+        "q" => "1", "w" => "2", "e" => "3", "r" => "4", "t" => "5", "y" => "6", "u" => "7", "i" => "8", "o" => "9", "p" => "0",
+        "a" => "@", "s" => "#", "d" => "&", "f" => "*", "g" => "-", "h" => "+", "j" => "=", "k" => "(", "l" => ")",
+        "z" => "_", "x" => "$", "c" => "\"", "v" => "'", "b" => ":", "n" => ";", "m" => "/",
+        _ => return None,
+    })
+}
+
+/// A letter key that is down
+struct HeldLetter {
+    key: KeyStateId,
+    letter: String,
+    /// The text field it was pressed in
+    field: Option<u32>,
+    since: std::time::Instant,
+    watched: bool,
+}
+
+const HOLD_MS: u128 = 420;
+
+fn watch_letter(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
+    match submission.try_borrow_mut() {
+        Ok(mut s) => match s.held_letter.as_mut() {
+            Some(e) if !e.watched => e.watched = true,
+            _ => return,
+        },
+        Err(_) => return,
+    }
+    let submission = submission.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(HOLD_MS as u64 + 5), move || {
+        if let Ok(mut s) = submission.try_borrow_mut() { s.letter_held(); }
+        // the edit may have to wait for the app's report
+        watch_held(&submission);
+    });
+}
+
 /// Starts watch_held() when dropped, i.e. after the RefMut declared after it
 pub struct WatchHeldOnDrop(pub std::rc::Rc<std::cell::RefCell<Submission>>);
 
@@ -670,6 +743,7 @@ impl Drop for WatchHeldOnDrop {
     fn drop(&mut self) {
         watch_held(&self.0);
         watch_erase(&self.0);
+        watch_letter(&self.0);
     }
 }
 
@@ -702,6 +776,9 @@ impl Submission {
             imservice,
             modifiers_active: Vec::new(),
             erasing: None,
+            held_letter: None,
+            symbol_shown: None,
+            swaps_letter: false,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
             keymap_fds: Vec::new(),
@@ -712,12 +789,30 @@ impl Submission {
             paused: false,
             tap: None,
             autocorrect: if cfg!(test) { None } else { AutoCorrect::load() },
+            codes: Default::default(),
             pending: PendingCommit::default(),
             held_pick: None,
             waiting: None,
             parked: None,
             watching: false,
         }
+    }
+
+    /// How likely each letter is to come next, where a tap between two keys
+    /// may go to the likelier one: in ordinary text with autocorrect on
+    pub fn next_letters(&self) -> Option<(autocorrect::aim::Next, autocorrect::thumb::Lean)> {
+        let (ac, im) = match (&self.autocorrect, &self.imservice) { (Some(ac), Some(im)) => (ac, im), _ => return None };
+        if !self.modifiers_active.is_empty() || !ac.setting("likely-keys") || !ac.wanted(im).0 { return None; }
+        let (word, prev) = ac.tracker.going_on()?;
+        Some((ac.engine.next_letters(word, prev.as_deref()).unwrap_or(autocorrect::aim::ANY), ac.engine.thumb.lean()))
+    }
+
+    /// The symbol the held letter became, until the next key
+    pub fn symbol_shown(&self) -> Option<&'static str> { self.symbol_shown }
+
+    /// Is what is typed here not for others to see?
+    pub fn is_secret_field(&self) -> bool {
+        self.imservice.as_ref().map(|im| im.is_active() && is_secret(im.hint(), im.purpose())).unwrap_or(false)
     }
 
     /// The next press landed here on its key, from the centre, in key widths
@@ -736,7 +831,7 @@ impl Submission {
         ac.tracker.two_spaces_stop = ac.prose_field(imservice) && ac.setting("double-space-stop");
         ac.sync(imservice, Some(time));
         let (want_ac, want_strip) = ac.wanted(imservice);
-        if !want_ac && !want_strip { ac.tracker.private_key(); }      // a private field: every key is meant
+        if !want_ac && !want_strip && !ac.swipe_wanted(imservice) { ac.tracker.private_key(); }      // a private field: every key is meant
         let want_i = ac.i_wanted(imservice);
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
@@ -751,13 +846,15 @@ impl Submission {
                 Err(_) => { ac.tracker.reset(); None },
             },
             SubmitData::Erase => {
-                if want_ac || want_i { ac.tracker.on_erase(&mut ac.engine) } else { ac.tracker.on_erase_plain(); None }
+                if want_ac || want_i { ac.tracker.on_erase(&mut ac.engine) }
+                else { let e = ac.tracker.erase_swiped(); if e.is_none() { ac.tracker.on_erase_plain(); } e }
             },
             SubmitData::Keycodes => { ac.tracker.reset(); None },
         };
         for w in ac.tracker.take_learned() { ac.engine.personal.add(&w); }
         let learn = want_ac && ac.setting("learn-words");
         for (prev, w) in ac.tracker.take_written() { if learn { ac.engine.learn(prev.as_deref(), &w); } }
+        for t in ac.tracker.take_touches() { if learn { ac.engine.note_touch(&t); } }
         match edit {
             Some(edit) => {
                 let (erase, typed) = match data { SubmitData::Text(t) => (false, t.to_str().unwrap_or("").to_string()), SubmitData::Erase => (true, String::new()), _ => (false, String::new()) };
@@ -785,7 +882,8 @@ impl Submission {
             Ok(t) => t,
             Err(_) => return false,
         };
-        let expected = self.autocorrect.as_ref().and_then(|ac| ac.tracker.expected());
+        let mut expected = self.autocorrect.as_ref().and_then(|ac| ac.tracker.expected());
+        if let (true, Some(e)) = (self.swaps_letter, &mut expected) { e.letter = true; }
         let fresh = match &self.imservice {
             Some(im) if im.is_active() => im.text_before_cursor()
                 .map(|b| in_place(&b, &edit.deleted, expected.as_ref()))
@@ -1043,10 +1141,45 @@ impl Submission {
     }
 
     fn autocorrect_update_strip(&mut self) {
+        let code = self.codes.pick(self.field());
         if let Some(ac) = &mut self.autocorrect {
-            ac.update_strip(self.imservice.as_deref(), self.parked.as_ref());
+            ac.update_strip(self.imservice.as_deref(), self.parked.as_ref(), code);
         }
     }
+
+    /// The text field in focus
+    pub fn field(&self) -> Option<u32> { self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations()) }
+
+    /// The code from an SMS came, went, or may be shown now
+    pub fn show_code(&mut self) {
+        let code = self.codes.pick(self.field());
+        let ac = match &mut self.autocorrect { Some(ac) => ac, None => return };
+        if ac.strip[0] == code || (code.is_none() && !matches!(ac.strip[0], Some(Pick::Code(_)))) { return; }
+        // (nothing of the field before this one next to it)
+        if let Some(im) = self.imservice.as_deref().filter(|im| im.is_active() && im.activations() != ac.activations) { ac.sync(im, None); }
+        self.autocorrect_update_strip();
+    }
+
+    /// The code goes out as it is. The tracker starts afresh, as after a
+    /// moved cursor, and learns nothing from the word the code stands in.
+    fn type_code(&mut self, code: &crate::sms_code::Code) {
+        if let Some(text) = self.codes.take(code, self.field()).and_then(|t| CString::new(t).ok()) {
+            self.note_sent();
+            if let Some(im) = self.imservice.as_mut() {
+                let _ = im.commit_string(&text).and_then(|()| im.commit());
+                let serial = im.serial();
+                if let Some(ac) = &mut self.autocorrect {
+                    ac.note_text(serial, None);
+                    ac.tracker.reset();
+                    ac.tracker.private_key();
+                }
+            }
+        }
+        self.autocorrect_update_strip();
+    }
+
+    /// While the screen is recorded: keys pressed for a password don't light up
+    pub fn hides_presses(&self) -> bool { self.is_secret_field() && crate::sms_code::filmed() }
 
     /// Does sliding on the space bar move the cursor? In every field: only
     /// arrow keys go out. Never with a modifier held.
@@ -1074,6 +1207,46 @@ impl Submission {
         self.autocorrect_update_strip();
     }
 
+    /// May a swipe start here? Never with a modifier held.
+    pub fn swipe_wanted(&self) -> bool {
+        self.modifiers_active.is_empty() && match (&self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => ac.swipe_wanted(im),
+            _ => false,
+        }
+    }
+
+    /// The finger has left its key. Chromium does not tell when its page has
+    /// emptied the field; asked now, it answers before the finger lifts, and
+    /// the first word gets its capital.
+    pub fn swipe_begins(&mut self) {
+        if self.waiting.is_some() || self.pending.is_held() { return; }
+        if let Some(im) = self.imservice.as_mut().filter(|im| im.is_active()) { let _ = im.commit(); }
+    }
+
+    /// The word a path over the keys means goes into the text
+    pub fn submit_swipe(&mut self, keys: &crate::swipe::Keys, path: &[(f32, f32)], shifted: bool, time: Timestamp) {
+        self.last_time = time;
+        self.last_key = std::time::Instant::now();
+        self.flush_waiting();
+        self.flush_pending();
+        self.deliver_parked();
+        let (ac, im) = match (&mut self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) if ac.swipe_wanted(im) => (ac, im),
+            _ => return,
+        };
+        let after = ac.tracker.previous_for_swipe().and_then(|p| ac.engine.after_word(&p));
+        let swiper = ac.swiper.get_or_insert_with(autocorrect::load_swiper);
+        let words: Vec<String> = swiper.decode(keys, path, after.as_deref(), 3).into_iter().map(|(w, _)| w.to_string()).collect();
+        let (first, after) = ac.caps_wanted(im);
+        ac.tracker.set_caps(first, after);
+        ac.sync(im, Some(time));
+        ac.tracker.on_key_time(time.0, im.text_before_cursor().is_some());
+        if let Some(edit) = ac.tracker.swipe(&words, shifted) {
+            self.apply_edit(edit, false, String::new(), time);
+        }
+        self.autocorrect_update_strip();
+    }
+
     /// A tap on the strip. True if its commit is held behind BackSpace
     /// key events: the caller then runs watch_held().
     pub fn pick_suggestion(&mut self, index: usize) -> bool {
@@ -1088,6 +1261,7 @@ impl Submission {
             Some(p) => p,
             None => return false,
         };
+        if let Pick::Code(code) = &pick { self.type_code(code); return false; }
         // the owner may have gone elsewhere in the text since the strip was
         // drawn: then it shows the wrong word, draw it again
         let was = (ac.tracker.word().to_string(), ac.tracker.can_undo());
@@ -1123,7 +1297,11 @@ impl Submission {
                     let ours = ours || (w.ticks >= ASKED_TICKS && self.autocorrect.as_ref().map(|ac| ac.app_is_silent(im.serial())).unwrap_or(false));
                     let ours = ours && im.answers_at_once();      // never blind in Chromium: it would delete nothing, or the wrong text
                     let ours = if w.asked { w.ticks >= ASKED_TICKS && im.serial() == w.serial } else { ours };
-                    waiting_step(im.text_before_cursor().filter(|b| w.shown_in(b)).as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
+                    let shown = im.text_before_cursor().filter(|b| w.shown_in(b));
+                    // (a held letter within a word is no word of its own)
+                    let letter = w.expected.as_ref().map(|e| e.letter).unwrap_or(false);
+                    if letter && shown.is_some() && im.serial() != w.serial { Wait::Send }
+                    else { waiting_step(shown.as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks) }
                 },
                 _ => Wait::BackSpaces,      // flush_waiting drops it
             };
@@ -1193,8 +1371,15 @@ impl Submission {
     ) {
         let mods_are_on = !self.modifiers_active.is_empty();
         let erase = matches!(data, SubmitData::Erase);
-        // another key while BackSpace is down ends the erasing
+        // another key while BackSpace or a letter is down: that one is not held
         self.erasing = None;
+        self.symbol_shown = None;
+        self.held_letter = match &data {
+            SubmitData::Text(t) if !mods_are_on => t.to_str().ok()
+                .filter(|t| symbol_when_held(t).is_some() && self.holds_symbols())
+                .map(|t| HeldLetter { key: key_id.clone(), letter: t.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false }),
+            _ => None,
+        };
         self.last_time = time;
         self.last_key = std::time::Instant::now();
         if !mods_are_on && self.join_key(&data, time) {
@@ -1295,9 +1480,43 @@ impl Submission {
         self.autocorrect_update_strip();
     }
 
+    /// Not where the text is hidden: a slow finger would change a password unseen
+    fn holds_symbols(&self) -> bool {
+        matches!((&self.autocorrect, &self.imservice), (Some(ac), Some(im)) if im.is_active() && ac.setting("hold-symbols")
+            && !im.hint().intersects(imservice::ContentHint::HIDDEN_TEXT | imservice::ContentHint::SENSITIVE_DATA)
+            && !matches!(im.purpose(), imservice::ContentPurpose::Password | imservice::ContentPurpose::Pin))
+    }
+
+    /// The timer of a letter key ran out: is it still down?
+    fn letter_held(&mut self) {
+        match &self.held_letter { Some(h) if h.since.elapsed().as_millis() >= HOLD_MS => {}, _ => return };
+        let held = match self.held_letter.take() { Some(h) => h, None => return };
+        let here = self.imservice.as_ref().filter(|im| im.is_active()).map(|im| im.activations());
+        if !held.field.map(|f| same_field(f, here)).unwrap_or(false) { return; }
+        let letter = held.letter;
+        // an edit on its way has the letter in it: leave that alone
+        if self.waiting.is_some() || self.pending.is_held() { return; }
+        let symbol = match symbol_when_held(&letter) { Some(s) => s, None => return };
+        let edit = match &mut self.autocorrect { Some(ac) => ac.tracker.hold_symbol(&letter, symbol), None => None };
+        if let Some(edit) = edit {
+            let time = self.now();
+            self.paused = false;
+            // (no answer from the app: the letter stays, nothing is added)
+            self.swaps_letter = true;
+            self.apply_edit(edit, false, String::new(), time);
+            self.swaps_letter = false;
+            self.symbol_shown = Some(symbol);
+            crate::drawing::redraw_last();
+            self.autocorrect_update_strip();
+        }
+    }
+
     /// The keys that were down are gone with their layout: nobody will tell
     /// when the finger lifts
-    pub fn forget_held_keys(&mut self) { self.erasing = None; }
+    pub fn forget_held_keys(&mut self) {
+        self.erasing = None;
+        self.held_letter = None;
+    }
 
     fn erases_words(&self) -> bool {
         use imservice::{ContentHint, ContentPurpose::{Alpha, Email, Name, Normal, Url}};
@@ -1354,6 +1573,7 @@ impl Submission {
 
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
         if self.erasing.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.erasing = None; }
+        if self.held_letter.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.held_letter = None; }
         // a held commit with a known word waits for watch_held(), which the
         // layout's release entry starts; anything else goes out now
         if self.held_pick.is_none() {
@@ -1624,6 +1844,14 @@ mod pending_tests {
     }
 
     #[test]
+    fn what_a_recording_must_not_show() {
+        use imservice::{ContentHint, ContentPurpose};
+        assert!(is_secret(ContentHint::NONE, ContentPurpose::Password) && is_secret(ContentHint::NONE, ContentPurpose::Pin));
+        assert!(is_secret(ContentHint::HIDDEN_TEXT, ContentPurpose::Normal) && is_secret(ContentHint::SENSITIVE_DATA, ContentPurpose::Terminal));
+        assert!(!is_secret(ContentHint::NONE, ContentPurpose::Normal));
+    }
+
+    #[test]
     fn a_late_report_is_no_reason_to_edit() {
         let ms = std::time::Duration::from_millis;
         assert!(!too_late(ms(60), true, false), "Chromium, one or two keys behind");
@@ -1652,6 +1880,14 @@ mod pending_tests {
     fn a_capital_does_not_wait_for_a_report() {
         assert!(in_place("ok so.", "", None));
         assert!(!in_place("ok so", "wierd", None));
+        // a held letter within a word: only with the whole text there
+        let mut t = autocorrect::tracker::Tracker::new();
+        t.adopt("ok hellom");
+        t.hold_symbol("m", "/").unwrap();
+        let mut e = t.expected().unwrap();
+        assert!(!in_place("ok hellom", "m", Some(&e)));
+        e.letter = true;
+        assert!(in_place("ok hellom", "m", Some(&e)) && !in_place("ok m", "m", Some(&e)));
     }
 
     #[test]
