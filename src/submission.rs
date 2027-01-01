@@ -24,6 +24,7 @@ use crate::erased::Erased;
 use crate::vkeyboard::c::ZwpVirtualKeyboardV1;
 use crate::action::Modifier;
 use crate::imservice;
+use crate::logging;
 use crate::imservice::IMService;
 use crate::keyboard::{ KeyCode, KeyStateId, Modifiers, PressType };
 use crate::layout;
@@ -590,15 +591,15 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
 /// How long after the key its correction may still go out. The app has seen
 /// the word by then, but not what the owner tapped since: a tap on another
 /// text box or another chat may wait in it, and the correction, sent on the
-/// app's report, would land there. The protocol cannot tie a correction to a
-/// field, so it is dropped once a thumb could have got that far. The word
-/// stays as typed. (It also was the cause of a word that took another's
-/// place in GTK3, 2026-12-23.)
+/// app's report, would land there and delete that box's letters. The protocol
+/// cannot tie a correction to a field, so it is dropped once a tap could be
+/// waiting. The word stays as typed.
 ///
-/// 200 ms after the key goes down no thumb has lifted, reached another box and
-/// lifted again, which is when a tap counts. What goes out before that stands
-/// ahead of the tap in the app's queue, even if the app hangs next.
-const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(200);
+/// 100 ms: an app that hung for 150 or 200 ms after Space, with another box
+/// tapped 100 ms after it, still got the correction into that box at the
+/// earlier 200 ms (kbd-bench box-150-100 and box-200-100, 2026-12-29). A
+/// healthy app answers in a few tens of milliseconds.
+const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(100);
 /// The same for a suggestion that was tapped: that one was asked for
 const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -1597,6 +1598,8 @@ impl Submission {
         };
         // (a report since then: only an app without one may be edited unseen)
         let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true), w.pick);
+        // (how late, never what: to see on a phone how often a correction is lost to this)
+        if late { log_print!(logging::Level::Info, "edit dropped: the app answered after {} ms", w.since.elapsed().as_millis()); }
         if !late && !self.outside_writes() && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
             return;
