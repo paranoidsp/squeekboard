@@ -1,48 +1,70 @@
-# Language: Englisch (US)
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Made by tools/gen-fields.py from us.yaml: change that one.
 ---
 outlines:
-    default:       { width: 40.41,   height: 52     }
-    action:        { width: 67.35,   height: 52     }
-    change-view:   { width: 60.615,  height: 52     }
-    change-view-2: { width: 67.35,   height: 52     }
-    halfwidth:     { width: 20.205,  height: 52     }
-    large:         { width: 60.615,  height: 52     }
-    narrow:        { width: 30.307,  height: 52     }
-    small-row:     { width: 50.512,  height: 27.725 }
-    spaceline:     { width: 148.17,  height: 52     }
-    special:       { width: 60.615,  height: 52     }
-    special-2:     { width: 60.615,  height: 52     }
-    special-3:     { width: 67.35,   height: 52     }
+    default:             { width: 40.410, height: 52 }
+    change-view:         { width: 60.614, height: 52 }
+    change-view-2:       { width: 70.717, height: 52 }
+    large:               { width: 50.512, height: 52 }
+    spaceline:           { width: 161.642, height: 52 }
+    special:             { width: 50.512, height: 52 }
+    special-2:           { width: 60.614, height: 52 }
+    special-3:           { width: 70.717, height: 52 }
+    mic:                 { width: 121.230, height: 36 }
+    paste:               { width: 121.230, height: 36 }
+    emoji:               { width: 80.820, height: 36 }
+    hide:                { width: 80.820, height: 36 }
+    spaceline-letters:   { width: 181.846, height: 52 }
+    spaceline-symbols:   { width: 131.333, height: 52 }
+    pad:                 { width: 80.820, height: 52 }
+    pad-low:             { width: 57.728, height: 52 }
+    term-key:            { width: 42.094, height: 32 }
+    term-narrow:         { width: 33.675, height: 32 }
+    small-row:           { width: 39.287, height: 32 }
+    action:              { width: 67.350, height: 52 }
+    halfwidth:           { width: 20.205, height: 52 }
 
 views:
     base:
-        - "Tab-small Ctrl Alt Shift ↑ ↓ ← →"
+        - "Mic Paste Emoji Hide"
+        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
         - "q w e r t y u i o p"
         - ".-thin a s d f g h j k l --thin"
         - "show_upper z x c v b n m BackSpace"
-        - "show_numbers preferences space show_actions Return"
+        - "show_numbers comma space-letters . Return-letters"
     upper:
-        - "Tab-small Ctrl Alt Shift PageUp PageDown Home End"
+        - "Mic Paste Emoji Hide"
+        - "Esc-small Tab-small Ctrl Alt Shift show_actions PageUp PageDown Home End"
         - "Q W E R T Y U I O P"
         - "/-thin A S D F G H J K L |-thin"
         - "show_upper Z X C V B N M BackSpace"
-        - "show_numbers preferences space show_actions Return"
+        - "show_numbers comma space-letters . Return-letters"
     numbers:
-        - "Tab-small Ctrl Alt Shift ↑ ↓ ← →"
+        - "Mic Paste Emoji Hide"
+        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
         - "1 2 3 4 5 6 7 8 9 0"
-        - "\\ * # $ / & - + ( ) _"
-        - "show_symbols , \" ' : ; ! ? BackSpace"
-        - "show_letters preferences space . Return"
+        - "@ # $ _ & - + ( ) /"
+        - "show_symbols * \" ' : ; ! ? BackSpace"
+        - "show_letters comma show_numpad space-symbols . Return-letters"
     symbols:
-        - "Tab-small Ctrl Alt Shift ↑ ↓ ← →"
-        - "~ ` · √ π τ ÷ × ¶ @"
-        - "\\ © ® £ € ¥ ^ ° { } _"
-        - "show_numbers_from_symbols % | < > = [ ] BackSpace"
-        - "show_letters preferences space . Return"
+        - "Mic Paste Emoji Hide"
+        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
+        - "~ ` | • √ π ÷ × § Δ"
+        - "£ ¢ € ¥ ^ ° = { } \\"
+        - "show_numbers_from_symbols % © ® ™ ✓ [ ] BackSpace"
+        - "show_letters <-large show_numpad space-symbols >-large Return-letters"
+    numpad:
+        - "Mic Paste Emoji Hide"
+        - "Esc-small Tab-small Ctrl Alt |-small ~-small /-small ← ↑ ↓ →"
+        - "+-pad 1-pad 2-pad 3-pad %-pad"
+        - "--pad 4-pad 5-pad 6-pad space-pad"
+        - "*-pad 7-pad 8-pad 9-pad BackSpace-pad"
+        - "show_letters-pad comma-pad show_numbers-pad 0-pad =-pad .-pad Return-pad"
     actions:
-        - "Tab-small Ctrl Alt Shift PageUp PageDown Home End"
-        - "F1  F2  F3  F4  F5  F6"
-        - "F7  F8  F9  F10 F11 F12"
+        - "Mic Paste Emoji Hide"
+        - "Esc-small Tab-small Ctrl Alt Shift Ins-small PageUp PageDown Home End"
+        - "F1 F2 F3 F4 F5 F6"
+        - "F7 F8 F9 F10 F11 F12"
         - "Esc Tab Pause Insert Up Del"
         - "show_letters_actions Menu Break Left Down Right"
 
@@ -58,40 +80,26 @@ buttons:
         outline: "special-2"
         icon: "edit-clear-symbolic"
         action: "erase"
-    preferences:
-        action: "show_prefs"
-        outline: "special"
-        icon: "keyboard-mode-symbolic"
     show_numbers:
         action:
             set_view: "numbers"
-        outline: "change-view-2"
-        label: "123"
+        outline: "change-view"
+        label: "?123"
     show_numbers_from_symbols:
         action:
             set_view: "numbers"
         outline: "change-view"
-        label: "123"
+        label: "?123"
     show_letters:
         action:
             set_view: "base"
-        outline: "change-view-2"
-        label: "ABC"
-    show_letters_actions:
-        action:
-            set_view: "base"
-        outline: "change-view-2"
+        outline: "change-view"
         label: "ABC"
     show_symbols:
         action:
             set_view: "symbols"
         outline: "change-view"
-        label: "τ=\\"
-    show_actions:
-        action:
-            set_view: "actions"
-        outline: "change-view"
-        label: ">_"
+        label: "=\\<"
     .:
         outline: "large"
     space:
@@ -101,134 +109,274 @@ buttons:
         outline: "special-3"
         icon: "key-enter"
         keysym: "Return"
-    F1:
+    # The action row (hypr/phone.lua binds the keysyms)
+    Mic:
+        outline: "mic"
+        keysym: "XF86Dictate"
+        label: "󰍬 Mic"
+    Paste:
+        outline: "paste"
+        keysym: "XF86Paste"
+        label: "󰆒 Paste"
+    Emoji:
+        outline: "emoji"
+        keysym: "XF86EmojiPicker"
+        label: "󰞅 Emoji"
+    Hide:
+        outline: "hide"
+        keysym: "XF86Keyboard"
+        label: "󰌏 Hide"
+    # The comma, held, opens the menu of the settings
+    comma:
+        outline: "large"
+        text: ","
+    space-symbols:
+        outline: "spaceline-symbols"
+        text: " "
+    space-letters:
+        outline: "spaceline-letters"
+        text: " "
+    Return-letters:
+        outline: "special-2"
+        icon: "key-enter"
+        keysym: "Return"
+    show_numpad:
+        action:
+            set_view: "numpad"
+        outline: "large"
+        label: "1234"
+    # The number pad
+    1-pad:
+        outline: "pad"
+        text: "1"
+    2-pad:
+        outline: "pad"
+        text: "2"
+    3-pad:
+        outline: "pad"
+        text: "3"
+    4-pad:
+        outline: "pad"
+        text: "4"
+    5-pad:
+        outline: "pad"
+        text: "5"
+    6-pad:
+        outline: "pad"
+        text: "6"
+    7-pad:
+        outline: "pad"
+        text: "7"
+    8-pad:
+        outline: "pad"
+        text: "8"
+    9-pad:
+        outline: "pad"
+        text: "9"
+    0-pad:
+        outline: "pad-low"
+        text: "0"
+    comma-pad:
+        outline: "pad-low"
+        text: ","
+    .-pad:
+        outline: "pad-low"
+        text: "."
+    space-pad:
+        outline: "pad"
+        text: " "
+        label: "space"
+    BackSpace-pad:
+        outline: "pad"
+        icon: "edit-clear-symbolic"
+        action: "erase"
+    Return-pad:
+        outline: "pad-low"
+        icon: "key-enter"
+        keysym: "Return"
+    show_letters-pad:
+        action:
+            set_view: "base"
+        outline: "pad-low"
+        label: "ABC"
+    "<-large":
+        outline: "large"
+        text: "<"
+    ">-large":
+        outline: "large"
+        text: ">"
+    "+-pad":
+        outline: "pad"
+        text: "+"
+    "--pad":
+        outline: "pad"
+        text: "-"
+    "*-pad":
+        outline: "pad"
+        text: "*"
+    "%-pad":
+        outline: "pad"
+        text: "%"
+    "=-pad":
+        outline: "pad-low"
+        text: "="
+    show_numbers-pad:
+        action:
+            set_view: "numbers"
+        outline: "pad-low"
+        label: "!?#"
+    # The terminal's own keys
+    "F1":
         outline: "action"
         keysym: "F1"
-    F2:
+    "F2":
         outline: "action"
         keysym: "F2"
-    F3:
+    "F3":
         outline: "action"
         keysym: "F3"
-    F4:
+    "F4":
         outline: "action"
         keysym: "F4"
-    F5:
+    "F5":
         outline: "action"
         keysym: "F5"
-    F6:
+    "F6":
         outline: "action"
         keysym: "F6"
-    F7:
+    "F7":
         outline: "action"
         keysym: "F7"
-    F8:
+    "F8":
         outline: "action"
         keysym: "F8"
-    F9:
+    "F9":
         outline: "action"
         keysym: "F9"
-    F10:
+    "F10":
         outline: "action"
         keysym: "F10"
-    F11:
+    "F11":
         outline: "action"
         keysym: "F11"
-    F12:
+    "F12":
         outline: "action"
         keysym: "F12"
-    Esc:
+    "Esc":
         outline: "action"
         keysym: "Escape"
-    Tab:
+    "Esc-small":
+        outline: "term-key"
+        keysym: "Escape"
+        label: "Esc"
+    "Tab":
         outline: "action"
         keysym: "Tab"
-    Tab-small:
-        outline: "small-row"
+    "Tab-small":
+        outline: "term-key"
         keysym: "Tab"
         label: "Tab"
-    Del:
+    "Del":
         outline: "action"
         keysym: "Delete"
-    Insert:
+    "Insert":
         outline: "action"
         keysym: "Insert"
-    Menu:
+    "Menu":
         outline: "action"
         keysym: "Menu"
-    Pause:
+    "Pause":
         outline: "action"
         keysym: "Pause"
-    Break:
+    "Break":
         outline: "action"
         keysym: "Break"
-    Home:
+    "Ins-small":
+        outline: "small-row"
+        keysym: "Insert"
+        label: "Ins"
+    "Home":
         outline: "small-row"
         keysym: "Home"
-    End:
+    "End":
         outline: "small-row"
         keysym: "End"
-    PageUp:
+    "PageUp":
         outline: "small-row"
         keysym: "Page_Up"
-        label: "Page ↑"
-    PageDown:
+        label: "Pg↑"
+    "PageDown":
         outline: "small-row"
         keysym: "Page_Down"
-        label: "Page ↓"
-    "↑":
-        outline: "small-row"
-        keysym: "Up"
-    "↓":
-        outline: "small-row"
-        keysym: "Down"
+        label: "Pg↓"
     "←":
-        outline: "small-row"
+        outline: "term-narrow"
         keysym: "Left"
-    "→":
-        outline: "small-row"
-        keysym: "Right"
-    Up:
-        label: "↑"
+    "Left":
+        outline: "action"
+        keysym: "Left"
+        label: "←"
+    "↑":
+        outline: "term-narrow"
+        keysym: "Up"
+    "Up":
         outline: "action"
         keysym: "Up"
-    Left:
-        label: "←"
-        outline: "action"
-        keysym: "Left"
-    Down:
-        label: "↓"
+        label: "↑"
+    "↓":
+        outline: "term-narrow"
+        keysym: "Down"
+    "Down":
         outline: "action"
         keysym: "Down"
-    Right:
-        label: "→"
+        label: "↓"
+    "→":
+        outline: "term-narrow"
+        keysym: "Right"
+    "Right":
         outline: "action"
         keysym: "Right"
-    Ctrl:
+        label: "→"
+    "Ctrl":
+        outline: "term-key"
         modifier: "Control"
-        outline: "small-row"
         label: "Ctrl"
-    Alt:
+    "Alt":
+        outline: "term-key"
         modifier: "Alt"
-        outline: "small-row"
         label: "Alt"
-    Shift:
-        modifier: "Shift"
+    "Shift":
         outline: "small-row"
+        modifier: "Shift"
         label: "Shift"
-    --thin:
+    "--thin":
         outline: "halfwidth"
         text: "-"
-    /-thin:
+    "/-thin":
         outline: "halfwidth"
         text: "/"
     "|-thin":
         outline: "halfwidth"
         text: "|"
-    .-thin:
+    ".-thin":
         outline: "halfwidth"
         text: "."
-    "\\":
-        outline: "halfwidth"
-    _:
-        outline: "halfwidth"
+    "|-small":
+        outline: "term-narrow"
+        text: "|"
+    "~-small":
+        outline: "term-narrow"
+        text: "~"
+    "/-small":
+        outline: "term-narrow"
+        text: "/"
+    show_actions:
+        action:
+            set_view: "actions"
+        outline: "small-row"
+        label: ">_"
+    show_letters_actions:
+        action:
+            set_view: "base"
+        outline: "action"
+        label: "ABC"

@@ -215,10 +215,15 @@ fn load_layout_data(source: DataSource, number_row: bool)
 /// Where omamobile-shell keeps the keyboards it links into the owner's folder
 const SHELL_KEYBOARDS: &str = "/usr/share/omamobile/squeekboard/keyboards";
 
-/// The shell's own file for the English keyboard (or a link to it): ours, built
+/// The shell's own file for an English keyboard (or a link to it): ours, built
 /// in, is the newer one. A file the owner wrote stays the first choice.
 fn is_the_shells_english(file: &std::path::Path) -> bool {
-    file.canonicalize().map(|f| ["us.yaml", "us_wide.yaml"].iter().any(|n| f == std::path::Path::new(SHELL_KEYBOARDS).join(n))).unwrap_or(false)
+    file.canonicalize().map(|f| is_replaced(&f)).unwrap_or(false)
+}
+
+fn is_replaced(file: &std::path::Path) -> bool {
+    let name = match file.strip_prefix(SHELL_KEYBOARDS) { Ok(n) => n, Err(_) => return false };
+    ["", "url", "email", "terminal"].iter().any(|d| ["us.yaml", "us_wide.yaml"].iter().any(|n| name == std::path::Path::new(d).join(n)))
 }
 
 fn load_layout_data_with_fallback(
@@ -332,6 +337,14 @@ mod tests {
     }
 
     /// If layout contains a "+", it should reach for what's in front of it too.
+    #[test]
+    fn the_shells_english_is_passed_over() {
+        let shell = |n: &str| std::path::Path::new(SHELL_KEYBOARDS).join(n);
+        for n in ["us.yaml", "us_wide.yaml", "url/us.yaml", "email/us_wide.yaml", "terminal/us.yaml", "terminal/us_wide.yaml"] { assert!(is_replaced(&shell(n)), "{}", n); }
+        for n in ["de.yaml", "terminal/de.yaml", "number/us.yaml", "pin/us.yaml", "us+dvorak.yaml"] { assert!(!is_replaced(&shell(n)), "{}", n); }
+        assert!(!is_replaced(std::path::Path::new("/home/me/.local/share/squeekboard/keyboards/url/us.yaml")), "the owner's own file");
+    }
+
     #[test]
     fn test_preferences_order_base() {
         let sources = iter_layout_sources("nb+aliens", ArrangementKind::Base, ContentPurpose::Normal, None, None);

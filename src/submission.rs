@@ -385,6 +385,8 @@ pub struct Submission {
     /// The comma key is down: a tap, or a hold that opens the menu
     pub comma: Option<crate::comma_menu::HeldComma>,
     comma_presses: u32,
+    /// The next press is of a key that opens the menu when it is held
+    pub menu_key: bool,
     /// A letter held long enough: what it can become
     choices: Option<Choices>,
     /// The text copied last
@@ -990,6 +992,7 @@ impl Submission {
             held_letter: None,
             comma: None,
             comma_presses: 0,
+            menu_key: false,
             choices: None,
             clip: Default::default(),
             swaps_letter: false,
@@ -1772,6 +1775,7 @@ impl Submission {
         time: Timestamp,
     ) {
         crate::comma_menu::hide();
+        let menu = std::mem::take(&mut self.menu_key);
         // its turn was before this key
         // another key while the signs of the full stop are open: the one under the finger
         if self.choices.as_ref().map(|c| c.letter == ".").unwrap_or(false) {
@@ -1779,7 +1783,7 @@ impl Submission {
         }
         self.type_comma(time);
         if let SubmitData::Text(t) = &data {
-            let waits = match t.as_bytes() { b"," => !self.is_secret_field(), b"." => self.holds_symbols(), _ => false };
+            let waits = match t.as_bytes() { b"." => self.holds_symbols(), t => (menu || t == b",") && !self.is_secret_field() };
             if waits && self.modifiers_active.is_empty() {
                 self.comma_presses = self.comma_presses.wrapping_add(1);
                 self.comma = Some(crate::comma_menu::HeldComma { key: key_id, text: (*t).clone(), keycodes: keycodes.clone(), field: self.field(), press: self.comma_presses, watched: false, held: false });
