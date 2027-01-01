@@ -218,6 +218,8 @@ pub struct Tracker {
     /// `word` starts with a capital that we did not make
     own_capital: bool,
     at_start_was: Option<bool>,
+    /// The Enter key was pressed and no word since has had its turn
+    entered: bool,
     /// The word we put in with a space of our own after it (a tap on the
     /// strip), while that space is still the last thing in the text. The
     /// owner's own Space is then swallowed, a stop takes our space's place.
@@ -535,6 +537,17 @@ impl Tracker {
         // (GTK3's text view reports only the current line, hence caps_after too)
         if !self.caps_first || !self.caps_after || next.chars().count() != 1 { return None; }
         let run = self.run.as_deref()?;
+        // After Enter the new line shows in the report. What we typed on it
+        // is the run, not the word, which may still hold the word before Enter.
+        if self.entered {
+            let line = before.and_then(|b| b.rsplit_once('\n')).map(|(_, line)| line);
+            if let Some(line) = line {
+                let n = run.chars().count();
+                if n == 0 || n > LATE_CAPITAL_MAX || !run.starts_with(line) || !run.chars().next().map(char::is_lowercase).unwrap_or(false) { return None; }
+                let up: String = run.chars().next().unwrap().to_uppercase().chain(run.chars().skip(1)).collect();
+                return Some(Edit { delete_bytes: run.len() as u32, insert: format!("{}{}", up, next), deleted: run.to_string() });
+            }
+        }
         let word = self.word.clone();
         let n = word.chars().count();
         if n == 0 || n > LATE_CAPITAL_MAX || self.token != word || !run.ends_with(word.as_str()) { return None; }
@@ -857,7 +870,9 @@ impl Tracker {
             if text == " " { self.token.clear(); }
         }
         if edit.is_none() { edit = cap; }
+        if edit.is_some() || text.chars().any(char::is_whitespace) { self.entered = false; }
         if let (None, Some(l)) = (&edit, late) {
+            self.entered = false;
             // the word in front of the cursor now reads as the edit leaves it
             self.word = l.insert.clone();
             self.token = l.insert.clone();
@@ -870,6 +885,7 @@ impl Tracker {
     /// Backspace. Right after a correction it reverts it (and the engine
     /// learns the original); otherwise None and the key goes out as usual.
     pub fn on_erase(&mut self, engine: &mut Engine) -> Option<Edit> {
+        self.entered = false;
         self.retyped = true;
         self.space_ms = None;
         self.last_word = None;
@@ -932,6 +948,24 @@ impl Tracker {
         self.token.pop();
         self.sent.erase();
         self.resync();
+    }
+
+    /// The Enter key. It goes out as a key, not as text, and nothing says
+    /// whether the box keeps a new line (Chromium does not call its text
+    /// areas multiline). So the word ends here, and if the app's next report
+    /// shows the new line, the word begun on it gets its capital then
+    /// (late_capital). A box of one line never shows one.
+    pub fn entered(&mut self) {
+        self.entered = true;
+        self.space_ms = None;
+        self.last = None;
+        self.last_word = None;
+        self.auto_space = None;
+        self.swiped = None;
+        self.word.clear();
+        self.token.clear();
+        self.taps.clear();
+        self.run = Some(String::new());
     }
 
     /// The letter just typed was held: `symbol` goes in its place
@@ -1874,8 +1908,8 @@ mod tests {
         t.set_caps(true, true);
         t.adopt("");
         assert_eq!(t.on_text("s", &e, true, Some("")).unwrap().insert, "S");
-        let mut e2 = engine();
-        t.on_erase(&mut e2);
+        let mut other = engine();
+        t.on_erase(&mut other);
         let mut text = String::new();
         typed_fresh(&mut t, &e, &mut text, "so it");
         assert_eq!(text, "so it");
@@ -1950,6 +1984,30 @@ mod tests {
         t.adopt("one.");
         assert_eq!(shown(&mut t, &e, "5"), "5");
         assert_eq!(shown(&mut t, &e, " and"), " and");
+    }
+
+    #[test]
+    fn a_word_begun_after_enter_gets_its_capital_when_the_line_shows() {
+        let e = engine();
+        let mut other = engine();
+        let mut t = Tracker::new();
+        t.set_caps(true, true);
+        t.adopt("so we");
+        let key = |t: &mut Tracker, c: &str, before: &str| t.on_text(c, &e, false, Some(before));
+        t.entered();
+        assert!(key(&mut t, "a", "so we").is_none(), "nothing shows the new line yet");
+        let edit = key(&mut t, "n", "so we\n").expect("the report has the line");
+        assert_eq!((edit.deleted.as_str(), edit.insert.as_str()), ("a", "An"));
+        // a box of one line shows none
+        t.adopt("so we");
+        t.entered();
+        assert!(key(&mut t, "a", "so we").is_none() && key(&mut t, "n", "so wea").is_none());
+        // BackSpace: the owner is changing it
+        t.entered();
+        key(&mut t, "a", "so we\n");
+        t.on_erase(&mut other);
+        key(&mut t, "a", "so we\n");
+        assert!(key(&mut t, "n", "so we\na").is_none());
     }
 
     #[test]
