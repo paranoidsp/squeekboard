@@ -78,6 +78,8 @@ pub enum Event {
     LayoutChoice(LayoutChoice),
     OverlayChanged(popover::LayoutId),
     Debug(debug::Event),
+    /// The owner changed the size of the keyboard or its rows
+    SettingsChanged,
     /// Event triggered because a moment in time passed.
     /// Use to animate state transitions.
     /// The value is the ideal arrival time.
@@ -257,7 +259,8 @@ impl Application {
                 ..self
             },
 
-            Event::TimeoutReached(_) => self,
+            // (they are read when the outcome is made)
+            Event::TimeoutReached(_) | Event::SettingsChanged => self,
 
             Event::Visibility(visibility) => Self {
                 visibility_override: match visibility {
@@ -496,7 +499,7 @@ pub fn choice(key: &str) -> String {
 
 /// What the owner makes of the keyboard's height
 fn height_factor(choice: &str) -> f64 {
-    match choice { "short" => 0.87, "tall" => 1.13, _ => 1.0 }
+    match choice { "short" => 0.87, "tall" => 1.13, "extra-tall" => 1.26, _ => 1.0 }
 }
 
 /// The keys stay as tall as they were: the row comes on top. At most two

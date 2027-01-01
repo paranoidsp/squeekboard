@@ -26,6 +26,7 @@ mod action;
 pub mod actors;
 mod animation;
 pub mod autocorrect;
+mod comma_menu;
 pub mod data;
 mod drawing;
 mod event_loop;

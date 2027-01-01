@@ -100,7 +100,7 @@
       </description>
     </key>
     <key name='key-height' type='s'>
-      <choices><choice value='short'/><choice value='normal'/><choice value='tall'/></choices>
+      <choices><choice value='short'/><choice value='normal'/><choice value='tall'/><choice value='extra-tall'/></choices>
       <default>'normal'</default>
       <summary>Height of the keys</summary>
       <description>squeekboard-omamobile: on an upright phone.</description>
