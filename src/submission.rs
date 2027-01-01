@@ -1007,6 +1007,9 @@ fn watch_letter(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     });
 }
 
+/// KEY_ENTER as xkb counts it
+const ENTER: u32 = 28 + 8;
+
 /// Starts watch_held() when dropped, i.e. after the RefMut declared after it
 pub struct WatchHeldOnDrop(pub std::rc::Rc<std::cell::RefCell<Submission>>);
 
@@ -1276,6 +1279,29 @@ impl Submission {
                 false
             },
         }
+    }
+
+    /// Enter (or, with `stop`, a full stop) after an "i" that is the app's
+    /// text already. Only where the app deletes from the text it has, and has
+    /// told us of the "i". True if it is mended, and the stop typed.
+    fn mend_i(&mut self, stop: bool) -> bool {
+        let (ac, im) = match (&mut self.autocorrect, &mut self.imservice) { (Some(ac), Some(im)) if im.is_active() => (ac, im), _ => return false };
+        if !im.answers_at_once() || im.has_selection() || !ac.i_wanted(im) { return false; }
+        let text = match im.text_before_cursor() { Some(t) => t, None => return false };
+        let new = if stop {
+            // (the tracker has the stop already, the app has not)
+            if !crate::autocorrect::contractions::ends_with_i(&text) { return false; }
+            ac.tracker.lone_i_with_stop(&ac.engine, &format!("{}.", text))
+        } else if ac.tracker.agrees_with(&text) { ac.tracker.lone_i(&ac.engine, &text) } else { None };
+        let new = match new { Some(n) => n, None => return false };
+        let old = new.to_lowercase();
+        let old = if stop { old.trim_end_matches('.') } else { &old };
+        if !text.ends_with(old) { return false; }
+        if let Ok(t) = CString::new(new.as_str()) {
+            let _ = im.delete_surrounding_text(old.len() as u32, 0).and_then(|()| im.commit_string(&t)).and_then(|()| im.commit());
+            ac.note_text(im.serial(), Some(&new));
+        }
+        true
     }
 
     /// Replaces the text before the cursor. delete_surrounding_text is
@@ -1975,7 +2001,9 @@ impl Submission {
         self.flush_pending();
         self.deliver_parked();
 
-        if !mods_are_on && self.autocorrect_press(&data, time) {
+        if !mods_are_on && matches!(&data, SubmitData::Keycodes) && keycodes.first().map(|k| k.code) == Some(ENTER) { self.mend_i(false); }
+        let stop = matches!(&data, SubmitData::Text(t) if t.as_bytes() == b".");
+        if !mods_are_on && (self.autocorrect_press(&data, time) || (stop && self.mend_i(true))) {
             self.pressed.push((key_id, SubmittedAction::IMService));
             self.autocorrect_update_strip();
             return;

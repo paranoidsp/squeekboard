@@ -162,6 +162,14 @@ pub fn other_form(word: &str) -> Option<String> {
     })
 }
 
+/// Words an "I" can end a sentence after ("so do I."), and never an "i.e."
+const BEFORE_LAST_I: &[&str] = &["do", "did", "am", "was", "will", "would", "can", "could", "should", "shall", "may", "might", "must", "have", "had", "than", "as"];
+
+/// Does `text` end with such a word and an "i"?
+pub fn ends_with_i(text: &str) -> bool {
+    text.strip_suffix(" i").map(|t| BEFORE_LAST_I.contains(&last_word(t).to_lowercase().as_str())).unwrap_or(false)
+}
+
 /// Space after the word that follows an ambiguous one. `text` is the text
 /// before the cursor (without the Space). Returns (what to replace at its
 /// end, the replacement): ("its a", "it's a").
@@ -213,6 +221,12 @@ mod tests {
         assert_eq!(next("ok ill call").as_deref(), Some("I'll call"));
         assert_eq!(next("but id like").as_deref(), Some("I'd like"));
         assert_eq!(next("i think shell be").as_deref(), Some("she'll be"));
+    }
+
+    #[test]
+    fn an_i_that_ends_a_sentence() {
+        for t in ["so do i", "Taller than i", "ok\nSo am i"] { assert!(ends_with_i(t), "{}", t); }
+        for t in ["some tools i", "tools, i", "i", "do hi", "undo i"] { assert!(!ends_with_i(t), "{}", t); }
     }
 
     #[test]
