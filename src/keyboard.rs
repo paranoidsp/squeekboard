@@ -265,8 +265,15 @@ pub fn generate_keycodes<'a, C: IntoIterator<Item=String>>(
                         KeyCode { code: KEY_UNKNOWN + keycode_offset, keymap_idx: 0 }
         );
     }
+    // The space bar moves the cursor with these, in every layout
+    for (name, code) in [("Left", KEY_LEFT), ("Right", KEY_RIGHT)] {
+        keycode_map.entry(name.to_string()).or_insert(KeyCode { code: code + keycode_offset, keymap_idx: 0 });
+    }
     keycode_map
 }
+
+/// The arrow keys, as every layout's first keymap has them
+pub fn arrow(right: bool) -> KeyCode { KeyCode { code: if right { KEY_RIGHT } else { KEY_LEFT } + 8, keymap_idx: 0 } }
 
 #[derive(Debug)]
 pub enum FormattingError {

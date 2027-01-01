@@ -65,6 +65,57 @@
         terminal fields.
       </description>
     </key>
+    <key name='learn-words' type='b'>
+      <default>true</default>
+      <summary>Learn from what is typed</summary>
+      <description>
+        squeekboard-omamobile: counts which words follow which, and remembers
+        a word no list knows once it was typed three times. Kept on the phone
+        only (~/.local/share/squeekboard). Never from password, private, URL,
+        email, name, number or terminal fields.
+      </description>
+    </key>
+    <key name='forget-learned' type='b'>
+      <default>false</default>
+      <summary>Forget the learned words</summary>
+      <description>
+        squeekboard-omamobile: set to true to delete all learned words; the
+        keyboard does it when the next text field is opened, and sets it back.
+      </description>
+    </key>
+    <key name='backspace-words' type='b'>
+      <default>true</default>
+      <summary>Hold Backspace to delete words</summary>
+      <description>
+        squeekboard-omamobile: held for a second and a half, Backspace goes
+        on word by word. Letters only in terminals and password fields.
+      </description>
+    </key>
+    <key name='next-word' type='b'>
+      <default>true</default>
+      <summary>Suggest the next word</summary>
+      <description>
+        squeekboard-omamobile: before a word is begun, the strip offers what
+        often comes next. Needs suggestions.
+      </description>
+    </key>
+    <key name='double-space-stop' type='b'>
+      <default>true</default>
+      <summary>Two spaces make a full stop</summary>
+      <description>
+        squeekboard-omamobile: two quick spaces after a word become a full
+        stop and a space. Backspace right after gives the two spaces back.
+        Never in password, URL, email, name, number or terminal fields.
+      </description>
+    </key>
+    <key name='space-moves-cursor' type='b'>
+      <default>true</default>
+      <summary>Slide on the space bar to move the cursor</summary>
+      <description>
+        squeekboard-omamobile: sliding left or right on the space bar moves
+        the cursor. While this is on, the space is typed when the finger lifts.
+      </description>
+    </key>
     <key name='suggestions' type='b'>
       <default>true</default>
       <summary>Show the word suggestion strip above the keys</summary>

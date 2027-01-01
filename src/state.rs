@@ -116,6 +116,8 @@ pub mod visibility {
         ForceVisible,
         /// The user requested the panel to go down
         ForceHidden,
+        /// The app told of a tap in the text field that has the focus
+        FieldTapped,
     }
 
     #[derive(Clone, PartialEq, Debug, Copy)]
@@ -261,6 +263,11 @@ impl Application {
                 visibility_override: match visibility {
                     visibility::Event::ForceHidden => visibility::State::ForcedHidden,
                     visibility::Event::ForceVisible => visibility::State::ForcedVisible,
+                    // hidden by hand until the owner wants to type again
+                    visibility::Event::FieldTapped => match self.visibility_override {
+                        visibility::State::ForcedHidden => visibility::State::NotForced,
+                        other => other,
+                    },
                 },
                 ..self
             },
@@ -608,6 +615,21 @@ pub mod test {
             state.get_outcome(now).panel,
             animation::Outcome::Visible{..}
         );
+    }
+
+    /// Hidden by hand, a tap on the same field brings the panel back; only that
+    #[test]
+    fn a_tap_after_hiding_by_hand() {
+        let now = Instant::now();
+        let state = Application { im: InputMethod::Active(imdetails_new()), ..Application::new(now) };
+        let hidden = state.apply_event(Event::Visibility(visibility::Event::ForceHidden), now);
+        let hidden = hidden.apply_event(Event::InputMethod(InputMethod::Active(imdetails_new())), now);
+        assert_eq!(hidden.visibility_override, visibility::State::ForcedHidden, "the app's other news change nothing");
+        let back = hidden.apply_event(Event::Visibility(visibility::Event::FieldTapped), now);
+        assert_eq!(back.visibility_override, visibility::State::NotForced);
+        let forced = back.apply_event(Event::Visibility(visibility::Event::ForceVisible), now)
+            .apply_event(Event::Visibility(visibility::Event::FieldTapped), now);
+        assert_eq!(forced.visibility_override, visibility::State::ForcedVisible);
     }
 
     /// Make sure that hiding works when input method goes away

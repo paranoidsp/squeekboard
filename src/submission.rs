@@ -105,8 +105,13 @@ struct AutoCorrect {
     /// imservice serial when we last committed; surrounding text from the
     /// same serial does not include our commit yet
     our_serial: Option<u32>,
-    /// When the first text went out that the app has not reported
+    /// How many texts of ours went out since the app's last report
+    unreported: u32,
+    /// Since when: the first of them
     unreported_since: std::time::Instant,
+    /// The last one took a word's place, or was picked: Qt 6 does not report
+    /// that, as its cursor is back where it was
+    replaced: bool,
     /// The text of our last commit, to recognise the app's report of it
     last_commit: Option<String>,
     /// This field answers a commit with the text from before it (Chromium 159)
@@ -131,7 +136,9 @@ impl AutoCorrect {
             tracker: Tracker::new(),
             activations: 0,
             our_serial: None,
+            unreported: 0,
             unreported_since: std::time::Instant::now(),
+            replaced: false,
             last_commit: None,
             late_reports: false,
             strip: [None, None, None],
@@ -180,26 +187,42 @@ impl AutoCorrect {
 
     /// Capitalise a standalone "i" in this text field (its own switch, like
     /// the other capitals: works with autocorrect off)
-    fn i_wanted(&self, imservice: &IMService) -> bool {
+    fn i_wanted(&self, imservice: &IMService) -> bool { self.prose_field(imservice) && self.setting("capitalize-i") }
+
+    /// A field for sentences
+    fn prose_field(&self, imservice: &IMService) -> bool {
         use imservice::{ContentHint, ContentPurpose};
         imservice.is_active()
             && !imservice.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
             && matches!(imservice.purpose(), ContentPurpose::Normal | ContentPurpose::Alpha)
-            && self.setting("capitalize-i")
     }
 
     /// A text of ours went out
-    fn note_serial(&mut self, serial: u32) {
-        if self.our_serial != Some(serial) { self.unreported_since = std::time::Instant::now(); }
+    fn note_text(&mut self, serial: u32, text: Option<&str>) {
+        if self.our_serial == Some(serial) { self.unreported += 1; } else { self.unreported = 1; self.unreported_since = std::time::Instant::now(); }
+        self.replaced = false;
         self.our_serial = Some(serial);
+        self.last_commit = text.map(String::from);
     }
+
+    /// The app has stopped reporting: Qt 6.12 does in a single-line box that
+    /// is full, because its cursor stays in place there (wire log,
+    /// 2026-12-23). What we sent is then all there is to know.
+    fn app_is_silent(&self, serial: u32) -> bool { silent(self.our_serial, serial, self.unreported, self.unreported_since.elapsed()) }
 
     /// Follows focus changes and cursor moves the app reports
     fn sync(&mut self, imservice: &IMService, now: Option<Timestamp>) {
         if imservice.activations() != self.activations {
             self.activations = imservice.activations();
+            self.engine.habits.save();
+            // a switch in Settings that acts as a button
+            if let Some(s) = self.settings.as_ref().filter(|s| gio::prelude::SettingsExt::boolean(*s, "forget-learned")) {
+                self.engine.forget();
+                let _ = gio::prelude::SettingsExt::set_boolean(s, "forget-learned", false);
+            }
             self.tracker.new_field();
             self.our_serial = None;
+            self.unreported = 0;
             self.last_commit = None;
             self.late_reports = false;
             // a newly focused field: where its text leaves the cursor
@@ -225,10 +248,11 @@ impl AutoCorrect {
             Some(im) => {
                 let (ac, sugg) = self.wanted(im);
                 if sugg {
+                    self.tracker.next_words = self.prose_field(im) && self.setting("next-word");
                     let before = im.text_before_cursor();
                     let strip = self.tracker.strip(&self.engine, ac, before.as_deref());
                     match parked {
-                        Some(p) if strip == [None, None, None] =>
+                        Some(p) if strip.iter().flatten().all(|p| matches!(p, Pick::Next(_))) =>
                             [p.commit.to_str().ok().map(|t| Pick::Rescue(t.to_string())), None, None],
                         _ => strip,
                     }
@@ -269,6 +293,8 @@ pub struct Submission {
     imservice: Option<Box<IMService>>,
     virtual_keyboard: VirtualKeyboard,
     modifiers_active: Vec<(KeyStateId, Modifier)>,
+    /// A BackSpace that is held down
+    erasing: Option<Erasing>,
     pressed: Vec<(KeyStateId, SubmittedAction)>,
     keymap_fds: Vec<vkeyboard::c::KeyMap>,
     keymap_idx: Option<usize>,
@@ -308,6 +334,12 @@ pub struct PendingCommit(Option<CString>);
 /// them (qt6-autocorrect-strays, 2026-12-22), so the cap is generous; the
 /// next key press still sends it at once.
 const HELD_PICK_TICK_MS: u64 = 10;
+/// The timer itself. An edit whose key went out ahead of it is looked at each
+/// time: until it follows, the owner's or the page's own move to another box
+/// puts it in that box. With a look every 10 ms and a question every 20, most
+/// of that gap was ours (wire log, 2026-12-23: shown, 10 ms, sent, 6 ms, applied).
+const FINE_TICK_MS: u64 = 2;
+const FINE_PER_TICK: u32 = (HELD_PICK_TICK_MS / FINE_TICK_MS) as u32;
 const HELD_PICK_TICKS: u32 = 25;
 
 /// How many looks an edit waits for a report that shows the word it replaces
@@ -338,11 +370,51 @@ struct Waiting {
     /// The first text the app has not reported, or when we asked
     since: std::time::Instant,
     expected: Option<Expected>,
+    first: First,
 }
 
 impl Waiting {
-    /// Does the report show the word where the edit was made for it?
-    fn shown_in(&self, report: &str) -> bool { in_place(report, &self.edit.deleted, self.expected.as_ref()) }
+    /// Does the report show the word where the edit was made for it, and what
+    /// went out ahead of the edit?
+    fn shown_in(&self, report: &str) -> bool { self.first.shown_in(report, &self.edit.deleted, self.expected.as_ref()) }
+}
+
+/// What goes out ahead of an edit: the key as it is. A report that shows it
+/// proves that the app has applied it, in this field. Chromium answers us even
+/// while its page hangs, with a tap on another text box waiting in it; the
+/// edit would land in that box (wire log, 2026-12-23). When the proof does not
+/// come, the edit is dropped and the text stays as typed.
+#[derive(Debug, Clone, PartialEq)]
+enum First {
+    /// The Space or stop that ended the word, or a tapped word's space
+    Text(String),
+    /// One BackSpace, and the letter it takes
+    Erase(char),
+    /// Nothing: the edit waits for the app to show the word
+    Nothing,
+}
+
+impl First {
+    /// What the edit has to delete once this has been applied
+    fn after(&self, deleted: &str) -> String {
+        match self {
+            First::Text(t) => format!("{}{}", deleted, t),
+            First::Erase(c) => deleted.strip_suffix(*c).unwrap_or(deleted).to_string(),
+            First::Nothing => deleted.to_string(),
+        }
+    }
+
+    /// `deleted`: as `after` gave it. `expected`: the text before this went out
+    fn shown_in(&self, report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
+        match self {
+            First::Text(t) => match (report.strip_suffix(t.as_str()), deleted.strip_suffix(t.as_str())) {
+                (Some(r), Some(d)) => in_place(r, d, expected),
+                _ => false,
+            },
+            First::Erase(c) => in_place(&format!("{}{}", report, c), &format!("{}{}", deleted, c), expected),
+            First::Nothing => in_place(report, deleted, expected),
+        }
+    }
 }
 
 fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
@@ -350,13 +422,24 @@ fn in_place(report: &str, deleted: &str, expected: Option<&Expected>) -> bool {
     deleted.is_empty() || (whole_word_before(report, deleted) && expected.map(|e| e.shown_in(report)).unwrap_or(true))
 }
 
-/// A report that comes later than this says that the app hung. Whatever the
-/// owner tapped meanwhile is still waiting in it, and moves the cursor right
-/// after the report: the correction would take another word's place ("hello"
-/// became "weird" in GTK3, 2026-12-23). The word stays as typed.
-const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long after the key its correction may still go out. The app has seen
+/// the word by then, but not what the owner tapped since: a tap on another
+/// text box or another chat may wait in it, and the correction, sent on the
+/// app's report, would land there. The protocol cannot tie a correction to a
+/// field, so it is dropped once a thumb could have got that far. The word
+/// stays as typed. (It also was the cause of a word that took another's
+/// place in GTK3, 2026-12-23.)
+///
+/// 200 ms after the key goes down no thumb has lifted, reached another box and
+/// lifted again, which is when a tap counts. What goes out before that stands
+/// ahead of the tap in the app's queue, even if the app hangs next.
+const TOO_LATE: std::time::Duration = std::time::Duration::from_millis(200);
+/// The same for a suggestion that was tapped: that one was asked for
+const PICK_TOO_LATE: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn too_late(waited: std::time::Duration, new_report: bool) -> bool { new_report && waited > TOO_LATE }
+fn too_late(waited: std::time::Duration, new_report: bool, pick: bool) -> bool {
+    new_report && waited > if pick { PICK_TOO_LATE } else { TOO_LATE }
+}
 
 /// What a held edit still has to do, looked at every HELD_PICK_TICK_MS
 #[derive(Debug, PartialEq)]
@@ -367,6 +450,9 @@ enum Wait { Keep, Send, BackSpaces }
 const SILENT_TICKS: u32 = 4;
 /// The same after we asked because the cursor may have moved: a busy app gets longer
 const ASKED_TICKS: u32 = 12;
+/// How often to ask an app that does not report by itself, in fine ticks. The
+/// question costs one message each way, and no edit waits longer than TOO_LATE.
+const ASK_EVERY_FINE: u32 = 2;
 
 /// Is `now` the text `was` with one piece cut out?
 fn cut_out(was: &str, now: &str) -> bool {
@@ -374,6 +460,19 @@ fn cut_out(was: &str, now: &str) -> bool {
     let tail = was.chars().rev().zip(now.chars().rev()).take_while(|(a, b)| a == b).count();
     let n = now.chars().count();
     n < was.chars().count() && head + tail >= n
+}
+
+/// Texts of ours without a report after which an app counts as silent. The
+/// slowest that do report (Chromium at 10 keys a second) were two behind.
+const SILENT_TEXTS: u32 = 4;
+
+/// ... and for how long. An app that hangs for a moment is silent as well, and
+/// the owner may have tapped elsewhere in the text meanwhile: a deletion would
+/// then take other letters (galadriel, 2026-12-23).
+const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn silent(our_serial: Option<u32>, serial: u32, unreported: u32, since: std::time::Duration) -> bool {
+    our_serial == Some(serial) && unreported >= SILENT_TEXTS && since >= SILENT_FOR
 }
 
 /// `ours`: `deleted` is what we last put in, and the app has not reported
@@ -490,15 +589,76 @@ pub fn watch_held(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
         s.watching = true;
     }
     let submission = submission.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(HELD_PICK_TICK_MS), move || {
+    let mut fine: u32 = 0;
+    glib::timeout_add_local(std::time::Duration::from_millis(FINE_TICK_MS), move || {
+        fine = fine.wrapping_add(1);
         let keep = match submission.try_borrow_mut() {
             Ok(mut s) => {
-                let keep = s.poll_held_pick();
+                let whole = fine % FINE_PER_TICK == 0;
+                if !whole && !s.follows_a_key() { return glib::ControlFlow::Continue; }
+                let keep = s.poll_held_pick(whole, fine % ASK_EVERY_FINE == 0);
                 if !keep { s.watching = false; }
                 keep
             },
             Err(_) => true, // busy with a key: look at the next tick
         };
+        if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
+}
+
+/// A held BackSpace takes letters first (the app repeats the key), then words
+struct Erasing {
+    key: KeyStateId,
+    since: std::time::Instant,
+    /// The text field it was pressed in
+    field: u32,
+    words: u32,
+    /// When the last word went, once words go, and the app's last report then
+    word: Option<(std::time::Instant, u32)>,
+    watched: bool,
+}
+
+const ERASE_WORDS_AFTER_MS: u128 = 1600;
+const ERASE_WORD_EVERY_MS: u128 = 220;
+/// An app that does not answer gets the next word only after this
+const ERASE_SILENT_MS: u128 = 1000;
+/// For one press; more is a finger that was never seen lifting
+const ERASE_MOST_WORDS: u32 = 30;
+
+#[derive(Debug, PartialEq)]
+enum EraseStep { Wait, Word, Stop }
+
+/// `since_word`: how long ago the last word went, and whether the app has
+/// reported since. `before`: its text before the cursor. Words go only while
+/// it tells, and only as fast as it follows: what a hanging app has not done
+/// yet it would still do after the finger is up.
+fn erase_step(held_ms: u128, since_word: Option<(u128, bool)>, words: u32, before: Option<&str>) -> EraseStep {
+    if words >= ERASE_MOST_WORDS { return EraseStep::Stop; }
+    match (since_word, before) {
+        (None, _) if held_ms < ERASE_WORDS_AFTER_MS => EraseStep::Wait,
+        // a terminal or a silent app: it goes on taking letters
+        (None, None) => EraseStep::Stop,
+        (Some((ms, reported)), _) if ms < if reported { ERASE_WORD_EVERY_MS } else { ERASE_SILENT_MS } => EraseStep::Wait,
+        (_, Some(t)) if !t.is_empty() => EraseStep::Word,
+        // nothing before the cursor, or not told yet
+        _ => EraseStep::Wait,
+    }
+}
+
+/// A held key goes on only in the text field it was pressed in
+fn same_field(pressed_in: u32, now: Option<u32>) -> bool { now == Some(pressed_in) }
+
+fn watch_erase(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
+    match submission.try_borrow_mut() {
+        Ok(mut s) => match s.erasing.as_mut() {
+            Some(e) if !e.watched => e.watched = true,
+            _ => return,
+        },
+        Err(_) => return,
+    }
+    let submission = submission.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+        let keep = submission.try_borrow_mut().map(|mut s| s.poll_erase()).unwrap_or(true);
         if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
     });
 }
@@ -509,6 +669,7 @@ pub struct WatchHeldOnDrop(pub std::rc::Rc<std::cell::RefCell<Submission>>);
 impl Drop for WatchHeldOnDrop {
     fn drop(&mut self) {
         watch_held(&self.0);
+        watch_erase(&self.0);
     }
 }
 
@@ -540,6 +701,7 @@ impl Submission {
         Submission {
             imservice,
             modifiers_active: Vec::new(),
+            erasing: None,
             virtual_keyboard: VirtualKeyboard(vk),
             pressed: Vec::new(),
             keymap_fds: Vec::new(),
@@ -571,8 +733,10 @@ impl Submission {
         };
         let (cap_first, cap_after) = ac.caps_wanted(imservice);
         ac.tracker.set_caps(cap_first, cap_after);
+        ac.tracker.two_spaces_stop = ac.prose_field(imservice) && ac.setting("double-space-stop");
         ac.sync(imservice, Some(time));
-        let (want_ac, _) = ac.wanted(imservice);
+        let (want_ac, want_strip) = ac.wanted(imservice);
+        if !want_ac && !want_strip { ac.tracker.private_key(); }      // a private field: every key is meant
         let want_i = ac.i_wanted(imservice);
         ac.engine.fix_i = want_i;
         ac.engine.fix_contractions = ac.setting("contractions");
@@ -592,6 +756,8 @@ impl Submission {
             SubmitData::Keycodes => { ac.tracker.reset(); None },
         };
         for w in ac.tracker.take_learned() { ac.engine.personal.add(&w); }
+        let learn = want_ac && ac.setting("learn-words");
+        for (prev, w) in ac.tracker.take_written() { if learn { ac.engine.learn(prev.as_deref(), &w); } }
         match edit {
             Some(edit) => {
                 let (erase, typed) = match data { SubmitData::Text(t) => (false, t.to_str().unwrap_or("").to_string()), SubmitData::Erase => (true, String::new()), _ => (false, String::new()) };
@@ -600,8 +766,7 @@ impl Submission {
             None => {
                 if let SubmitData::Text(t) = data {
                     // the text goes out as usual; mark it ours for sync()
-                    ac.note_serial(imservice.serial());
-                    ac.last_commit = t.to_str().ok().map(String::from);
+                    ac.note_text(imservice.serial(), t.to_str().ok());
                 }
                 false
             },
@@ -627,6 +792,27 @@ impl Submission {
                 .unwrap_or(false),
             _ => return false,
         };
+        let first = if edit.deleted.is_empty() { First::Nothing }
+            else if erase { edit.deleted.chars().last().filter(|_| self.erase_keycode.is_some()).map(First::Erase).unwrap_or(First::Nothing) }
+            else if !typed.is_empty() { First::Text(typed.clone()) }
+            else if edit.insert.ends_with(' ') && !edit.deleted.ends_with(' ') { First::Text(" ".into()) }
+            else { First::Nothing };
+        let reported = self.imservice.as_ref().and_then(|im| im.text_before_cursor());
+        if let (Some(reported), true) = (reported, first != First::Nothing) {
+            let last = self.autocorrect.as_ref().and_then(|ac| ac.last_commit.as_deref());
+            let before = text_before_word(Some(&reported), last, &edit.deleted).map(|b| b + &first.after(&edit.deleted));
+            match &first {
+                First::Text(t) => if let Ok(t) = CString::new(t.clone()) { self.commit_text(t); },
+                First::Erase(_) => self.press_erase(time),
+                First::Nothing => {},
+            }
+            if let Some(im) = self.imservice.as_mut() {
+                let deleted = first.after(&edit.deleted);
+                let edit = Edit { delete_bytes: deleted.len() as u32, deleted, insert: edit.insert };
+                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: false, around: None, typed: String::new(), before, serial: im.serial(), ticks: 0, field: im.activations(), since: std::time::Instant::now(), expected, first });
+            }
+            return true;
+        }
         // GTK3 does not tell when a tap moves its cursor (seen on the wire,
         // 2026-12-23), so after a pause its last report may be old: a text of
         // no letters makes it report again. No answer: as before.
@@ -643,7 +829,7 @@ impl Submission {
                 let before = text_before_word(im.text_before_cursor().as_deref(), last, &edit.deleted).map(|b| b + &edit.deleted);
                 if ask { let _ = im.commit_string(&CString::default()); }
                 let _ = im.commit();
-                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations(), since, expected });
+                self.waiting = Some(Waiting { edit, erase, pick: !erase && typed.is_empty(), asked: ask, around: im.text_around_cursor(), typed, before, serial: im.serial(), ticks: 0, field: im.activations(), since, expected, first: First::Nothing });
                 return true;
             }
         }
@@ -685,8 +871,8 @@ impl Submission {
             .is_ok();
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.note_serial(serial);
-            ac.last_commit = Some(edit.insert.clone());
+            ac.note_text(serial, Some(&edit.insert));
+            ac.replaced = !edit.deleted.is_empty();
         }
         ok
     }
@@ -700,7 +886,7 @@ impl Submission {
     fn send_waiting(&mut self, whole: bool) {
         let mut w = match self.waiting.take() { Some(w) => w, None => return };
         // the word stays as it was, but the next one must not stick to it
-        if w.pick && w.typed.chars().next().map(char::is_alphanumeric).unwrap_or(false) { w.typed.insert(0, ' '); }
+        if w.pick && w.first == First::Nothing && w.typed.chars().next().map(char::is_alphanumeric).unwrap_or(false) { w.typed.insert(0, ' '); }
         let time = self.last_time;
         let report = match &self.imservice {
             Some(im) if im.is_active() && im.activations() == w.field => im.text_before_cursor(),
@@ -713,7 +899,12 @@ impl Submission {
                 return;
             },
         };
-        let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true));
+        let whole = whole || match (&self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => im.answers_at_once() && im.serial() == w.serial && ac.app_is_silent(w.serial),
+            _ => false,
+        };
+        // (a report since then: only an app without one may be edited unseen)
+        let late = too_late(w.since.elapsed(), self.imservice.as_ref().map(|im| im.serial() != w.serial).unwrap_or(true), w.pick);
         if !late && (whole || report.as_deref().map(|b| w.shown_in(b)).unwrap_or(false)) {
             if let Ok(text) = CString::new(w.edit.insert.clone()) { self.send_edit(w.edit, text, true, time); }
             return;
@@ -735,15 +926,22 @@ impl Submission {
         if w.erase {
             // (nor did the owner turn a correction down)
             if let Some(ac) = &mut self.autocorrect { ac.engine.personal.forget_newest(); }
-            if let Some(kc) = self.erase_keycode.clone().filter(|_| !cut) {
-                self.select_keymap(kc.keymap_idx, time);
-                self.virtual_keyboard.switch(kc.code, PressType::Pressed, time);
-                self.virtual_keyboard.switch(kc.code, PressType::Released, time);
+            if w.first == First::Nothing && !cut && self.erase_keycode.is_some() {
+                self.press_erase(time);
                 now.pop();
             }
         }
         if let (false, Ok(text)) = (typed.is_empty(), CString::new(typed.clone())) { self.commit_text(text); }
         if let Some(ac) = &mut self.autocorrect { ac.tracker.adopt(&(now + &typed)); }
+    }
+
+    fn press_erase(&mut self, time: Timestamp) {
+        if let Some(kc) = self.erase_keycode.clone() {
+            self.note_sent();
+            self.select_keymap(kc.keymap_idx, time);
+            self.virtual_keyboard.switch(kc.code, PressType::Pressed, time);
+            self.virtual_keyboard.switch(kc.code, PressType::Released, time);
+        }
     }
 
     /// A key while an edit is on its way: it joins the edit's text, so that
@@ -840,8 +1038,7 @@ impl Submission {
         let _ = im.commit_string(&text).and_then(|()| im.commit());
         let serial = im.serial();
         if let Some(ac) = &mut self.autocorrect {
-            ac.note_serial(serial);
-            ac.last_commit = text.to_str().ok().map(String::from);
+            ac.note_text(serial, text.to_str().ok());
         }
     }
 
@@ -849,6 +1046,32 @@ impl Submission {
         if let Some(ac) = &mut self.autocorrect {
             ac.update_strip(self.imservice.as_deref(), self.parked.as_ref());
         }
+    }
+
+    /// Does sliding on the space bar move the cursor? In every field: only
+    /// arrow keys go out. Never with a modifier held.
+    pub fn space_slides(&self) -> bool {
+        self.modifiers_active.is_empty() && self.autocorrect.as_ref().map(|ac| ac.setting("space-moves-cursor")).unwrap_or(false)
+    }
+
+    /// `steps` letters to the right, or to the left
+    pub fn move_cursor(&mut self, steps: i32, time: Timestamp) {
+        if steps == 0 { return; }
+        self.last_time = time;
+        self.last_key = std::time::Instant::now();
+        // whatever was still on its way belongs where the cursor was
+        self.flush_waiting();
+        self.flush_pending();
+        self.deliver_parked();
+        self.note_sent();
+        if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+        let key = crate::keyboard::arrow(steps > 0);
+        self.select_keymap(key.keymap_idx, time);
+        for _ in 0..steps.abs() {
+            self.virtual_keyboard.switch(key.code, PressType::Pressed, time);
+            self.virtual_keyboard.switch(key.code, PressType::Released, time);
+        }
+        self.autocorrect_update_strip();
     }
 
     /// A tap on the strip. True if its commit is held behind BackSpace
@@ -883,21 +1106,34 @@ impl Submission {
         self.held_pick.is_some()
     }
 
+    /// Is an edit waiting whose key went out ahead of it?
+    fn follows_a_key(&self) -> bool { self.waiting.as_ref().map(|w| w.first != First::Nothing).unwrap_or(false) }
+
     /// One look at a held strip pick. False when there is nothing left to watch.
-    pub fn poll_held_pick(&mut self) -> bool {
+    /// `tick`: HELD_PICK_TICK_MS went by since the last one that counted.
+    /// `ask`: time to ask an app that does not report by itself.
+    pub fn poll_held_pick(&mut self, tick: bool, ask: bool) -> bool {
         if let Some(w) = &mut self.waiting {
-            w.ticks += 1;
+            if tick { w.ticks += 1; }
             let step = match &self.imservice {
                 Some(im) if im.is_active() && im.activations() == w.field => {
                     // (Qt6 is silent after a deletion with an insertion: the text is what we made it)
-                    let ours = self.autocorrect.as_ref().map(|ac| !ac.late_reports && ac.our_serial == Some(im.serial())
+                    let ours = self.autocorrect.as_ref().map(|ac| ac.replaced && !ac.late_reports && ac.our_serial == Some(im.serial())
                         && ac.last_commit.as_deref().map(|c| whole_word_before(c, &w.edit.deleted)).unwrap_or(false)).unwrap_or(false);
+                    let ours = ours || (w.ticks >= ASKED_TICKS && self.autocorrect.as_ref().map(|ac| ac.app_is_silent(im.serial())).unwrap_or(false));
+                    let ours = ours && im.answers_at_once();      // never blind in Chromium: it would delete nothing, or the wrong text
                     let ours = if w.asked { w.ticks >= ASKED_TICKS && im.serial() == w.serial } else { ours };
                     waiting_step(im.text_before_cursor().filter(|b| w.shown_in(b)).as_deref(), &w.edit.deleted, im.serial() != w.serial, ours, w.ticks)
                 },
                 _ => Wait::BackSpaces,      // flush_waiting drops it
             };
-            if step == Wait::Keep { return true; }
+            if step == Wait::Keep {
+                // Chromium tells its text only when asked
+                if w.first != First::Nothing && ask {
+                    if let Some(im) = self.imservice.as_mut().filter(|im| !im.answers_at_once()) { let _ = im.commit(); }
+                }
+                return true;
+            }
             self.send_waiting(step == Wait::Send);
             self.autocorrect_update_strip();
             return self.held_pick.is_some() || self.parked.is_some();
@@ -956,6 +1192,9 @@ impl Submission {
         time: Timestamp,
     ) {
         let mods_are_on = !self.modifiers_active.is_empty();
+        let erase = matches!(data, SubmitData::Erase);
+        // another key while BackSpace is down ends the erasing
+        self.erasing = None;
         self.last_time = time;
         self.last_key = std::time::Instant::now();
         if !mods_are_on && self.join_key(&data, time) {
@@ -1046,11 +1285,75 @@ impl Submission {
             },
         };
         
+        let letters = matches!(submit_action, SubmittedAction::VirtualKeyboard(_));
+        self.erasing = if erase && letters && !mods_are_on && self.erases_words() {
+            self.imservice.as_ref().map(|im| Erasing {
+                key: key_id.clone(), since: std::time::Instant::now(), field: im.activations(), words: 0, word: None, watched: false,
+            })
+        } else { None };
         self.pressed.push((key_id, submit_action));
         self.autocorrect_update_strip();
     }
-    
+
+    /// The keys that were down are gone with their layout: nobody will tell
+    /// when the finger lifts
+    pub fn forget_held_keys(&mut self) { self.erasing = None; }
+
+    fn erases_words(&self) -> bool {
+        use imservice::{ContentHint, ContentPurpose::{Alpha, Email, Name, Normal, Url}};
+        match (&self.autocorrect, &self.imservice) {
+            (Some(ac), Some(im)) => im.is_active() && ac.setting("backspace-words")
+                && !im.hint().intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
+                && matches!(im.purpose(), Normal | Alpha | Email | Name | Url),
+            _ => false,
+        }
+    }
+
+    /// False once there is nothing more to watch
+    fn poll_erase(&mut self) -> bool {
+        let time = self.now();
+        // (the focus moved: the finger that was down is not meant for this field)
+        let (serial, before) = match (&self.erasing, self.imservice.as_ref().filter(|im| im.is_active())) {
+            (Some(e), Some(im)) if same_field(e.field, Some(im.activations())) => (im.serial(), im.text_before_cursor()),
+            _ => {
+                // let go: the app would go on repeating the key in the other field
+                if let Some(e) = self.erasing.take() { self.handle_release(e.key, time); }
+                return false;
+            },
+        };
+        let (key, field, words, held, since_word) = match &self.erasing {
+            Some(e) => (e.key.clone(), e.field, e.words, e.since.elapsed().as_millis(),
+                e.word.map(|(at, was)| (at.elapsed().as_millis(), was != serial))),
+            None => return false,
+        };
+        match erase_step(held, since_word, words, before.as_deref()) {
+            EraseStep::Wait => true,
+            EraseStep::Stop => { self.erasing = None; false },
+            EraseStep::Word => {
+                // let go of the letter key: the app must not repeat it as well
+                if since_word.is_none() {
+                    self.handle_release(key.clone(), time);
+                    self.pressed.push((key.clone(), SubmittedAction::IMService));
+                }
+                if let Some(kc) = self.erase_keycode.clone() {
+                    self.select_keymap(kc.keymap_idx, time);
+                    self.virtual_keyboard.set_modifiers_state(Modifiers::CONTROL);
+                    self.virtual_keyboard.switch(kc.code, PressType::Pressed, time);
+                    self.virtual_keyboard.switch(kc.code, PressType::Released, time);
+                    self.update_modifiers();
+                }
+                self.note_sent();
+                if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+                let now = std::time::Instant::now();
+                self.erasing = Some(Erasing { key, since: now, field, words: words + 1, word: Some((now, serial)), watched: true });
+                self.autocorrect_update_strip();
+                true
+            },
+        }
+    }
+
     pub fn handle_release(&mut self, key_id: KeyStateId, time: Timestamp) {
+        if self.erasing.as_ref().map(|e| e.key == key_id).unwrap_or(false) { self.erasing = None; }
         // a held commit with a known word waits for watch_held(), which the
         // layout's release entry starts; anything else goes out now
         if self.held_pick.is_none() {
@@ -1177,6 +1480,7 @@ impl Submission {
     }
     
     pub fn use_layout(&mut self, layout: &layout::LayoutData, time: Timestamp) {
+        self.forget_held_keys();
         self.keymap_fds = layout.keymaps.iter()
             .map(|keymap_str| vkeyboard::c::KeyMap::from_cstr(
                 keymap_str.as_c_str()
@@ -1204,6 +1508,33 @@ impl Submission {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+
+    #[test]
+    fn a_held_backspace_takes_words() {
+        assert_eq!(erase_step(1000, None, 0, Some("some text")), EraseStep::Wait);
+        assert_eq!(erase_step(1700, None, 0, Some("some text")), EraseStep::Word);
+        assert_eq!(erase_step(50, Some((50, true)), 1, Some("some ")), EraseStep::Wait);
+        assert_eq!(erase_step(300, Some((300, true)), 1, Some("some ")), EraseStep::Word);
+        assert_eq!(erase_step(300, Some((300, true)), 1, Some("")), EraseStep::Wait);
+        assert_eq!(erase_step(1700, None, 0, None), EraseStep::Stop, "a terminal: letters");
+        assert_eq!(erase_step(300, Some((300, true)), ERASE_MOST_WORDS, Some("some ")), EraseStep::Stop);
+    }
+
+    #[test]
+    fn a_held_key_ends_with_its_field() {
+        assert!(same_field(3, Some(3)));
+        assert!(!same_field(3, Some(4)) && !same_field(3, None));
+    }
+
+    #[test]
+    fn a_hanging_app_is_not_sent_word_after_word() {
+        // 2 s without a report: two words at most, not nine
+        let (mut words, mut last) = (1, 0);
+        for ms in (0..2000u128).step_by(40) {
+            if erase_step(ms - last, Some((ms - last, false)), words, Some("a long text")) == EraseStep::Word { words += 1; last = ms; }
+        }
+        assert_eq!(words, 2);
+    }
 
     /// The BackSpace-fallback commit is held until flushed, once
     #[test]
@@ -1283,12 +1614,38 @@ mod pending_tests {
     }
 
     #[test]
+    fn an_app_that_stopped_reporting() {
+        let short = SILENT_FOR - std::time::Duration::from_millis(1);
+        assert!(silent(Some(7), 7, SILENT_TEXTS, SILENT_FOR));
+        assert!(!silent(Some(7), 7, SILENT_TEXTS - 1, SILENT_FOR), "only late");
+        assert!(!silent(Some(7), 7, 9, short), "perhaps it only hangs");
+        assert!(!silent(Some(7), 8, 9, SILENT_FOR), "it reported since");
+        assert!(!silent(None, 7, 0, SILENT_FOR));
+    }
+
+    #[test]
     fn a_late_report_is_no_reason_to_edit() {
         let ms = std::time::Duration::from_millis;
-        assert!(!too_late(ms(60), true), "Chromium, one or two keys behind");
-        assert!(!too_late(TOO_LATE, true));
-        assert!(too_late(TOO_LATE + ms(1), true), "it hung: a tap may be waiting in it");
-        assert!(!too_late(ms(900), false), "nothing reported: other rules decide");
+        assert!(!too_late(ms(60), true, false), "Chromium, one or two keys behind");
+        assert!(!too_late(TOO_LATE, true, false));
+        assert!(too_late(TOO_LATE + ms(1), true, false), "it hung: a tap may be waiting in it");
+        assert!(!too_late(TOO_LATE + ms(1), true, true), "a tapped suggestion gets longer");
+        assert!(too_late(PICK_TOO_LATE + ms(1), true, true));
+        assert!(!too_late(ms(900), false, false), "nothing reported: other rules decide");
+    }
+
+    #[test]
+    fn the_space_goes_first() {
+        let space = First::Text(" ".into());
+        assert_eq!(space.after("wierd"), "wierd ");
+        assert!(space.shown_in("ok so wierd ", "wierd ", None));
+        assert!(!space.shown_in("ok so wierd", "wierd ", None), "the page has not applied the Space yet");
+        assert!(!space.shown_in(" ", "wierd ", None), "another box got it");
+        assert!(!space.shown_in("", "wierd ", None));
+        let undo = First::Erase(' ');
+        assert_eq!(undo.after("weird "), "weird");
+        assert!(undo.shown_in("ok so weird", "weird", None));
+        assert!(!undo.shown_in("ok so weird ", "weird", None), "the BackSpace has not landed yet");
     }
 
     #[test]
