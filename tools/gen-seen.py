@@ -26,7 +26,20 @@ def slips(w):                                           # a neighbouring key, or
             if a != b and (POS[a][0] - POS[b][0]) ** 2 + (POS[a][1] - POS[b][1]) ** 2 <= 1.5: yield w[:i] + b + w[i + 1:]
         if i: yield w[:i - 1] + a + w[i - 1] + w[i + 1:]
 out = {}
-MISSPELT = {"tommorow", "tommorrow"}      # two edits away
+# Two-edit misspellings and glued pairs of common function words that sneak in from subtitles
+MISSPELT = {
+    "tommorow", "tommorrow", "tthe", "tto",
+    "ofthe", "ifyou", "forthe", "foryou", "thankyou", "areyou", "doyou", "ofyou",
+    "ifwe", "ofyour", "notjust", "ofthis", "lookit", "ofthem", "itjust", "ofhis",
+    "knowwhat", "ifhe", "whatyou", "forthat", "ofthat", "forthis", "thatyou", "foryour",
+    "itwas", "ofit", "toyou", "knowthat", "overthe", "inthe", "tobe", "ifthey", "itto",
+    "wejust", "ifthe", "haveto", "meto", "ifit", "ofmy", "ofthese", "ofthose", "knowyou",
+    "wasjust", "hejust", "atthe", "forjust", "howto", "onthe", "heis", "forwhat", "isthe",
+    "didyou", "youjust", "backto", "theyjust", "forthem", "whatare", "ofwhat", "knowthe",
+    "haveyou", "theywere", "ofus", "atleast", "ofcourse", "ofhere", "wantto", "goingto",
+    "offthe", "afterthe", "ofhim", "talkto", "underthe", "thejob", "orthe", "oflove",
+    "needto", "oftime", "oflife",
+}
 for w, f in read(sys.argv[1]):
     w = w.lower()
     if w in en or w in bare or w in MISSPELT or not re.fullmatch("[a-z]{2,}", w) or f < 20: continue
