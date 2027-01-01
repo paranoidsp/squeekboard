@@ -179,6 +179,16 @@
         the cursor. While this is on, the space is typed when the finger lifts.
       </description>
     </key>
+    <key name='compact' type='b'>
+      <default>false</default>
+      <summary>Compact keyboard for dictation</summary>
+      <description>
+        squeekboard-omamobile: one low row with a large Mic key, Backspace,
+        space and Enter, in terminals also Esc and Ctrl+C. The key Mini of the
+        keyboard turns it on, its left key turns it off. Password, PIN and
+        number fields always get the full keyboard.
+      </description>
+    </key>
     <key name='swipe-typing' type='b'>
       <default>false</default>
       <summary>Type words by sliding over the letters</summary>

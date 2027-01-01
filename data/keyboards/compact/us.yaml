@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# squeekboard-omamobile: the compact keyboard, one low row around the dictation key (src/compact.rs)
+---
+outlines:
+    default: { width: 40, height: 56 }
+    change-view: { width: 48, height: 56 }
+    mic: { width: 168, height: 56 }
+    special-2: { width: 48, height: 56 }
+    special: { width: 48, height: 56 }
+    special-3: { width: 48, height: 56 }
+
+views:
+    base:
+        - "show_full mic-big BackSpace space Return"
+
+buttons:
+    show_full:
+        action: "show_full"
+        outline: "change-view"
+        label: "󰌌"
+    # Its label says how far the dictation is (src/compact.rs)
+    mic-big:
+        outline: "mic"
+        keysym: "XF86Dictate"
+        label: "󰍬 Speak"
+    BackSpace:
+        outline: "special-2"
+        icon: "edit-clear-symbolic"
+        action: "erase"
+    space:
+        outline: "special"
+        text: " "
+        label: "␣"
+    Return:
+        outline: "special-3"
+        icon: "key-enter"
+        keysym: "Return"

@@ -56,6 +56,7 @@ void submission_hold_suggestion(struct submission *submission, uint32_t index);
 
 static GtkWidget *suggestion_buttons[3];
 static struct submission *suggestion_submission;
+static GtkWidget *suggestion_box;
 
 static const char SUGGESTIONS_CSS[] =
     "#squeek-suggestions {"
@@ -317,6 +318,17 @@ squeek_suggestions_set (const char *left, const char *middle, const char *right,
     }
 }
 
+/// Called from Rust: not above the compact keyboard
+static gboolean suggestions_shown = TRUE;
+void
+squeek_suggestions_show (uint32_t shown)
+{
+    suggestions_shown = shown != 0;
+    if (suggestion_box) {
+        gtk_widget_set_visible (suggestion_box, suggestions_shown);
+    }
+}
+
 static GtkWidget *
 make_suggestions (struct submission *submission, uint32_t height)
 {
@@ -525,7 +537,8 @@ make_widget (struct panel_manager *self)
     uint32_t strip = squeek_suggestions_strip_height ();
     GtkWidget *vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
     if (strip > 0) {
-        gtk_box_pack_start (GTK_BOX(vbox), make_suggestions (self->submission, strip), FALSE, FALSE, 0);
+        suggestion_box = make_suggestions (self->submission, strip);
+        gtk_box_pack_start (GTK_BOX(vbox), suggestion_box, FALSE, FALSE, 0);
     }
     gtk_box_pack_start (GTK_BOX(vbox), self->widget, TRUE, TRUE, 0);
     g_signal_connect_after (vbox, "draw", G_CALLBACK(draw_popup), self->widget);
@@ -537,6 +550,7 @@ make_widget (struct panel_manager *self)
     }
     gtk_container_add (GTK_CONTAINER(self->window), overlay);
     gtk_widget_show_all (overlay);
+    squeek_suggestions_show (suggestions_shown);
 }
 
 

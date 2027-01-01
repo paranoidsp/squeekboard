@@ -27,6 +27,7 @@ pub mod actors;
 mod animation;
 pub mod autocorrect;
 mod comma_menu;
+mod compact;
 mod copied;
 mod erased;
 pub mod data;

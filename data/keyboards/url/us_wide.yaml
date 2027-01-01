@@ -10,10 +10,10 @@ outlines:
     special:       { width: 53.76,  height: 42 }
     special-2:     { width: 80.64,  height: 42 }
     special-3:     { width: 94.08,  height: 42 }
-    mic:           { width: 161.28, height: 32 }
-    paste:         { width: 161.28, height: 32 }
-    emoji:         { width: 107.52, height: 32 }
-    hide:          { width: 107.52, height: 32 }
+    mic:           { width: 112.896, height: 32 }
+    paste:         { width: 118.272, height: 32 }
+    emoji:         { width: 112.896, height: 32 }
+    hide:          { width: 96.768, height: 32 }
     spaceline-letters: { width: 268.8, height: 42 }
     spaceline-symbols: { width: 215.04, height: 42 }
     pad:           { width: 107.52, height: 42 }
@@ -21,31 +21,31 @@ outlines:
 
 views:
     base:
-        - "Mic Paste Emoji Hide"
+        - "Mic show_compact Paste Emoji Hide"
         - "q w e r t y u i o p"
         - "a s d f g h j k l"
         - "show_upper z x c v b n m BackSpace"
         - "show_numbers comma-slash space-letters . Return-letters"
     upper:
-        - "Mic Paste Emoji Hide"
+        - "Mic show_compact Paste Emoji Hide"
         - "Q W E R T Y U I O P"
         - "A S D F G H J K L"
         - "show_upper Z X C V B N M BackSpace"
         - "show_numbers comma-slash space-letters . Return-letters"
     numbers:
-        - "Mic Paste Emoji Hide"
+        - "Mic show_compact Paste Emoji Hide"
         - "1 2 3 4 5 6 7 8 9 0"
         - "@ # $ _ & - + ( ) /"
         - "show_symbols * \" ' : ; ! ? BackSpace"
         - "show_letters comma show_numpad space-symbols . Return-letters"
     symbols:
-        - "Mic Paste Emoji Hide"
+        - "Mic show_compact Paste Emoji Hide"
         - "~ ` | • √ π ÷ × § Δ"
         - "£ ¢ € ¥ ^ ° = { } \\"
         - "show_numbers_from_symbols % © ® ™ ✓ [ ] BackSpace"
         - "show_letters <-large show_numpad space-symbols >-large Return-letters"
     numpad:
-        - "Mic Paste Emoji Hide"
+        - "Mic show_compact Paste Emoji Hide"
         - "+-pad 1-pad 2-pad 3-pad %-pad"
         - "--pad 4-pad 5-pad 6-pad space-pad"
         - "*-pad 7-pad 8-pad 9-pad BackSpace-pad"
@@ -105,6 +105,11 @@ buttons:
         outline: "emoji"
         keysym: "XF86EmojiPicker"
         label: "󰞅 Emoji"
+    # One low row around a large Mic key (src/compact.rs)
+    show_compact:
+        action: "show_compact"
+        outline: "hide"
+        label: "󰍬 Mini"
     Hide:
         outline: "hide"
         keysym: "XF86Keyboard"

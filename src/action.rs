@@ -50,6 +50,8 @@ pub enum Action {
     /// Erase a position behind the cursor
     Erase,
     ShowPreferences,
+    /// To the compact keyboard, or back to the full one
+    Compact(bool),
 }
 
 impl Action {

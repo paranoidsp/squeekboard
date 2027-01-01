@@ -99,6 +99,11 @@ enum Action {
     SetView(String),
     #[serde(rename="show_prefs")]
     ShowPrefs,
+    /// The compact keyboard, one low row, and back
+    #[serde(rename="show_compact")]
+    ShowCompact,
+    #[serde(rename="show_full")]
+    ShowFull,
     /// Remove last character
     #[serde(rename="erase")]
     Erase,
@@ -418,6 +423,8 @@ fn create_action<H: logging::Handler>(
             Action::ShowPrefs
         ) => crate::action::Action::ShowPreferences,
         SubmitData::Action(Action::Erase) => action::Action::Erase,
+        SubmitData::Action(Action::ShowCompact) => action::Action::Compact(true),
+        SubmitData::Action(Action::ShowFull) => action::Action::Compact(false),
         SubmitData::Keysym(keysym) => crate::action::Action::Submit {
             text: None,
             keys: vec!(crate::action::KeySym(

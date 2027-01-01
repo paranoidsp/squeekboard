@@ -39,7 +39,7 @@ def terminal(s, wide):
         if not part: continue
         lines = part.splitlines(True); out += "".join(lines[:2]) + (more if lines[0].strip() == "upper:" else extra) + "".join(lines[2:])
     out = out.replace('"a s d f g h j k l"', '"quote-thin a s d f g h j k l --thin"').replace('"A S D F G H J K L"', '"/-thin A S D F G H J K L |-thin"')
-    out += ('    actions:\n        - "Mic Paste Emoji Hide"\n' + more.replace("show_actions", "Ins-small") + '        - "F1 F2 F3 F4 F5 F6"\n        - "F7 F8 F9 F10 F11 F12"\n'
+    out += ('    actions:\n        - "Mic show_compact Paste Emoji Hide"\n' + more.replace("show_actions", "Ins-small") + '        - "F1 F2 F3 F4 F5 F6"\n        - "F7 F8 F9 F10 F11 F12"\n'
             '        - "Esc Tab Pause Insert Up Del"\n        - "show_letters_actions Menu Break Left Down Right"\n\n')
     def b(name, outline, **more):
         q = lambda v: '"%s"' % v.replace("\\", "\\\\").replace('"', '\\"')

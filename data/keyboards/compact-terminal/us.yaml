@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# squeekboard-omamobile: the compact keyboard, one low row around the dictation key (src/compact.rs)
+---
+outlines:
+    default: { width: 40, height: 56 }
+    change-view: { width: 44, height: 56 }
+    action: { width: 40, height: 56 }
+    mic: { width: 114, height: 56 }
+    special-2: { width: 42, height: 56 }
+    special: { width: 40, height: 56 }
+    special-3: { width: 40, height: 56 }
+
+views:
+    base:
+        - "show_full Esc ctrl-c mic-big BackSpace space Return"
+
+buttons:
+    show_full:
+        action: "show_full"
+        outline: "change-view"
+        label: "󰌌"
+    Esc:
+        outline: "action"
+        keysym: "Escape"
+    # Ctrl and C at once
+    ctrl-c:
+        outline: "action"
+        keysym: "c"
+        label: "^C"
+    # Its label says how far the dictation is (src/compact.rs)
+    mic-big:
+        outline: "mic"
+        keysym: "XF86Dictate"
+        label: "󰍬 Speak"
+    BackSpace:
+        outline: "special-2"
+        icon: "edit-clear-symbolic"
+        action: "erase"
+    space:
+        outline: "special"
+        text: " "
+        label: "␣"
+    Return:
+        outline: "special-3"
+        icon: "key-enter"
+        keysym: "Return"

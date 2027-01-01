@@ -1255,8 +1255,32 @@ impl Submission {
         };
         let sent = field.is_some() && field == self.field()
             && self.imservice.as_mut().map(|im| im.commit_string(&letter).and_then(|()| im.commit()).is_ok()).unwrap_or(false);
+        if sent && !self.repeated {
+            // (Backspace is for these letters now, not for a word swiped before)
+            if let Some(ac) = &mut self.autocorrect { ac.tracker.reset(); }
+            self.note_sent();
+        }
         if sent { self.repeated = true; } else { self.repeats = None; }
         sent
+    }
+
+    /// A key together with a modifier, down and up at once; what was tapped
+    /// before stays as it was
+    fn press_modified(&mut self, key: KeyStateId, m: Modifier, keycodes: &Vec<KeyCode>, time: Timestamp) {
+        if keycodes.is_empty() { return; }
+        let (active, locked) = (self.modifiers_active.clone(), self.modifiers_locked.clone());
+        if !self.is_modifier_active(m) { self.modifiers_active.push((key.clone(), m)); }
+        self.update_modifiers();
+        self.press(key.clone(), SubmitData::Keycodes, keycodes, time);
+        self.handle_release(key, time);
+        self.modifiers_active = active;
+        self.modifiers_locked = locked;
+        self.update_modifiers();
+    }
+
+    /// The compact keyboard's ^C
+    pub fn press_with_control(&mut self, key: KeyStateId, keycodes: &Vec<KeyCode>, time: Timestamp) {
+        self.press_modified(key, Modifier::Control, keycodes, time)
     }
 
     /// What a finger chose on a key that had typed nothing yet
@@ -1264,23 +1288,18 @@ impl Submission {
         // (not into a field that came up under the finger)
         if choice.field.is_none() || choice.field != self.field() { return; }
         match modifier {
-            Some(m) => {
-                if keycodes.is_empty() { return; }
-                let (active, locked) = (self.modifiers_active.clone(), self.modifiers_locked.clone());
-                if !self.is_modifier_active(m) { self.modifiers_active.push((key.clone(), m)); }
-                self.update_modifiers();
-                self.press(key.clone(), SubmitData::Keycodes, keycodes, time);
-                self.handle_release(key, time);
-                self.modifiers_active = active;
-                self.modifiers_locked = locked;
-                self.update_modifiers();
-            },
+            Some(m) => self.press_modified(key, m, keycodes, time),
             None => if let Ok(sign) = CString::new(choice.chosen()) {
                 self.press(key.clone(), SubmitData::Text(&sign), &Vec::new(), time);
                 self.held_letter = None;
                 self.handle_release(key, time);
             },
         }
+    }
+
+    /// May the compact keyboard come for this field?
+    pub fn compact_fits(&self) -> bool {
+        self.imservice.as_ref().map(|im| im.is_active() && crate::compact::fits(im.hint(), im.purpose())).unwrap_or(false)
     }
 
     /// Is what is typed here not for others to see?
