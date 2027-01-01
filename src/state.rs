@@ -38,6 +38,15 @@ pub struct InputMethodDetails {
     pub purpose: ContentPurpose,
 }
 
+impl InputMethodDetails {
+    /// squeekboard-omamobile: a password, a PIN or anything else that gets no
+    /// suggestions because it must not be shown
+    fn is_private(&self) -> bool {
+        self.hint.intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA)
+            || matches!(self.purpose, ContentPurpose::Password | ContentPurpose::Pin)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum InputMethod {
     Active(InputMethodDetails),
@@ -140,6 +149,8 @@ pub mod visibility {
 pub struct Outcome {
     pub panel: animation::Outcome,
     pub im: InputMethod,
+    /// squeekboard-omamobile: the suggestion strip is part of the panel
+    pub strip: bool,
 }
 
 impl event_loop::Outcome for Outcome {
@@ -184,6 +195,7 @@ impl event_loop::Outcome for Outcome {
             panel_visibility,
             dbus_visible_set,
             layout_selection,
+            strip_visible: new_state.strip,
         }
     }
 }
@@ -228,6 +240,9 @@ pub struct Application {
     /// the state before is worked out again to see whether the keys change.
     pub compact_chosen: bool,
     pub number_row_chosen: bool,
+    /// squeekboard-omamobile: the last focused field was private. Kept while
+    /// no field is focused, so that the panel doesn't grow on its way out.
+    pub private_field: bool,
 }
 
 impl Application {
@@ -254,6 +269,7 @@ impl Application {
             compact_for: None,
             compact_chosen: crate::compact::chosen(),
             number_row_chosen: number_row_wanted(),
+            private_field: false,
         }
     }
 
@@ -320,6 +336,7 @@ impl Application {
             => match (self.im.clone(), new_im, self.visibility_override) {
                 (InputMethod::Active(_old), InputMethod::Active(new_im), _)
                 => Self {
+                    private_field: new_im.is_private(),
                     im: InputMethod::Active(new_im),
                     ..self
                 },
@@ -328,6 +345,7 @@ impl Application {
                 // to not lose the notion that it's the opposition that matters
                 (InputMethod::InactiveSince(_old), InputMethod::Active(new_im), _)
                 => Self {
+                    private_field: new_im.is_private(),
                     im: InputMethod::Active(new_im),
                     visibility_override: visibility::State::NotForced,
                     ..self
@@ -540,6 +558,12 @@ fn with_number_row(height: PixelSize, output: Option<&OutputState>) -> PixelSize
     PixelSize { pixels: strip + cmp::min((keys as f64 * crate::layout::NUMBER_ROW_GROWTH) as u32, cmp::max(most, keys)), ..height }
 }
 
+/// The height less the suggestion strip, which the preferred height counts
+fn without_strip(full: PixelSize) -> PixelSize {
+    let strip = crate::autocorrect::squeek_suggestions_strip_height() * full.scale_factor;
+    PixelSize { pixels: full.pixels.saturating_sub(strip), ..full }
+}
+
 fn compact_height(full: PixelSize) -> PixelSize {
     PixelSize { pixels: cmp::min(crate::compact::HEIGHT * full.scale_factor, full.pixels), ..full }
 }
@@ -573,6 +597,8 @@ impl ActorState for Application {
                     let purpose = compact.unwrap_or(purpose);
                     let number_row = compact.is_none() && has_number_row(arrangement, purpose) && self.number_row_chosen;
                     let height = if compact.is_some() { compact_height(height) } else if number_row { with_number_row(height, Some(&screen)) } else { height };
+                    // a private field gets no suggestions: no empty strip above the keys, which keep their size and place
+                    let height = if compact.is_none() && self.private_field { without_strip(height) } else { height };
         
                     // TODO: Instead of setting size to 0 when the output is invalid,
                     // simply go invisible.
@@ -604,6 +630,9 @@ impl ActorState for Application {
                 }
             },
             im: self.im.clone(),
+            // nor above the one-row keyboard, which has no suggestions
+            strip: !self.private_field
+                && !(self.compact_for.is_some() && self.compact_chosen && self.get_layout_names().1.is_none()),
         }
     }
 
@@ -659,6 +688,60 @@ pub mod test {
             preferred_output: Some(id),
             outputs,
             ..Application::new(start)
+        }
+    }
+
+    /// A password or PIN field gets no (empty) suggestion strip, the keys keep
+    /// their size, and the panel doesn't grow while it goes away.
+    #[test]
+    fn no_strip_on_private_fields() {
+        use crate::outputs::{Mode, Geometry, c, Size};
+
+        let start = Instant::now();
+        let id = fake_output_id(1);
+        let mut state = application_with_fake_output(start);
+        state.outputs.insert(id, OutputState {
+            current_mode: Some(Mode { width: 1080, height: 2340 }),
+            geometry: Some(Geometry {
+                transform: c::Transform::Normal,
+                phys_size: Size { width: Some(Millimeter(68)), height: Some(Millimeter(148)) },
+            }),
+            scale: 3,
+        });
+        let strip = crate::autocorrect::squeek_suggestions_strip_height();
+        assert_eq!(strip, 44, "needs SQUEEKBOARD_WORDS_DIR=data/words");
+        let field = |state: Application, purpose, hint|
+            state.apply_event(Event::InputMethod(InputMethod::Active(InputMethodDetails { purpose, hint })), start);
+        let seen = |state: &Application| {
+            let o = state.get_outcome(start);
+            match o.panel {
+                animation::Outcome::Visible { height, .. } => (o.strip, height.pixels),
+                animation::Outcome::Hidden => panic!("hidden"),
+            }
+        };
+        let state = field(state, ContentPurpose::Normal, ContentHint::NONE);
+        let (shown, normal) = seen(&state);
+        assert!(shown);
+        let without = (false, normal - strip * 3);
+        let mut state = state;
+        for (purpose, hint) in [
+            (ContentPurpose::Password, ContentHint::NONE),
+            (ContentPurpose::Pin, ContentHint::NONE),
+            (ContentPurpose::Normal, ContentHint::HIDDEN_TEXT),
+            (ContentPurpose::Normal, ContentHint::SENSITIVE_DATA),
+        ] {
+            state = field(state, purpose, hint);
+            assert_eq!(seen(&state), without);
+            state = state.apply_event(Event::InputMethod(InputMethod::InactiveSince(start)), start);
+            assert_eq!(seen(&state), without, "on its way out");
+            state = field(state, ContentPurpose::Normal, ContentHint::NONE);
+            assert_eq!(seen(&state), (true, normal), "back in a plain field");
+        }
+        // empty there too, but their fields often sit beside plain ones: the
+        // keys would hop
+        for purpose in [ContentPurpose::Email, ContentPurpose::Url, ContentPurpose::Terminal] {
+            state = field(state, purpose, ContentHint::NONE);
+            assert_eq!(seen(&state), (true, normal));
         }
     }
 

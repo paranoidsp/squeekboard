@@ -182,6 +182,9 @@ mod c {
         hint_manager: HintManager,
         dbus_handler: *const DBusHandler,
     ) {
+        // before the panel's new height, which counts the strip or doesn't
+        unsafe { squeek_suggestions_show(msg.strip_visible as u32) };
+
         if let Some(visibility) = msg.panel_visibility {
             panel::Manager::update(panel_manager, visibility);
         }
@@ -216,7 +219,6 @@ mod c {
                 // Take out the pointer to a temp variable so that it outlives the set_layout call.
                 let name = name.as_ptr();
                 eekboard_context_service_set_layout(hint_manager, name, layout, 0);
-                squeek_suggestions_show((!compact) as u32);
             }
             crate::compact::shown(compact);
         }
@@ -306,4 +308,6 @@ pub struct Commands {
     pub panel_visibility: Option<panel::Command>,
     pub dbus_visible_set: Option<bool>,
     pub layout_selection: Option<commands::SetLayout>,
+    /// squeekboard-omamobile: show the suggestion strip (panel.c)
+    pub strip_visible: bool,
 }
