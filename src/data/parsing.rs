@@ -161,6 +161,14 @@ impl Layout {
         serde_yaml::from_reader(infile).map_err(Error::Yaml)
     }
 
+    /// A password field keeps the keys it had: Mic on ?123, where text fields have Esc.
+    pub fn for_password(mut self) -> Layout {
+        for rows in self.views.values_mut() {
+            for row in rows.iter_mut() { *row = row.replace("Esc-numbers ", "Mic "); }
+        }
+        self
+    }
+
     /// Digits above the first row of letters. Views without letters stay as
     /// they are; `build` keeps their keys at the bottom, where they were.
     pub fn with_number_row(mut self) -> Layout {
@@ -649,6 +657,17 @@ mod tests {
             }
             l.build(ProblemPanic).0.unwrap();
         }
+        // ?123 has Esc on top where the letters have Mic; a password field and a terminal (its own Esc) do not
+        for name in ["us", "us_wide", "url/us", "email/us", "terminal/us"] {
+            let l = Layout::from_resource(name).unwrap();
+            let terminal = name.starts_with("terminal");
+            let top = |l: &Layout, view: &str| l.views[view][0].split_ascii_whitespace().next().unwrap().to_string();
+            assert_eq!(top(&l, "numbers"), if terminal { "Mic" } else { "Esc-numbers" }, "{}", name);
+            assert_eq!(top(&l, if terminal { "numbers" } else { "base" }), "Mic", "{}", name);
+            assert_eq!(top(&l.for_password(), "numbers"), "Mic", "{}", name);
+        }
+        let esc = &Layout::from_resource("us").unwrap().buttons["Esc-numbers"];
+        assert_eq!(esc.keysym.as_deref(), Some("Escape"));
     }
 
     #[test]

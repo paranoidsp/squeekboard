@@ -191,7 +191,7 @@ fn iter_layout_sources(
     to_layout_sources(paths, layout_storage)
 }
 
-fn load_layout_data(source: DataSource, number_row: bool)
+fn load_layout_data(source: DataSource, number_row: bool, password: bool)
     -> Result<crate::layout::LayoutParseData, LoadError>
 {
     let handler = logging::Print {};
@@ -200,16 +200,21 @@ fn load_layout_data(source: DataSource, number_row: bool)
             parsing::Layout::from_file(path.clone())
                 .map_err(LoadError::BadData)
                 .and_then(|layout|
-                    (if number_row { layout.with_number_row() } else { layout }).build(handler).0.map_err(LoadError::BadKeyMap)
+                    fitted(layout, number_row, password).build(handler).0.map_err(LoadError::BadKeyMap)
                 )
         },
         DataSource::Resource(name) => {
             parsing::Layout::from_resource(&name)
                 .and_then(|layout|
-                    (if number_row { layout.with_number_row() } else { layout }).build(handler).0.map_err(LoadError::BadKeyMap)
+                    fitted(layout, number_row, password).build(handler).0.map_err(LoadError::BadKeyMap)
                 )
         },
     }
+}
+
+fn fitted(layout: parsing::Layout, number_row: bool, password: bool) -> parsing::Layout {
+    let layout = if password { layout.for_password() } else { layout };
+    if number_row { layout.with_number_row() } else { layout }
 }
 
 /// Where omamobile-shell keeps the keyboards it links into the owner's folder
@@ -243,7 +248,7 @@ fn load_layout_data_with_fallback(
         if let DataSource::File(file) = &source {
             if is_the_shells_english(file) { continue; }
         }
-        let layout = load_layout_data(source.clone(), number_row);
+        let layout = load_layout_data(source.clone(), number_row, purpose == ContentPurpose::Password);
         match layout {
             Err(e) => match (e, source) {
                 (

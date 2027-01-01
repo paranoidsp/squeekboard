@@ -24,6 +24,7 @@ def address(s, key, sign):
 def terminal(s, wide):
     ratio, row, bar = (1.15, 26, 30) if wide else (404.1 / 356.57, 32, 36)
     head, rest = s.split("views:\n"); views, buttons = rest.split("buttons:\n")
+    views = views.replace('"Esc-numbers ', '"Mic ')   # it has its Esc in the row above
     def scale(m):
         name, w, h = m[1], float(m[2]) * ratio, bar if m[1] in ("mic", "paste", "emoji", "hide") else m[3]
         return "    %-20s { width: %.3f, height: %s }" % (name + ":", w, h)

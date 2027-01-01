@@ -33,7 +33,7 @@ views:
         - "show_upper Z X C V B N M BackSpace"
         - "show_numbers comma-slash space-letters . Return-letters"
     numbers:
-        - "Mic show_compact Paste Emoji Hide"
+        - "Esc-numbers show_compact Paste Emoji Hide"
         - "1 2 3 4 5 6 7 8 9 0"
         - "@ # $ _ & - + ( ) /"
         - "show_symbols * \" ' : ; ! ? BackSpace"
@@ -93,6 +93,11 @@ buttons:
         icon: "key-enter"
         keysym: "Return"
     # The action row (hypr/phone.lua binds the keysyms)
+    # ?123 has Esc where the letters have Mic: a phone has no other (parsing.rs keeps Mic for a password)
+    Esc-numbers:
+        outline: "mic"
+        keysym: "Escape"
+        label: "Esc"
     Mic:
         outline: "mic"
         keysym: "XF86Dictate"
