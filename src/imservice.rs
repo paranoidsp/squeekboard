@@ -167,6 +167,9 @@ pub mod c {
             imservice.answers.report(&String::from_utf8_lossy(&p.surrounding_text.as_bytes()[..cursor]));
         }
         let tapped = imservice.pending.tapped_since(&imservice.current, std::mem::take(&mut imservice.enabled_again));
+        // (a box that shows its password can hide it while it has the focus)
+        let secret = |s: &IMProtocolState| crate::submission::is_secret(s.content_hint, s.content_purpose);
+        let hides = secret(&imservice.pending) && !secret(&imservice.current);
         let left = !other_field && imservice.pending.cursor_left(&imservice.current);
         // the first a field tells of its text: the tap that gave it the focus
         // may have been on a word
@@ -174,7 +177,7 @@ pub mod c {
         imservice.current = imservice.pending.clone();
         imservice.serial += Wrapping(1u32);
         imservice.send_event();
-        if focus_moved { crate::sms_code::field_changed(); }
+        if focus_moved || hides { crate::sms_code::field_changed(); }
         if focus_moved && imservice.current.active { crate::submission::field_focused(); }
         if first_text || left { crate::submission::text_tapped(); }
         if tapped {

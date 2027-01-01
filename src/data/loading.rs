@@ -212,6 +212,15 @@ fn load_layout_data(source: DataSource, number_row: bool)
     }
 }
 
+/// Where omamobile-shell keeps the keyboards it links into the owner's folder
+const SHELL_KEYBOARDS: &str = "/usr/share/omamobile/squeekboard/keyboards";
+
+/// The shell's own file for the English keyboard (or a link to it): ours, built
+/// in, is the newer one. A file the owner wrote stays the first choice.
+fn is_the_shells_english(file: &std::path::Path) -> bool {
+    file.canonicalize().map(|f| ["us.yaml", "us_wide.yaml"].iter().any(|n| f == std::path::Path::new(SHELL_KEYBOARDS).join(n))).unwrap_or(false)
+}
+
 fn load_layout_data_with_fallback(
     name: &str,
     kind: ArrangementKind,
@@ -226,6 +235,9 @@ fn load_layout_data_with_fallback(
         .or_else(|| xdg::data_path("squeekboard/keyboards"));
 
     for (kind, source) in iter_layout_sources(&name, kind, purpose, overlay, path) {
+        if let DataSource::File(file) = &source {
+            if is_the_shells_english(file) { continue; }
+        }
         let layout = load_layout_data(source.clone(), number_row);
         match layout {
             Err(e) => match (e, source) {

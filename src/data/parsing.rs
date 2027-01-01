@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn a_number_row() {
-        let us = || Layout::from_resource("us").unwrap();
+        let us = || Layout::from_resource("us+dvorak").unwrap();
         let size = |l: Layout| {
             let v = l.build(ProblemPanic).0.unwrap().views;
             let at = |name: &str| { let (o, view) = &v[name]; (o.y, view.get_size().height, view.get_rows().len()) };
@@ -612,6 +612,33 @@ mod tests {
         assert_eq!(Layout::from_resource("number/us").unwrap().with_number_row(), Layout::from_resource("number/us").unwrap());
         for name in ["terminal/us", "email/us", "url/us", "de", "fr"] {
             Layout::from_resource(name).unwrap().with_number_row().build(ProblemPanic).0.unwrap();
+        }
+    }
+
+    /// Key by key as on Android; all rows as wide as the keyboard
+    #[test]
+    fn the_pages_of_the_english_keyboard() {
+        for name in ["us", "us_wide"] {
+            let l = Layout::from_resource(name).unwrap();
+            let shown = |view: &str| l.views[view][1..].iter().map(|row| row.split_ascii_whitespace().map(|b| {
+                let m = l.buttons.get(b);
+                m.and_then(|m| m.label.clone().or(m.text.clone()).or(m.icon.clone())).unwrap_or(b.to_string())
+            }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+            let (back, enter) = ("edit-clear-symbolic", "key-enter");
+            assert_eq!(shown("numbers"), ["1 2 3 4 5 6 7 8 9 0".to_string(), "@ # $ _ & - + ( ) /".into(),
+                format!("=\\< * \" ' : ; ! ? {}", back), format!("ABC , 1234   . {}", enter)]);
+            assert_eq!(shown("symbols"), ["~ ` | \u{2022} \u{221a} \u{3c0} \u{f7} \u{d7} \u{a7} \u{394}".to_string(), "\u{a3} \u{a2} \u{20ac} \u{a5} ^ \u{b0} = { } \\".into(),
+                format!("?123 % \u{a9} \u{ae} \u{2122} \u{2713} [ ] {}", back), format!("ABC < 1234   > {}", enter)]);
+            assert_eq!(shown("numpad"), ["+ 1 2 3 %".to_string(), "- 4 5 6 space".into(), format!("* 7 8 9 {}", back), format!("ABC , !?# 0 = . {}", enter)]);
+            for (view, rows) in &l.views {
+                let widths: Vec<f64> = rows.iter().skip(1).map(|r| r.split_ascii_whitespace().map(|b| {
+                    let o = l.buttons.get(b).and_then(|m| m.outline.clone()).unwrap_or("default".into()); l.outlines[&o].width
+                }).sum()).collect();
+                let most = widths.iter().cloned().fold(0.0, f64::max);
+                // (the letters' second row has nine keys)
+                assert!(widths.iter().filter(|w| (most - **w).abs() > 0.1).count() <= if view == "base" || view == "upper" { 1 } else { 0 }, "{} {} {:?}", name, view, widths);
+            }
+            l.build(ProblemPanic).0.unwrap();
         }
     }
 

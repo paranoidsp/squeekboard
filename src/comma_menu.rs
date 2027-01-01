@@ -35,6 +35,14 @@ pub struct HeldComma {
     pub held: bool,
 }
 
+impl HeldComma {
+    /// Its lift got lost, and the row of signs that is open for `letter`
+    /// closes without a choice: the full stop is typed after all
+    pub fn finger_gone(&mut self, letter: Option<&str>) {
+        if letter == Some(".") && self.text.as_bytes() == b"." { self.held = false; }
+    }
+}
+
 mod c {
     #[cfg(not(test))]
     extern "C" {
@@ -107,4 +115,32 @@ pub fn watch_settings(state: crate::main::EventLoop) {
         let _ = settings.value(key);
     }
     std::mem::forget(settings);     // for as long as the keyboard runs
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn held(text: &str) -> HeldComma {
+        let key = (&crate::layout::ButtonPosition { view: "base".into(), row: 3, position_in_row: 4 }).into();
+        HeldComma { key, text: CString::new(text).unwrap(), keycodes: Vec::new(), field: Some(1), press: 1, watched: true, held: true }
+    }
+
+    #[test]
+    fn a_full_stop_whose_finger_is_gone_is_typed() {
+        let mut stop = held(".");
+        stop.finger_gone(Some("."));
+        assert!(!stop.held);
+    }
+
+    #[test]
+    fn a_finger_gone_types_no_comma_of_an_open_menu() {
+        let mut comma = held(",");
+        comma.finger_gone(None);
+        assert!(comma.held);
+        // another key's choices say nothing of the full stop
+        let mut stop = held(".");
+        stop.finger_gone(Some("e"));
+        assert!(stop.held);
+    }
 }

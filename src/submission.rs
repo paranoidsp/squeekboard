@@ -131,6 +131,8 @@ struct AutoCorrect {
     /// This field answers a commit with the text from before it (Chromium 159)
     late_reports: bool,
     strip: Strip,
+    /// The field the strip was made for
+    strip_field: Option<u32>,
     /// A suggestion was held: the question shown in the place of this strip
     asking: Option<(Pick, Strip, std::time::Instant)>,
     /// When a question went away by itself: a tap on its way was meant for it
@@ -164,6 +166,7 @@ impl AutoCorrect {
             last_commit: None,
             late_reports: false,
             strip: [None, None, None],
+            strip_field: None,
             asking: None,
             asked: None,
             tapped: None,
@@ -328,6 +331,7 @@ impl AutoCorrect {
             Some(_) => { self.asked = Some(std::time::Instant::now()); strip },
             None => strip,
         };
+        self.strip_field = imservice.filter(|im| im.is_active()).map(|im| im.activations());
         if strip == self.strip {
             return;
         }
@@ -342,6 +346,24 @@ impl AutoCorrect {
         }
         self.strip = strip;
     }
+
+    /// Words of another field, or from before this one hid its text, go at
+    /// once: they stood above the keys on a locked phone until the first key
+    /// (elrond, 2026-12-24)
+    fn drop_old_strip(&mut self, field: Option<u32>, secret: bool) {
+        if !outlived(&self.strip, self.strip_field, field, secret) { return; }
+        unsafe { c::squeek_suggestions_set(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0); }
+        self.strip = [None, None, None];
+        self.strip_field = field;
+        self.asking = None;
+    }
+}
+
+/// Must the strip be emptied? In a field that hides its text only a code from
+/// an SMS may stand.
+fn outlived(strip: &Strip, of: Option<u32>, field: Option<u32>, secret: bool) -> bool {
+    strip.iter().any(|p| p.is_some())
+        && (of != field || (secret && !strip.iter().flatten().any(|p| matches!(p, Pick::Code(_)))))
 }
 
 
@@ -363,8 +385,6 @@ pub struct Submission {
     /// The comma key is down: a tap, or a hold that opens the menu
     pub comma: Option<crate::comma_menu::HeldComma>,
     comma_presses: u32,
-    /// For the letter above the finger
-    symbol_shown: Option<&'static str>,
     /// A letter held long enough: what it can become
     choices: Option<Choices>,
     /// The text copied last
@@ -813,7 +833,7 @@ fn erase_step(held_ms: u128, since_word: Option<(u128, bool)>, words: u32, befor
     }
 }
 
-fn is_secret(hint: imservice::ContentHint, purpose: imservice::ContentPurpose) -> bool {
+pub(crate) fn is_secret(hint: imservice::ContentHint, purpose: imservice::ContentPurpose) -> bool {
     use imservice::{ContentHint, ContentPurpose};
     hint.intersects(ContentHint::HIDDEN_TEXT | ContentHint::SENSITIVE_DATA) || matches!(purpose, ContentPurpose::Password | ContentPurpose::Pin)
 }
@@ -836,31 +856,45 @@ fn watch_erase(submission: &std::rc::Rc<std::cell::RefCell<Submission>>) {
     });
 }
 
+/// What a held letter gives: the sign in its corner first, in the places of
+/// Android's keyboard, then what the finger can slide to. This table is all
+/// there is to change; every sign stands in it once.
+const HELD: &[(&str, &[&str])] = &[
+    ("q", &["1"]), ("w", &["2", "~", "`"]), ("e", &["3", "\u{e9}", "\u{e8}", "\u{ea}", "\u{eb}"]), ("r", &["4", "\u{ae}"]), ("t", &["5", "%", "\u{2122}"]),
+    ("y", &["6", "^", "\u{fd}"]), ("u", &["7", "\u{fc}", "\u{fa}", "\u{f9}", "\u{fb}"]), ("i", &["8", "\u{ed}", "\u{ec}", "\u{ee}", "\u{ef}"]),
+    ("o", &["9", "\u{f6}", "\u{f3}", "\u{f2}", "\u{f4}"]), ("p", &["0", "\u{b0}", "\u{3c0}"]),
+    // (rupee, euro, pound with the dollar; the dashes with the minus)
+    ("a", &["@", "\u{e4}", "\u{e1}", "\u{e0}", "\u{e2}"]), ("s", &["#", "\u{df}", "\u{a7}"]), ("d", &["$", "\u{20b9}", "\u{20ac}", "\u{a3}"]), ("f", &["_"]), ("g", &["&"]),
+    ("h", &["-", "\u{2013}", "\u{2014}"]), ("j", &["+", "=", "\u{b1}", "\u{2260}", "\u{2248}"]), ("k", &["(", "[", "{", "<"]), ("l", &[")", "]", "}", ">"]),
+    ("z", &["*", "\u{d7}", "\u{f7}", "|", "\\"]), ("x", &["\"", "\u{201c}", "\u{201d}"]), ("c", &["'", "\u{2018}", "\u{2019}", "\u{e7}", "\u{a9}"]), ("v", &[":"]), ("b", &[";", "\u{2022}"]),
+    ("n", &["!", "\u{a1}", "\u{f1}"]), ("m", &["?", "/", "\u{bf}", "\u{b5}"]),
+];
+
+/// The same for the signs on the pages of numbers and symbols, which have one
+/// place for several. (Not in the corner of a letter, so here again.) Held and
+/// let go such a key gives its own sign: these come only to a finger that slides.
+const HELD_SIGNS: &[(&str, &[&str])] = &[
+    ("$", &["\u{20b9}", "\u{20ac}", "\u{a3}", "\u{a2}", "\u{a5}"]), ("-", &["\u{2013}", "\u{2014}", "\u{b7}"]), ("+", &["\u{b1}"]), ("*", &["/", "\u{d7}", "\u{f7}"]),
+    ("\"", &["\u{201c}", "\u{201d}"]), ("'", &["\u{2018}", "\u{2019}"]), ("!", &["\u{a1}"]), ("?", &["\u{bf}"]),
+    ("\u{2022}", &["\u{b7}"]), ("\u{3c0}", &["\u{3c4}"]), ("\u{a7}", &["\u{b6}"]), ("=", &["\u{2260}", "\u{2248}"]),
+];
+
 /// What a letter key gives when it is held
 pub fn symbol_when_held(letter: &str) -> Option<&'static str> {
-    Some(match letter.to_ascii_lowercase().as_str() {
-        "q" => "1", "w" => "2", "e" => "3", "r" => "4", "t" => "5", "y" => "6", "u" => "7", "i" => "8", "o" => "9", "p" => "0",
-        "a" => "@", "s" => "#", "d" => "&", "f" => "*", "g" => "-", "h" => "+", "j" => "=", "k" => "(", "l" => ")",
-        "z" => "_", "x" => "$", "c" => "\"", "v" => "'", "b" => ":", "n" => ";", "m" => "/",
-        _ => return None,
-    })
+    let lower = letter.to_ascii_lowercase();
+    HELD.iter().find(|(l, _)| *l == lower).map(|(_, signs)| signs[0])
 }
 
-/// All a held letter can become, the sign in its corner first
-pub fn choices_when_held(letter: &str) -> Vec<String> {
-    let first = match symbol_when_held(letter) { Some(s) => s, None => return Vec::new() };
-    let more: &[&str] = match letter.to_ascii_lowercase().as_str() {
-        "q" => &["!", "\u{a1}"], "w" => &["~", "`"], "e" => &["\u{e9}", "\u{e8}", "\u{ea}", "\u{eb}"], "r" => &["\u{20b9}", "\u{ae}"], "t" => &["%", "\u{2122}"],
-        "y" => &["^", "\u{fd}"], "u" => &["\u{fc}", "\u{fa}", "\u{f9}", "\u{fb}"], "i" => &["\u{ed}", "\u{ec}", "\u{ee}", "\u{ef}"],
-        "o" => &["\u{f6}", "\u{f3}", "\u{f2}", "\u{f4}"], "p" => &["\u{b0}", "\u{3c0}"],
-        "a" => &["\u{e4}", "\u{e1}", "\u{e0}", "\u{e2}"], "s" => &["\u{df}", "\u{a7}"], "g" => &["\u{2013}", "\u{2014}"], "h" => &["\u{b1}", "\u{d7}", "\u{f7}"],
-        "j" => &["\u{2260}", "\u{2248}"], "k" => &["[", "{", "<"], "l" => &["]", "}", ">"],
-        "z" => &["|", "\\"], "x" => &["\u{20ac}", "\u{a3}", "\u{20b9}"], "c" => &["\u{e7}", "\u{a9}"], "v" => &["\u{2018}", "\u{2019}"], "b" => &["\u{2022}"], "n" => &["\u{f1}"], "m" => &["\\", "\u{b5}"],
-        _ => &[],
-    };
-    let capital = letter.chars().all(|c| c.is_uppercase());
+/// All a held key can become; the first one is what it gives unless the finger
+/// slides: the sign in a letter's corner, a sign itself
+pub fn choices_when_held(key: &str) -> Vec<String> {
+    if let Some((sign, more)) = HELD_SIGNS.iter().find(|(s, _)| *s == key) {
+        return std::iter::once(sign).chain(more.iter()).map(|s| s.to_string()).collect();
+    }
+    let lower = key.to_ascii_lowercase();
+    let capital = key.chars().all(|c| c.is_uppercase());
     let as_held = |m: &&str| if capital && !matches!(*m, "\u{df}" | "\u{b5}" | "\u{3c0}") { m.to_uppercase() } else { m.to_string() };
-    std::iter::once(first.to_string()).chain(more.iter().map(as_held)).collect()
+    HELD.iter().find(|(l, _)| *l == lower).map(|(_, signs)| signs.iter().map(as_held).collect()).unwrap_or_default()
 }
 
 /// What a held full stop offers
@@ -888,8 +922,6 @@ struct HeldLetter {
     field: Option<u32>,
     since: std::time::Instant,
     watched: bool,
-    /// False while swiping is on: the letter comes when the finger lifts
-    typed: bool,
 }
 
 const HOLD_MS: u128 = 420;
@@ -958,7 +990,6 @@ impl Submission {
             held_letter: None,
             comma: None,
             comma_presses: 0,
-            symbol_shown: None,
             choices: None,
             clip: Default::default(),
             swaps_letter: false,
@@ -1003,7 +1034,17 @@ impl Submission {
     /// The finger lifts: apply_choice() once the letter itself is typed
     pub fn take_choice(&mut self) -> Option<Choices> { self.choices.take() }
 
+    /// The finger on the key is long gone, only nobody told: its letter stays
+    pub fn finger_gone(&mut self) {
+        let choices = self.choices.take();
+        if let Some(k) = &mut self.comma { k.finger_gone(choices.as_ref().map(|c| &c.letter[..])); }
+        self.held_letter = None;
+        self.erasing = None;
+    }
+
     pub fn apply_choice(&mut self, c: Choices) {
+        // (a sign whose finger did not slide stays as it was typed)
+        if c.options[c.at] == c.letter { return; }
         if c.letter != "." { self.swap_letter(&c.letter, &c.options[c.at], c.field); return; }
         // the full stop itself was never typed
         let (key, here) = (self.comma.take().map(|k| k.key), self.field());
@@ -1025,15 +1066,13 @@ impl Submission {
     /// A letter key went down that types only when the finger lifts (swiping)
     pub fn letter_down(&mut self, key: KeyStateId, letter: &str) {
         self.choices = None;
-        self.held_letter = self.held(key, letter).map(|h| HeldLetter { typed: false, ..h });
+        self.held_letter = self.held(key, letter);
     }
 
     fn held(&self, key: KeyStateId, letter: &str) -> Option<HeldLetter> {
-        if symbol_when_held(letter).is_none() || !self.holds_symbols() { return None; }
-        Some(HeldLetter { key, letter: letter.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false, typed: true })
+        if choices_when_held(letter).is_empty() || !self.holds_symbols() { return None; }
+        Some(HeldLetter { key, letter: letter.to_string(), field: self.imservice.as_ref().map(|im| im.activations()), since: std::time::Instant::now(), watched: false })
     }
-
-    pub fn symbol_shown(&self) -> Option<&'static str> { self.symbol_shown }
 
     /// Is what is typed here not for others to see?
     pub fn is_secret_field(&self) -> bool {
@@ -1392,6 +1431,7 @@ impl Submission {
         let (field, secret) = (self.field(), self.is_secret_field());
         let code = self.codes.pick(field);
         let ac = match &mut self.autocorrect { Some(ac) => ac, None => return };
+        ac.drop_old_strip(field, secret);
         let copied = if secret { None } else { self.clip.pick(field) };
         if code.is_none() && copied.is_none() && !matches!(ac.strip[0], Some(Pick::Code(_)) | Some(Pick::Copied(_))) { return; }
         // (nothing of the field before this one next to it)
@@ -1769,7 +1809,6 @@ impl Submission {
         let erase = matches!(data, SubmitData::Erase);
         // another key while BackSpace or a letter is down: that one is not held
         self.erasing = None;
-        self.symbol_shown = None;
         self.choices = None;
         self.sliding = None;
         // (the finger slid from BackSpace and lifted a moment ago)
@@ -1891,16 +1930,11 @@ impl Submission {
     fn letter_held(&mut self) {
         match &self.held_letter { Some(h) if h.since.elapsed().as_millis() >= HOLD_MS => {}, _ => return };
         let held = match self.held_letter.take() { Some(h) => h, None => return };
+        // (what it becomes is decided when the finger lifts, also with one
+        // symbol only: a finger whose lift got lost chooses nothing)
         let options = choices_when_held(&held.letter);
-        if options.len() > 1 || !held.typed {
-            self.choices = Some(Choices { letter: held.letter, field: held.field, options, at: 0 });
-            crate::drawing::redraw_last();
-            return;
-        }
-        if let Some(symbol) = symbol_when_held(&held.letter) {
-            if self.swap_letter(&held.letter, symbol, held.field) { self.symbol_shown = Some(symbol); }
-            crate::drawing::redraw_last();
-        }
+        self.choices = Some(Choices { letter: held.letter, field: held.field, options, at: 0 });
+        crate::drawing::redraw_last();
     }
 
     /// `with` takes the place of the letter just typed
@@ -2269,6 +2303,33 @@ mod pending_tests {
     use super::*;
 
     #[test]
+    fn held_letters_give_androids_signs_and_each_sign_once() {
+        let corners = |row: &str| row.chars().map(|c| symbol_when_held(&c.to_string()).unwrap()).collect::<String>();
+        assert_eq!(corners("qwertyuiop"), "1234567890");
+        assert_eq!(corners("asdfghjkl"), "@#$_&-+()");
+        assert_eq!(corners("zxcvbnm"), "*\"':;!?");
+        assert_eq!(symbol_when_held("D"), Some("$"));
+        assert_eq!((symbol_when_held("."), choices_when_held("1").len()), (None, 0));
+        let mut all: Vec<&str> = HELD.iter().flat_map(|(_, signs)| signs.iter().copied()).collect();
+        // nothing the table gave before is gone
+        for c in "1234567890@#&*-+=()_$\"':;/!~`%^[{<]}>|\\éèêë®™ýüúùûíìîïöóòô°πäáàâß§–—±×÷≠≈€£₹ç©‘’•ñµ¡¿“”?".chars() {
+            assert!(all.contains(&&*c.to_string()), "{} is lost", c);
+        }
+        let n = all.len(); all.sort(); all.dedup();
+        assert_eq!(all.len(), n, "a sign stands there twice");
+        assert_eq!(choices_when_held("N"), ["!", "\u{a1}", "\u{d1}"]);
+        // a sign held without sliding stays that sign, and has none in its corner
+        for (sign, more) in HELD_SIGNS {
+            assert_eq!(choices_when_held(sign)[0], *sign);
+            assert_eq!(choices_when_held(sign).len(), more.len() + 1);
+            assert_eq!(symbol_when_held(sign), None, "{}", sign);
+        }
+        assert_eq!(choices_when_held("$")[1], "\u{20b9}");
+        assert_eq!(choices_when_held("-"), ["-", "\u{2013}", "\u{2014}", "\u{b7}"]);
+        assert_eq!(choices_when_held("M"), ["?", "/", "\u{bf}", "\u{b5}"]);
+    }
+
+    #[test]
     fn a_held_backspace_takes_words() {
         assert_eq!(erase_step(1000, None, 0, Some("some text")), EraseStep::Wait);
         assert_eq!(erase_step(1700, None, 0, Some("some text")), EraseStep::Word);
@@ -2380,6 +2441,19 @@ mod pending_tests {
         assert!(!silent(Some(7), 7, 9, short), "perhaps it only hangs");
         assert!(!silent(Some(7), 8, 9, SILENT_FOR), "it reported since");
         assert!(!silent(None, 7, 0, SILENT_FOR));
+    }
+
+    #[test]
+    fn the_strip_never_outlives_its_field() {
+        let words: Strip = [Some(Pick::Word("one".into())), Some(Pick::Word("two".into())), None];
+        assert!(outlived(&words, Some(7), Some(8), false), "another field");
+        assert!(outlived(&words, Some(7), Some(8), true), "a password field, the lock");
+        assert!(outlived(&words, Some(7), None, false), "no field: the phone locks");
+        assert!(outlived(&words, Some(7), Some(7), true), "the same field hides its text now");
+        assert!(!outlived(&words, Some(7), Some(7), false), "it is being typed in");
+        assert!(!outlived(&[None, None, None], Some(7), Some(8), true), "nothing to take away");
+        let code: Strip = [Some(Pick::Code(crate::sms_code::Code::made_up())), None, None];
+        assert!(!outlived(&code, Some(7), Some(7), true) && outlived(&code, Some(7), Some(8), true));
     }
 
     #[test]
