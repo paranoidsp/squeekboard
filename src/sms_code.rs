@@ -156,7 +156,7 @@ thread_local! {
     static KEYBOARD: RefCell<Option<Rc<RefCell<Submission>>>> = const { RefCell::new(None) };
 }
 
-fn keyboard() -> Option<Rc<RefCell<Submission>>> { KEYBOARD.with(|k| k.borrow().clone()) }
+pub(crate) fn keyboard() -> Option<Rc<RefCell<Submission>>> { KEYBOARD.with(|k| k.borrow().clone()) }
 
 /// Another field has the focus, or none: look once the events are handled
 pub fn field_changed() {

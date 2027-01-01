@@ -425,6 +425,8 @@ pub enum Pick {
     Next(String),
     /// A sign-in code from an SMS; typed by submission.rs, never seen by the tracker
     Code(crate::sms_code::Code),
+    /// Replace all of a word in the text that was tapped, nothing added
+    Whole(String),
     /// Replace the current word with its picture
     Emoji(&'static str),
 }
@@ -433,7 +435,7 @@ impl Pick {
     pub fn label(&self) -> String {
         match self {
             Pick::Verbatim(w) | Pick::Undo(w) => format!("\u{201c}{}\u{201d}", w),
-            Pick::Word(w) | Pick::Next(w) => w.clone(),
+            Pick::Word(w) | Pick::Next(w) | Pick::Whole(w) => w.clone(),
             Pick::Rescue(w) => w.trim_end().to_string(),
             Pick::Code(c) => c.label(),
             Pick::Emoji(e) => e.to_string(),
@@ -822,6 +824,17 @@ impl Engine {
             .map(|e| apply_case(word, &e.display))
             .take(limit)
             .collect()
+    }
+
+    /// What a finished word may have been meant to be, the likeliest first
+    pub fn instead_of(&self, word: &str, ctx: &Context) -> Vec<String> {
+        let mut all: Vec<String> = self.correction(word, ctx).into_iter().collect();
+        all.extend(contractions::other_form(word));
+        all.extend(self.fitting(word, ctx).into_iter().map(|(w, ..)| apply_case(word, &w)));
+        let mut out: Vec<String> = Vec::new();
+        for w in all { if w != word && !out.contains(&w) { out.push(w); } }
+        out.truncate(3);
+        out
     }
 
     /// The strip for the word being typed
