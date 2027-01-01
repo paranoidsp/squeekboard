@@ -46,6 +46,25 @@
         terminal fields.
       </description>
     </key>
+    <key name='contractions' type='b'>
+      <default>true</default>
+      <summary>Put the apostrophe into contractions</summary>
+      <description>
+        squeekboard-omamobile: dont becomes don't, and its, lets, well ...
+        become it's, let's, we'll where the next word makes it clear. Needs
+        autocorrect. Backspace right after undoes it.
+      </description>
+    </key>
+    <key name='capitalize-i' type='b'>
+      <default>true</default>
+      <summary>Capitalise a standalone i</summary>
+      <description>
+        squeekboard-omamobile: i, i'm, i'll, i've and i'd get a capital I on
+        Space and punctuation, also with autocorrect off. Backspace right
+        after takes it back. Never in password, URL, email, name, number or
+        terminal fields.
+      </description>
+    </key>
     <key name='suggestions' type='b'>
       <default>true</default>
       <summary>Show the word suggestion strip above the keys</summary>
