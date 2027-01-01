@@ -124,6 +124,7 @@ pub fn split_tail(before_cursor: &str) -> (&str, &str) {
 mod tests {
     use super::*;
     use super::engine::{Context, Pick};
+    use super::tracker::{Careful, LineKey};
 
     #[test]
     fn tails() {
@@ -276,6 +277,194 @@ mod tests {
             if got != format!("{} ", expect) { fails.push(format!("{:?} -> {:?}, expected {:?}", input, got, expect)); }
         }
         assert!(fails.is_empty(), "sentence failures:\n{}", fails.join("\n"));
+    }
+
+    /// The line in an agent's prompt: it takes DEL and letters, and tells nothing
+    struct Prompt { t: super::tracker::Tracker, line: String, ms: u32 }
+
+    impl Prompt {
+        fn new() -> Prompt {
+            let mut p = Prompt { t: super::tracker::Tracker::new(), line: String::new(), ms: 1000 };
+            p.t.careful = Some(Careful::Agent);
+            p.t.set_caps(true, true);
+            p.t.two_spaces_stop = true;
+            p.t.at_agent(Some(crate::front::Who::test(1)));
+            p
+        }
+        fn put(&mut self, e: Option<super::tracker::Edit>, typed: &str) {
+            match e {
+                Some(e) => {
+                    assert!(self.line.ends_with(&e.deleted), "{:?} takes {:?}", self.line, e.deleted);
+                    self.line.truncate(self.line.len() - e.deleted.len());
+                    self.line.push_str(&e.insert);
+                },
+                None => self.line.push_str(typed),
+            }
+        }
+        /// "<" is BackSpace, "~" a pause of three seconds, "\n" Enter
+        fn keys(&mut self, e: &mut Engine, keys: &str) -> &str {
+            for c in keys.chars() {
+                self.ms += if c == '\u{1}' { 3000 } else { 1200 };
+                self.t.on_key_time(self.ms, false);
+                let on = !self.t.hands_off();
+                let before = self.t.sent_text().to_string();
+                match c {
+                    '\u{1}' => {},
+                    '<' if on => match self.t.on_erase(e) { Some(ed) => self.put(Some(ed), ""), None => { self.line.pop(); } },
+                    '<' => { self.t.on_erase_plain(); self.line.pop(); },
+                    '\n' => { self.t.line_key(LineKey::Enter); self.line.clear(); },
+                    c => { let ed = self.t.on_text(&c.to_string(), e, on, Some(&before)); self.put(ed, &c.to_string()); },
+                }
+                for w in self.t.take_learned() { e.personal.add(&w); }
+                let _ = self.t.strip(e, on, Some(&before));
+            }
+            &self.line
+        }
+    }
+
+    #[test]
+    fn an_agents_prompt() {
+        let mut e = match real_engine() { Some(e) => e, None => { eprintln!("SKIP: no dictionary"); return; } };
+        let (mut fails, mut sentences) = (Vec::new(), true);
+        for line in include_str!("../../tests/autocorrect/prompt.txt").lines() {
+            if line.starts_with("# what is no word") { sentences = false; }
+            if line.is_empty() || line.starts_with("# ") { continue; }
+            let (input, expect) = line.split_once(" -> ").expect("typed -> shown|=");
+            let expect = format!("{} ", if expect == "=" { input } else { expect });
+            let got = Prompt::new().keys(&mut e, &format!("{} ", input)).to_string();
+            if got != expect { fails.push(format!("{:?} -> {:?}, expected {:?}", input, got, expect)); }
+            // (the same as in a message box, but for the capitals this one has not)
+            if sentences && got.to_lowercase() != typed(&e, &format!("{} ", input)).to_lowercase() { fails.push(format!("{:?}: not as in a message box", input)); }
+        }
+        assert!(fails.is_empty(), "prompt failures:\n{}", fails.join("\n"));
+    }
+
+    /// A command for the shell stays as it is behind a "!"
+    #[test]
+    fn commands_in_an_agents_prompt() {
+        let mut e = match real_engine() { Some(e) => e, None => return };
+        for line in include_str!("../../tests/autocorrect/commands.txt").lines() {
+            let line = format!("!{} ", line);
+            assert_eq!(Prompt::new().keys(&mut e, &line), line);
+        }
+    }
+
+    #[test]
+    fn keys_of_an_agents_prompt() {
+        let mut e = match real_engine() { Some(e) => e, None => return };
+        let mut says = |keys: &str| Prompt::new().keys(&mut e, keys).to_string();
+        // taken back, and kept from then on
+        assert_eq!(says("ok wierd <"), "Ok wierd ");
+        assert_eq!(says("ok seperate < and seperate "), "Ok seperate  and seperate ");
+        assert_eq!(says("ok i <"), "Ok i ");
+        // a new message, also after a pause; none right after a command
+        assert_eq!(says("ok\nso recieve "), "So receive ");
+        assert_eq!(says("ok\n\u{1}so recieve "), "So receive ");
+        assert_eq!(says("/model\nso recieve "), "so receive ");
+        assert_eq!(says("/model\nso\nthen "), "Then ");
+        // the message goes on in the next line, a command too
+        assert_eq!(says("ok \\\nso recieve "), "So receive ");
+        assert_eq!(says("/ok \\\nso recieve "), "so recieve ");
+        // after a pause only what came since is ours: the rest of a word is no word
+        assert_eq!(says("ok reci\u{1}eve teh "), "Ok recieve the ");
+        assert_eq!(says("ok \u{1}recieve teh "), "Ok receive the ");
+        assert_eq!(says("ok recieve\u{1} teh "), "Ok recieve the ");
+        assert_eq!(says("ok recieve \u{1}<x"), "Ok receivex", "no undo any more");
+        // a command taken back
+        assert_eq!(says("/<so recieve "), "so receive ");
+        assert_eq!(says("a</so recieve "), "/so recieve ");
+        assert_eq!(says("ok recieve <<<<<<<<<<<<<so recieve "), "so recieve ");
+        // back over a space
+        assert_eq!(says("ok so <<x teh "), "Ok sx the ");
+        assert_eq!(says("ok \u{1}so good <<<<<x teh "), "Ok so x the ");
+        assert_eq!(says("ok so\u{1} <<<x teh "), "Ok x the ");
+        // two spaces, a list, a code word
+        assert_eq!(says("i. first"), "I. First", "as in a message");
+        assert_eq!(says("ok i.e. this "), "Ok i.e. this ");
+    }
+
+    #[test]
+    fn other_keys_and_other_agents() {
+        let mut e = match real_engine() { Some(e) => e, None => return };
+        let mut p = Prompt::new();
+        p.keys(&mut e, "ok ");
+        p.t.line_key(LineKey::Moves);
+        assert_eq!(p.keys(&mut e, "wierd wierd "), "Ok wierd weird ", "the cursor may stand in a word");
+        p.t.line_key(LineKey::History);
+        assert_eq!(p.keys(&mut e, "wierd wierd "), "Ok wierd weird wierd wierd ", "that may be a command");
+        p.keys(&mut e, "\n");
+        p.keys(&mut e, "/x ");
+        p.t.line_key(LineKey::Moves);
+        assert_eq!(p.keys(&mut e, "teh teh "), "/x teh teh ", "still one");
+        p.line.clear();
+        p.t.line_key(LineKey::MayClear);
+        assert_eq!(p.keys(&mut e, "/teh teh "), "/teh teh ");
+        p.line.clear();
+        p.t.line_key(LineKey::Clears);
+        assert_eq!(p.keys(&mut e, "so teh "), "so the ");
+        // another agent, and back
+        p.line.clear();
+        p.t.at_agent(Some(crate::front::Who::test(2)));
+        assert_eq!(p.keys(&mut e, "/so teh "), "/so teh ");
+        p.line.clear();
+        p.t.at_agent(Some(crate::front::Who::test(1)));
+        assert_eq!(p.keys(&mut e, " so teh "), " so the ");
+        p.line.clear();
+        p.t.at_agent(Some(crate::front::Who::test(2)));
+        assert_eq!(p.keys(&mut e, " so teh "), " so teh ");
+        // voice typing began the line
+        let mut p = Prompt::new();
+        p.t.outside_text(None);
+        assert_eq!(p.keys(&mut e, " so teh "), " so the ");
+        let mut p = Prompt::new();
+        p.t.outside_text(Some("/x"));
+        p.t.outside_text(None);
+        assert_eq!(p.keys(&mut e, " so teh "), " so teh ");
+        // swiped: a capital, then a space of its own; taken back whole
+        let mut p = Prompt::new();
+        let w = |s: &str| vec![s.to_string()];
+        let ed = p.t.swipe(&w("hello"), false, None, Some("")); p.put(ed, "");
+        let ed = p.t.swipe(&w("there"), false, None, Some("Hello")); p.put(ed, "");
+        assert_eq!(p.line, "Hello there");
+        assert_eq!(p.keys(&mut e, "<"), "Hello");
+        // picked from the strip
+        let mut p = Prompt::new();
+        p.keys(&mut e, "so wier");
+        let ed = p.t.pick(&Pick::Word("weird".into()), &mut e); p.put(ed, "");
+        assert_eq!(p.keys(&mut e, " and "), "So weird and ");
+    }
+
+    /// Types into an address bar that reports its text at once
+    fn address(e: &Engine, line: &str) -> String {
+        let mut t = super::tracker::Tracker::new();
+        t.careful = Some(Careful::Address);
+        t.set_caps(true, false);
+        t.adopt("");
+        let mut shown = String::new();
+        for c in line.chars() {
+            match t.on_text(&c.to_string(), e, true, Some(shown.as_str())) {
+                Some(ed) => { assert!(shown.ends_with(&ed.deleted)); shown.truncate(shown.len() - ed.deleted.len()); shown.push_str(&ed.insert); },
+                None => shown.push(c),
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn an_address_bar() {
+        let mut e = match real_engine() { Some(e) => e, None => return };
+        for line in include_str!("../../tests/autocorrect/addresses.txt").lines() {
+            assert_eq!(address(&e, line), line);
+            assert_eq!(address(&e, &format!("{} ", line)), format!("{} ", line));
+        }
+        assert_eq!(address(&e, "wether"), "wether", "one word may be a host");
+        assert_eq!(address(&e, "recieve mail "), "Receive mail ");
+        assert_eq!(address(&e, "weather in teh city "), "Weather in the city ");
+        assert_eq!(address(&e, "i cant see teh moon "), "I can't see the moon ");
+        assert_eq!(address(&e, "github.com teh docs "), "github.com the docs ");
+        assert_eq!(address(&e, "what is teh, realy? "), "What is the, really? ");
+        e.personal.add("gh");
+        assert_eq!(address(&e, "gh teh "), "gh the ", "a short word of the owner's");
     }
 
     /// Types every line of a text file through the tracker, into an app that

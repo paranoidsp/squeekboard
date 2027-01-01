@@ -34,6 +34,7 @@ pub mod data;
 mod drawing;
 mod event_loop;
 pub mod float_ord;
+mod front;
 pub mod imservice;
 mod keyboard;
 pub mod keycodes;

@@ -46,6 +46,17 @@
         terminal fields.
       </description>
     </key>
+    <key name='sentences-everywhere' type='b'>
+      <default>true</default>
+      <summary>Correct in the terminal and in the address bar too</summary>
+      <description>
+        squeekboard-omamobile: words are corrected and capitalised at the prompt
+        of Claude Code in a terminal, and in an address bar once a space makes
+        it a search. Commands, paths and addresses stay as typed. In a terminal
+        the keyboard looks at the name of the program in front, never at what
+        is shown.
+      </description>
+    </key>
     <key name='contractions' type='b'>
       <default>true</default>
       <summary>Put the apostrophe into contractions</summary>

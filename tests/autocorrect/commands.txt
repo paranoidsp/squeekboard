@@ -1,0 +1,52 @@
+ls -la ~/src
+cd ../tests
+git status
+git add -p
+git commit -m "fix teh row"
+git log --oneline -5
+git diff HEAD~1
+git push origin main
+git rebase -i HEAD^
+git checkout -b wierd-name
+grep -rn 'todo' src | head -20
+cat log.txt | sort | uniq -c > out.txt
+export PATH="$HOME/bin:$PATH"
+sudo systemctl restart sshd
+for f in *.txt; do echo $f; done
+find . -name '*.rs' && echo ok
+echo `date`
+ssh pi@raspi.local
+scp a.txt box:/tmp
+rsync -av --delete src/ dst/
+curl -sL example.org | less
+tar xzf teh.tgz
+chmod +x run.sh
+ps aux | grep foot
+kill -9 1234
+df -h
+du -sh *
+htop
+vim src/main.rs
+nvim .
+pacman -Syu
+pacman -Qs qt6
+yay -S foot
+make -j4
+cargo test --release
+npm run dev
+npx tsc --noemit
+python3 -m venv env
+pip install -r reqs.txt
+docker ps -a
+docker compose up -d
+journalctl -b -u sshd
+ip a
+ping -c 3 example.org
+mkdir -p a/b/c
+mv foo bar
+cp -r foo bar
+rm foo.txt
+alias ll='ls -l'
+man tmux
+tmux a -t main
+i=1; while true; do i=$((i+1)); done

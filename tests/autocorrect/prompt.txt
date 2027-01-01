@@ -1,0 +1,45 @@
+# typed at an agent's prompt -> as in a message box, with the capital at the start
+can you fix teh test -> Can you fix the test
+i dont think that is right -> I don't think that is right
+please look at the wierd error -> Please look at the weird error
+its a problem with the build -> It's a problem with the build
+we recieve two messages -> We receive two messages
+thsi one is seperate -> This one is separate
+what is the definately best way -> What is the definitely best way
+tommorow i will try again -> Tomorrow I will try again
+the page doesnt load -> The page doesn't load
+i cant see teh button -> I can't see the button
+lets go with the first one -> Let's go with the first one
+why did it becuse -> Why did it because
+it works. teh next one fails -> It works. The next one fails
+no, thats teh old one -> No, that's the old one
+is this teh right way? i think so -> Is this the right way? I think so
+wait untill it is done -> Wait until it is done
+the adress is wrong -> The address is wrong
+it occured again -> It occurred again
+i beleive you -> I believe you
+make it smaler and faster -> Make it smaller and faster
+use a diffrent colour -> Use a different colour
+that is wierd! try again -> That is weird! Try again
+sorry, i want teh othre file -> Sorry, I want the other file
+add a test for thsi case -> Add a test for this case
+this shoud not happen -> This should not happen
+do you know waht it means -> Do you know what it means
+i think its a bug -> I think it's a bug
+the goverment site (teh new one) is down -> The government site (the new one) is down
+wich one is better -> Which one is better
+remove it completly -> Remove it completely
+# what is no word stays, and so does the line around it
+look at src/main.rs and fix teh test -> Look at src/main.rs and fix the test
+src/main.rs has a wierd bug -> src/main.rs has a weird bug
+main.py is broken -> main.py is broken
+well-known isnt it -> well-known isn't it
+foo_bar is wierd -> foo_bar is weird
+$HOME/teh is empty -> $HOME/teh is empty
+run teh.sh with --wierd=1 -> Run teh.sh with --wierd=1
+see @src/teh.ts or ~/wierd -> See @src/teh.ts or ~/wierd
+the file is teh.txt. fix it -> The file is teh.txt. Fix it
+/compact keep teh wierd parts -> =
+/model -> =
+!git commit -m "teh wierd one" -> =
+#remember teh thing -> =

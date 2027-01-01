@@ -183,8 +183,78 @@ pub fn whole_word_before(text: &str, deleted: &str) -> bool {
 const REST_MS: u32 = 300;
 const LONG_REST_MS: u32 = 1000;
 
+/// Sentences, but in a place where commands and addresses are typed too. A word
+/// is judged only once its Space is there, and only if it is nothing but a word
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Careful {
+    /// The prompt of an agent in a terminal, which tells nothing of its text:
+    /// only letters we sent one after the other since the last doubt are ever
+    /// taken back
+    Agent,
+    /// The address bar of a browser: with a Space in it, it is a search
+    Address,
+}
+
+/// How the line in an agent's prompt begins
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Head {
+    /// Nothing typed yet
+    Empty,
+    /// Ordinary text
+    Text,
+    /// "/", "!" or "#": not for sentences
+    Command,
+    /// It came from the history: may be a command
+    #[default]
+    Unknown,
+}
+
+/// The keys of an agent's prompt that say something about its line
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LineKey {
+    Enter,
+    /// Ctrl+C: the line is empty
+    Clears,
+    /// Ctrl+U and the like, a long BackSpace, Esc: it may be
+    MayClear,
+    /// Up, Down, Ctrl+R: another line may stand there
+    History,
+    /// The cursor may be anywhere now
+    Moves,
+}
+
+/// How many agents' lines are remembered
+const LINES: usize = 8;
+
+/// Marks that may end a word in a sentence, before the Space
+fn closes_word(c: char) -> bool { ".,!?;:)\"\u{201d}\u{2019}\u{2026}".contains(c) }
+
+/// Host names without a dot
+const HOSTS: &[&str] = &["localhost"];
+
+fn first_lower(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
+}
+
 #[derive(Default)]
 pub struct Tracker {
+    /// Set before each key: is this such a place?
+    pub careful: Option<Careful>,
+    head: Head,
+    /// The line may have been emptied without our knowing: the next sign says
+    /// what it is
+    may_be_empty: bool,
+    /// What we follow may be the rest of a longer word (an agent's prompt)
+    loose: bool,
+    /// Is the first letter of this line a capital? Not after a command: that
+    /// may have opened a menu, where letters are keys
+    line_capital: bool,
+    /// The capital of the word being typed is ours
+    our_capital: bool,
+    /// The agent whose line this is, and how the others' lines began
+    who: Option<crate::front::Who>,
+    lines: Vec<(crate::front::Who, Head, bool)>,
     sent: Sent,
     /// The word before the cursor, as far as we know
     word: String,
@@ -376,6 +446,82 @@ impl Tracker {
         self.swiped = swiped;
     }
 
+    /// A line that is no sentence, or may be none: every key is meant
+    pub fn hands_off(&self) -> bool { self.careful == Some(Careful::Agent) && matches!(self.head, Head::Command | Head::Unknown) }
+
+    /// Which agent reads the keys from here on. One not seen before has an
+    /// empty prompt; one we come back to has its line as it was.
+    pub fn at_agent(&mut self, who: Option<crate::front::Who>) {
+        if who == self.who { return; }
+        if let Some(w) = self.who { self.lines.push((w, self.head, self.line_capital)); if self.lines.len() > LINES { self.lines.remove(0); } }
+        self.who = who;
+        let known = who.and_then(|w| self.lines.iter().position(|l| l.0 == w)).map(|i| self.lines.remove(i));
+        let (head, capital) = known.map(|l| (l.1, l.2)).unwrap_or((Head::Empty, true));
+        self.head = head;
+        self.line_capital = capital;
+        self.may_be_empty = false;
+        self.declined.clear();
+        self.corrected = None;
+        self.reset();
+    }
+
+    /// A key of an agent's prompt that is no letter
+    pub fn line_key(&mut self, key: LineKey) {
+        if self.careful != Some(Careful::Agent) { return; }
+        match key {
+            // (a backslash before it: the message goes on in a new line)
+            LineKey::Enter if self.token.ends_with('\\') => {
+                self.reset();
+                self.loose = false;
+                self.at_start = Some(self.caps_after && !self.hands_off());
+            },
+            LineKey::Enter | LineKey::Clears => {
+                self.line_capital = self.head != Head::Command;
+                self.head = Head::Empty;
+                self.may_be_empty = false;
+                self.reset();
+            },
+            LineKey::MayClear => { self.may_be_empty |= self.head != Head::Empty; self.reset(); },
+            LineKey::History => { self.head = Head::Unknown; self.may_be_empty = false; self.reset(); },
+            LineKey::Moves => self.reset(),
+        }
+    }
+
+    /// Voice typing or a paste wrote into the prompt. `text`: if we know it
+    pub fn outside_text(&mut self, text: Option<&str>) {
+        if self.careful == Some(Careful::Agent) { self.note_head(text.and_then(|t| t.chars().next()).unwrap_or('a')); }
+        self.reset();
+    }
+
+    /// The first sign of a line says what it is
+    fn note_head(&mut self, first: char) {
+        if self.careful != Some(Careful::Agent) { return; }
+        let maybe = std::mem::take(&mut self.may_be_empty);
+        if self.head != Head::Empty && !maybe { return; }
+        if matches!(first, '/' | '!' | '#') { self.head = Head::Command; }
+        else if self.head == Head::Empty { self.head = Head::Text; }
+    }
+
+    /// ... and again after a BackSpace, while we know all of the line
+    fn see_head(&mut self) {
+        if self.careful != Some(Careful::Agent) || self.sent.open || self.sent.cut { return; }
+        self.head = Head::Empty;
+        if let Some(c) = self.sent.text.chars().next() { self.note_head(c); }
+    }
+
+    /// An agent's prompt after a pause. Nobody tells whether the cursor was
+    /// moved, so what stands there is not taken back any more; a new word
+    /// begins as it would have.
+    fn pause(&mut self) {
+        if self.sent.text.is_empty() { self.last = None; return; }
+        let (between, start) = (!self.loose && self.token.is_empty(), self.at_start);
+        self.reset();
+        if between { self.loose = false; self.at_start = start; }
+    }
+
+    /// The letters we sent one after the other, up to the cursor
+    pub fn sent_text(&self) -> &str { &self.sent.text }
+
     /// Something of ours went out: a key, a tap on the strip, an edit that waited
     pub fn note_sent(&mut self, now_ms: u32) { self.last_sent_ms = Some(now_ms); }
 
@@ -439,7 +585,9 @@ impl Tracker {
     pub fn on_key_time(&mut self, now_ms: u32, surrounding_known: bool) {
         if !surrounding_known {
             if let Some(prev) = self.last_key_ms {
-                if now_ms.wrapping_sub(prev) > BLIND_IDLE_MS { self.reset(); }
+                if now_ms.wrapping_sub(prev) > BLIND_IDLE_MS {
+                    if self.careful == Some(Careful::Agent) { self.pause(); } else { self.reset(); }
+                }
             }
         }
         self.last_key_ms = Some(now_ms);
@@ -497,6 +645,12 @@ impl Tracker {
         }
     }
 
+    /// The same at Enter in an agent's prompt: what goes, and what comes
+    pub fn lone_i_in_prompt(&self, engine: &Engine) -> Option<(String, String)> {
+        if self.loose || self.hands_off() || self.token != "i" { return None; }
+        self.lone_i(engine, self.sent_text()).map(|n| (self.token.clone(), n))
+    }
+
     /// "i." at the end of `text`, after a word: a list begins with it otherwise
     pub fn lone_i_with_stop(&self, engine: &Engine, text: &str) -> Option<String> {
         if self.is_declined("i") || self.is_declined("i.") { return None; }
@@ -511,6 +665,8 @@ impl Tracker {
         let wanted = if self.token == "i." { engine.fix_i } else { autocorrect && engine.fix_contractions };
         if !wanted { return None; }
         let report = surrounding?;
+        // (is the word before a whole one?)
+        if self.careful == Some(Careful::Agent) && (self.loose || (self.sent.open && !self.sent.text.trim_start().trim_end_matches(' ').rsplit(' ').nth(2).is_some())) { return None; }
         let text = if self.agrees_with(report) {
             report.to_string()
         } else {
@@ -575,7 +731,9 @@ impl Tracker {
         let word = case(best);
         let inserted = format!("{}{}", if space { " " } else { "" }, word);
         let before = engine.filter(|_| space).and_then(|(e, autocorrect)| self.first_person_before_swipe(e, autocorrect, surrounding_before));
-        if space { self.token.clear(); }
+        self.note_head('a');
+        if space { self.token.clear(); self.loose = false; }
+        self.our_capital = starts && !shifted && self.token.is_empty();
         self.token.push_str(&word);
         self.word = word;
         self.forgive_i();
@@ -609,13 +767,16 @@ impl Tracker {
     }
 
     pub fn reset(&mut self) {
-        self.sent.restart(None);
+        self.our_capital = false;
+        let empty = self.careful == Some(Careful::Agent) && self.head == Head::Empty;
+        self.sent.restart(if empty { Some("") } else { None });
         self.auto_space = None;
         self.swiped = None;
         self.space_ms = None;
         self.last_word = None;
         self.run = Some(String::new());
-        self.at_start = None;
+        self.at_start = if empty { Some(self.caps_first && self.line_capital) } else { None };
+        self.loose = self.careful == Some(Careful::Agent) && !empty;
         self.pending_end = false;
         self.word.clear();
         self.token.clear();
@@ -681,7 +842,8 @@ impl Tracker {
     /// The app is about to get `text`. Returns an edit to send instead.
     pub fn on_text(&mut self, text: &str, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Option<Edit> {
         if !text.chars().all(is_word_char) { self.retyped = false; }
-        let ends = !text.chars().all(is_word_char) && !self.word.is_empty() && self.token == self.word;
+        if let Some(c) = text.chars().next() { self.note_head(c); }
+        let ends = !text.chars().all(is_word_char) && !self.word.is_empty() && self.token == self.word && !self.loose;
         let (typed, prev) = if ends { (self.word.clone(), self.previous()) } else { Default::default() };
         let (hit, taps) = if ends { (typed.clone(), self.word_taps().to_vec()) } else { Default::default() };
         let edit = match self.full_stop(text) {
@@ -771,16 +933,19 @@ impl Tracker {
         // never corrected)
         let chosen = self.swiped.is_some();
         if self.swiped.take().is_some() && text.chars().count() == 1 && text.chars().all(char::is_alphabetic) {
+            self.our_capital = false;
+            self.loose = false;
             self.word = text.to_string();
             self.token = text.to_string();
             self.taps = vec![self.tap.take()];
             self.own_capital = false;
             return Some(Edit { delete_bytes: 0, insert: format!(" {}", text), deleted: String::new() });
         }
+        if let Some(e) = self.no_sentence(text) { return Some(e); }
         let mut edit = None;
         let mut cap = None;
-        let late = if text.chars().all(is_word_char) { self.late_capital(text, surrounding_before) } else { None };
-        if self.at_start == Some(true) && self.word.is_empty() && text.chars().count() == 1 {
+        let late = if self.careful.is_none() && text.chars().all(is_word_char) { self.late_capital(text, surrounding_before) } else { None };
+        if self.at_start == Some(true) && self.word.is_empty() && text.chars().count() == 1 && self.careful != Some(Careful::Address) {
             let c = text.chars().next().unwrap();
             if c.is_lowercase() {
                 let up: String = c.to_uppercase().collect();
@@ -802,7 +967,14 @@ impl Tracker {
                 if self.at_start.is_some() { self.at_start = Some(false); }
             }
         }
-        if is_trigger(text) && !self.token.is_empty() {
+        if self.careful.is_some() && text.chars().any(char::is_whitespace) { self.our_capital = false; }
+        if self.careful.is_some() {
+            self.last = None;
+            if text == " " && !self.token.is_empty() && !chosen {
+                if let Some((e, l)) = self.careful_change(engine, autocorrect, surrounding_before) { edit = Some(e); self.last = l; }
+            }
+            if text.chars().any(char::is_whitespace) { self.loose = false; }
+        } else if is_trigger(text) && !self.token.is_empty() {
             let kept = self.corrected.as_ref().map(|(w, n)| *n >= 2 && *w == self.word.to_lowercase()).unwrap_or(false);
             if kept {
                 self.corrected = None;
@@ -869,7 +1041,7 @@ impl Tracker {
             self.word.clear();
             if text == " " { self.token.clear(); }
         }
-        if edit.is_none() { edit = cap; }
+        if edit.is_none() { self.our_capital |= cap.is_some(); edit = cap; }
         if edit.is_some() || text.chars().any(char::is_whitespace) { self.entered = false; }
         if let (None, Some(l)) = (&edit, late) {
             self.entered = false;
@@ -880,6 +1052,79 @@ impl Tracker {
             edit = Some(l);
         }
         edit
+    }
+
+    /// The capital we gave a word goes when the word turns out to be a path, a
+    /// name of a file or a piece of code. ("." and ":" may still end a sentence:
+    /// only what follows tells.)
+    fn no_sentence(&mut self, text: &str) -> Option<Edit> {
+        if !self.our_capital || self.careful != Some(Careful::Agent) { return None; }
+        let c = text.chars().next().filter(|_| text.chars().count() == 1)?;
+        let goes_on = self.token.ends_with(['.', ':']) && !c.is_whitespace() && !closes_word(c);
+        if c.is_whitespace() || (!goes_on && (c.is_alphabetic() || c == '\'' || closes_word(c))) { return None; }
+        self.our_capital = false;
+        self.tap = None;
+        self.last = None;
+        self.pending_end = false;
+        self.at_start = Some(false);
+        self.run = Some(String::new());
+        let deleted = std::mem::take(&mut self.token);
+        self.token = format!("{}{}", first_lower(&deleted), text);
+        self.word = split_tail(&self.token).0.to_string();
+        self.taps.clear();
+        Some(Edit { delete_bytes: deleted.len() as u32, insert: self.token.clone(), deleted })
+    }
+
+    /// The word and the marks behind it, if what stands before the Space is
+    /// one: an address, a path, an option or a name with a digit is none
+    fn plain_word(&self) -> Option<(&str, &str, &str)> {
+        let core = self.token.trim_end_matches(closes_word);
+        let (word, token) = split_tail(core);
+        if self.loose || self.hands_off() || word.is_empty() { return None; }
+        Some((word, token, &self.token[core.len()..]))
+    }
+
+    /// The Space after a word in a careful place
+    fn careful_change(&mut self, engine: &Engine, autocorrect: bool, surrounding: Option<&str>) -> Option<(Edit, Option<LastCorrection>)> {
+        let own = if self.short_forms && !self.loose && !self.hands_off() { self.short_form(engine) } else { None };
+        self.expanded = own.is_some();
+        let kept = self.corrected.as_ref().map(|(w, n)| *n >= 2 && *w == self.word.to_lowercase()).unwrap_or(false);
+        if kept {
+            self.corrected = None;
+            self.declined.push(self.word.to_lowercase());
+            self.learned.push(self.word.clone());
+        }
+        if !self.word.is_empty() {
+            if self.corrected.as_ref().map(|(w, _)| *w != self.word.to_lowercase()).unwrap_or(false) { self.corrected = None; }
+            self.forgive_i();
+        }
+        let first = self.careful == Some(Careful::Address) && !self.sent.open && self.sent.text.trim_start() == self.token;
+        let mut capital_only = false;
+        let change = own.or_else(|| {
+            let (word, token, marks) = self.plain_word()?;
+            // ("i." may be the start of "i.e.", "i:" a name in a program)
+            if self.is_declined(word) || (word == "i" && !marks.is_empty()) { return None; }
+            // the first word of an address bar: is it a host, or one of the
+            // owner's own short words (a search engine's, a machine's)?
+            if first && (HOSTS.contains(&word.to_lowercase().as_str()) || engine.personal.contains(&word.to_lowercase())) { return None; }
+            let taps = if marks.is_empty() { self.word_taps() } else { &[] };
+            let ctx = Context { token, before: self.before(surrounding), taps, own_capital: self.own_capital, prev: self.previous() };
+            let mut new = if autocorrect { engine.correction(word, &ctx) } else { engine.first_person(word, &ctx) };
+            if first && self.caps_first && token == word {
+                let up = first_upper(new.as_deref().unwrap_or(word));
+                capital_only = new.is_none();
+                new = Some(up).filter(|u| u != word);
+            }
+            new.map(|n| (format!("{}{}", word, marks), format!("{}{}", n, marks)))
+        }).or_else(|| if self.loose || self.hands_off() { None } else { self.earlier_word_edit(engine, autocorrect, surrounding) });
+        let (original, new) = change?;
+        let committed = format!("{} ", new);
+        let edit = Edit { delete_bytes: original.len() as u32, insert: committed.clone(), deleted: original.clone() };
+        // (a capital alone is no correction: BackSpace takes the Space)
+        if capital_only { return Some((edit, None)); }
+        let learn = !self.expanded && original.chars().all(is_word_char) && !contractions::is_ours(&original.to_lowercase());
+        if learn { self.corrected = Some((original.to_lowercase(), 0)); }
+        Some((edit, Some(LastCorrection { original, committed, sep: " ".into(), learn })))
     }
 
     /// Backspace. Right after a correction it reverts it (and the engine
@@ -913,7 +1158,26 @@ impl Tracker {
         self.token.pop();
         self.sent.erase();
         self.resync();
+        self.erased_in_prompt();
         None
+    }
+
+    /// An agent's prompt tells nothing: with the word all gone, what stands
+    /// before it is known only as far as we sent it
+    fn erased_in_prompt(&mut self) {
+        if self.token.is_empty() { self.our_capital = false; }
+        if self.careful != Some(Careful::Agent) { return; }
+        if self.sent.open && self.token.is_empty() {
+            self.loose = !self.sent.text.contains(char::is_whitespace);
+            if !self.loose {
+                let (w, t) = split_tail(&self.sent.text);
+                let (w, t) = (w.to_string(), t.to_string());
+                self.word = w;
+                self.token = t;
+                self.taps.clear();
+            }
+        }
+        self.see_head();
     }
 
     /// Backspace right after a swipe takes the word (and its space) back
@@ -923,6 +1187,7 @@ impl Tracker {
         self.token.clear();
         self.at_start = None;
         self.sent.replace(&s.inserted, "");
+        self.see_head();
         Some(Edit { delete_bytes: s.inserted.len() as u32, insert: String::new(), deleted: s.inserted })
     }
 
@@ -948,6 +1213,7 @@ impl Tracker {
         self.token.pop();
         self.sent.erase();
         self.resync();
+        self.erased_in_prompt();
     }
 
     /// The Enter key. It goes out as a key, not as text, and nothing says
@@ -986,6 +1252,7 @@ impl Tracker {
         self.token.push_str(&symbol);
         self.word.clear();
         self.taps.clear();
+        if let Some(c) = symbol.chars().next() { self.note_head(c); }
         self.sent.replace("", &symbol);
         self.at_start = Some(false);
         self.pending_end = matches!(symbol.as_str(), "!" | "?");
@@ -1011,6 +1278,7 @@ impl Tracker {
         self.word.clear();
         self.taps.clear();
         self.sent.replace(&was, symbol);
+        self.see_head();
         self.at_start = Some(false);
         self.pending_end = matches!(symbol, "!" | "?");
         self.resync();
@@ -1110,16 +1378,19 @@ impl Tracker {
     }
 
     pub fn strip(&self, engine: &Engine, autocorrect: bool, surrounding_before: Option<&str>) -> Strip {
-        if let Some(s) = &self.swiped {
+        if let Some(s) = self.swiped.as_ref().filter(|_| !self.hands_off()) {
             let mut other = s.others.iter().filter(|w| !engine.own.hides(w)).cloned().map(Pick::Word);
             return [other.next(), Some(Pick::Word(self.word.clone())), other.next()];
         }
+        if self.hands_off() || self.loose { return [None, None, None]; }
         if let Some(l) = &self.last {
             let [_, best, second] = self.next_strip(engine);
             return if l.original == " " { self.next_strip(engine) } else { [Some(Pick::Undo(l.original.clone())), best, second] };
         }
         if self.token.is_empty() { return self.next_strip(engine); }
         if let (true, Some((typed, text))) = (self.short_forms, self.short_form(engine)) { return [Some(Pick::AsTyped(typed)), Some(Pick::Short(text)), None]; }
+        // (a path or an address: no word of it is offered)
+        if self.careful.is_some() && self.plain_word().map(|(_, token, marks)| !marks.is_empty() || !token.trim_start_matches(['(', '"', '[', '{', '\'']).chars().all(is_word_char)).unwrap_or(true) { return [None, None, None]; }
         let ctx = Context { token: &self.token, before: self.before(surrounding_before), taps: self.word_taps(), own_capital: self.own_capital, prev: self.previous() };
         let mut strip = engine.strip(&self.word, &ctx, autocorrect && !self.is_declined(&self.word));
         // (not in an address or the like, where the word is only a part)
